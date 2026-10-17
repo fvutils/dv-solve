@@ -10,6 +10,8 @@
  */
 
 #include <stdio.h>
+#include <stdlib.h>
+#include <stdint.h>
 
 #include "dvs_sat.h"
 
@@ -125,6 +127,94 @@ static void test_nested_scoping(void) {
     dvs_sat_free(s);
 }
 
+/* Bounded variable addition ('factor') mints extension variables above the
+ * highest variable CaDiCaL has seen. Our variable ids are AIG node ids, and the
+ * seam lets callers use any id at any time, so a variable first used after a
+ * solve (an incremental assert, a push selector) can be one CaDiCaL already
+ * took for itself. The formula below makes 'factor' fire during the first
+ * solve: a complete bipartite block of binary clauses (x_a | x_b),
+ * a in 1..8, b in 9..16, which BVA replaces by 16 binaries through one new
+ * variable, plus random 3-SAT on 1..300 so the solve is not trivial. Checked
+ * with ccadical_vars(): CaDiCaL reports 301 variables after the solve. */
+#define FX_N 300
+static uint32_t fx_state;
+static uint32_t fx_rand(void) {
+    fx_state ^= fx_state << 13; fx_state ^= fx_state >> 17; fx_state ^= fx_state << 5;
+    return fx_state;
+}
+static dvs_sat_lit_t fx_clauses[64 + FX_N * 4 + 2][3];
+static int fx_n;
+static int fx_model_ok(dvs_sat_t *s) {
+    for (int i = 0; i < fx_n; i++) {
+        int sat = 0;
+        for (int j = 0; j < 3 && fx_clauses[i][j]; j++) {
+            dvs_sat_lit_t l = fx_clauses[i][j];
+            dvs_sat_var_t v = l < 0 ? -l : l;
+            if (dvs_sat_value(s, v) == l) sat = 1;
+        }
+        if (!sat) return 0;
+    }
+    return 1;
+}
+static void test_factor_extension_vars(void) {
+    /* Force 'factor' on whatever the default is: this test is about it. */
+    setenv("DV_CADICAL_FACTOR", "1", 1);
+    dvs_sat_t *s = dvs_sat_new_backend(NULL, DVS_SAT_BACKEND_CADICAL);
+    fx_state = 2;
+    fx_n = 0;
+    for (int a = 1; a <= 8; a++)
+        for (int b = 9; b <= 16; b++) {
+            fx_clauses[fx_n][0] = a; fx_clauses[fx_n][1] = b; fx_clauses[fx_n][2] = 0;
+            fx_n++;
+        }
+    for (int i = 0; i < FX_N * 4; i++) {
+        for (int j = 0; j < 3; j++) {
+            dvs_sat_lit_t v = (dvs_sat_lit_t)(1 + fx_rand() % FX_N);
+            fx_clauses[fx_n][j] = (fx_rand() & 1) ? v : -v;
+        }
+        fx_n++;
+    }
+    for (int i = 0; i < fx_n; i++) {
+        for (int j = 0; j < 3 && fx_clauses[i][j]; j++) dvs_sat_add(s, fx_clauses[i][j]);
+        dvs_sat_add(s, 0);
+    }
+    CHECK(dvs_sat_solve(s) == DVS_SAT_SAT, "factor: base SAT");
+    CHECK(fx_model_ok(s), "factor: base model satisfies every clause");
+
+    /* First use of FX_N+1 after the solve: the id BVA took for itself. */
+    const dvs_sat_var_t x = FX_N + 1, y = FX_N + 2;
+    dvs_sat_add_binary(s, (dvs_sat_lit_t)x, -1);
+    dvs_sat_add_binary(s, -(dvs_sat_lit_t)x, 2);
+    fx_clauses[fx_n][0] = (dvs_sat_lit_t)x; fx_clauses[fx_n][1] = -1; fx_clauses[fx_n][2] = 0; fx_n++;
+    fx_clauses[fx_n][0] = -(dvs_sat_lit_t)x; fx_clauses[fx_n][1] = 2; fx_clauses[fx_n][2] = 0; fx_n++;
+    int rc = dvs_sat_solve(s);
+    CHECK(rc == DVS_SAT_SAT || rc == DVS_SAT_UNSAT, "factor: solve after new variable");
+    if (rc == DVS_SAT_SAT)
+        CHECK(fx_model_ok(s), "factor: model after new variable satisfies every clause");
+
+    /* Push selectors are minted above the highest variable seen. */
+    dvs_sat_push(s);
+    dvs_sat_add_unit(s, (dvs_sat_lit_t)y);
+    rc = dvs_sat_solve(s);
+    CHECK(rc != DVS_SAT_UNKNOWN, "factor: solve inside a frame");
+    if (rc == DVS_SAT_SAT) {
+        CHECK(dvs_sat_value(s, y) == (dvs_sat_lit_t)y, "factor: frame unit holds");
+        CHECK(fx_model_ok(s), "factor: frame model satisfies every clause");
+    }
+    dvs_sat_pop(s);
+
+    /* An assumption on a variable never seen, and its core membership. */
+    const dvs_sat_var_t z = FX_N + 10;
+    dvs_sat_add_binary(s, -(dvs_sat_lit_t)z, -(dvs_sat_lit_t)y);
+    dvs_sat_assume(s, (dvs_sat_lit_t)z);
+    dvs_sat_assume(s, (dvs_sat_lit_t)y);
+    CHECK(dvs_sat_solve(s) == DVS_SAT_UNSAT, "factor: UNSAT under assume(z, y)");
+    CHECK(dvs_sat_failed(s, (dvs_sat_lit_t)z) || dvs_sat_failed(s, (dvs_sat_lit_t)y),
+          "factor: core names z or y");
+    dvs_sat_free(s);
+    unsetenv("DV_CADICAL_FACTOR");
+}
+
 int main(void) {
     if (!dvs_sat_has_cadical()) {
         printf("SKIP: built without DVS_WITH_CADICAL (pure-C build)\n");
@@ -135,6 +225,7 @@ int main(void) {
     test_incremental_add();
     test_push_pop_scoping();
     test_nested_scoping();
+    test_factor_extension_vars();
     if (failures) { fprintf(stderr, "%d failures\n", failures); return 1; }
     printf("all cadical backend tests passed\n");
     return 0;
