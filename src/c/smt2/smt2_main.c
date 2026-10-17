@@ -266,6 +266,21 @@ static void _close_diag(FILE *f) {
 static int g_exit_satcomp;
 
 /* The exit status for a finished session (plan D3, --help). */
+/* The process is about to exit, so freeing the solver state (every CaDiCaL
+ * clause and watch list, the AIG, the pools) only costs time: ~5% of an
+ * incremental session. Skip it, unless a sanitizer build or DV_FULL_TEARDOWN
+ * (leak checks, the allocation tracer) wants the full teardown. */
+static int _full_teardown(void) {
+#if defined(__SANITIZE_ADDRESS__)
+    return 1;
+#elif defined(__has_feature)
+#  if __has_feature(address_sanitizer) || __has_feature(leak_sanitizer)
+    return 1;
+#  endif
+#endif
+    return getenv("DV_FULL_TEARDOWN") != NULL;
+}
+
 static int _exit_status(const Smt2Frontend *fe, int internal_error) {
     if (internal_error)     return SMT2_EXIT_INTERNAL;
     if (fe->n_input_errors) return SMT2_EXIT_INPUT_ERROR;
@@ -338,8 +353,11 @@ static int _run_batch(FILE *f, int show_stats, int verilator_mode) {
     if (failed && exit_code != SMT2_EXIT_INPUT_ERROR) exit_code = g_exit_satcomp ? 0 : SMT2_EXIT_UNKNOWN;
 
     smt2_oracle_finish(orc);
-    smt2_frontend_destroy(&fe);
-    sexpr_arena_destroy(&arena);
+    fflush(stdout);
+    if (_full_teardown()) {
+        smt2_frontend_destroy(&fe);
+        sexpr_arena_destroy(&arena);
+    }
     _close_diag(err_fp);
     free(buf);
     return exit_code;
@@ -407,8 +425,11 @@ static int _run_interactive(FILE *f, int show_stats, int verilator_mode) {
         exit_code = g_exit_satcomp ? 0 : SMT2_EXIT_UNKNOWN;
 
     smt2_oracle_finish(orc);
-    smt2_frontend_destroy(&fe);
-    sexpr_arena_destroy(&arena);
+    fflush(stdout);
+    if (_full_teardown()) {
+        smt2_frontend_destroy(&fe);
+        sexpr_arena_destroy(&arena);
+    }
     _close_diag(err_fp);
     free(cmd_buf.buf);
     return exit_code;
