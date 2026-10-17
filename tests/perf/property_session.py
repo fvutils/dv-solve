@@ -60,20 +60,25 @@ def argv(s, f):
             "boolector": [p, "-i"]}[s] + [str(f)]
 
 
-for spec in os.environ.get("CASES", "crc32x16:8,addtree8x16:3,rotl32:5,mac16:3,fir4:3").split(","):
-    name, L = spec.split(":"); L = int(L); d = d_by[name]
-    W, assume, push, mono = texts(d, L)
-    exp = ["unsat"] * W
-    fa = out_dir / f"{name}_l{L}_assume.smt2"; fa.write_text(assume)
-    fp = out_dir / f"{name}_l{L}_push.smt2"; fp.write_text(push)
-    for s in solvers:
-        env = {"LD_LIBRARY_PATH": ""} if s == "dv" else {}
-        va, ta = run(argv(s, fa), env)
-        vp, tp = run(argv(s, fp), env)
-        tm, vm = 0.0, []
-        for i, m in enumerate(mono):
-            fm = out_dir / f"{name}_l{L}_p{i}.smt2"; fm.write_text(m)
-            v, t = run(argv(s, fm), env); tm += t; vm += v[:1]
-        st = lambda v: "ok" if v == exp else f"{sum(x == 'unsat' for x in v)}/{W} {sorted(set(v))}"
-        print(f"{name} L={L} W={W} {s:9s} assume {ta:7.2f}s {st(va):12s} push {tp:7.2f}s {st(vp):12s} "
-              f"mono {tm:7.2f}s {st(vm)}", flush=True)
+def main():
+    for spec in os.environ.get("CASES", "crc32x16:8,addtree8x16:3,rotl32:5,mac16:3,fir4:3").split(","):
+        name, L = spec.split(":"); L = int(L); d = d_by[name]
+        W, assume, push, mono = texts(d, L)
+        exp = ["unsat"] * W
+        fa = out_dir / f"{name}_l{L}_assume.smt2"; fa.write_text(assume)
+        fp = out_dir / f"{name}_l{L}_push.smt2"; fp.write_text(push)
+        for s in solvers:
+            env = {"LD_LIBRARY_PATH": ""} if s == "dv" else {}
+            va, ta = run(argv(s, fa), env)
+            vp, tp = run(argv(s, fp), env)
+            tm, vm = 0.0, []
+            for i, m in enumerate(mono):
+                fm = out_dir / f"{name}_l{L}_p{i}.smt2"; fm.write_text(m)
+                v, t = run(argv(s, fm), env); tm += t; vm += v[:1]
+            st = lambda v: "ok" if v == exp else f"{sum(x == 'unsat' for x in v)}/{W} {sorted(set(v))}"
+            print(f"{name} L={L} W={W} {s:9s} assume {ta:7.2f}s {st(va):12s} push {tp:7.2f}s {st(vp):12s} "
+                  f"mono {tm:7.2f}s {st(vm)}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

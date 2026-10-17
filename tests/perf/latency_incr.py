@@ -46,18 +46,23 @@ def argv(s, f):
     if s == "dv": return [str(R / "build/dv-solve-smt2"), str(f)]
     p = str(tools.path(s))
     return {"z3": [p, "-smt2"], "bitwuzla": [p], "cvc5": [p, "-i"], "yices": [p, "--incremental"]}[s] + [str(f)]
-solvers = os.environ.get("SOLVERS", "dv,bitwuzla").split(",")
-for spec in os.environ.get("CASES", "crc32x16:8,addtree8x16:3,rotl32:5,mac16:3,fir4:3").split(","):
-    name, L = spec.split(":"); L = int(L); d = d_by[name]
-    mono, incr = texts(d, L)
-    exp = ["unsat" if k == L else "sat" for k in range(1, K + 1)]
-    fi = out_dir / f"{name}_l{L}_incr.smt2"; fi.write_text(incr)
-    for s in solvers:
-        env = {"LD_LIBRARY_PATH": ""} if s == "dv" else {}
-        tm, vm = 0.0, []
-        for k in range(1, K + 1):
-            fm = out_dir / f"{name}_l{L}_k{k}.smt2"; fm.write_text(mono[k])
-            v, t = run(argv(s, fm), env); tm += t; vm += v[:1]
-        vi, ti = run(argv(s, fi), env)
-        print(f"{name} L={L} {s:9s} mono {tm:7.2f}s {'ok' if vm == exp else vm}   "
-              f"incr {ti:7.2f}s {'ok' if vi == exp else vi}", flush=True)
+def main():
+    solvers = os.environ.get("SOLVERS", "dv,bitwuzla").split(",")
+    for spec in os.environ.get("CASES", "crc32x16:8,addtree8x16:3,rotl32:5,mac16:3,fir4:3").split(","):
+        name, L = spec.split(":"); L = int(L); d = d_by[name]
+        mono, incr = texts(d, L)
+        exp = ["unsat" if k == L else "sat" for k in range(1, K + 1)]
+        fi = out_dir / f"{name}_l{L}_incr.smt2"; fi.write_text(incr)
+        for s in solvers:
+            env = {"LD_LIBRARY_PATH": ""} if s == "dv" else {}
+            tm, vm = 0.0, []
+            for k in range(1, K + 1):
+                fm = out_dir / f"{name}_l{L}_k{k}.smt2"; fm.write_text(mono[k])
+                v, t = run(argv(s, fm), env); tm += t; vm += v[:1]
+            vi, ti = run(argv(s, fi), env)
+            print(f"{name} L={L} {s:9s} mono {tm:7.2f}s {'ok' if vm == exp else vm}   "
+                  f"incr {ti:7.2f}s {'ok' if vi == exp else vi}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

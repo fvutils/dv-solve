@@ -6,10 +6,17 @@ Four workloads, each a whole CLI process (so startup cost counts):
   a57   tests/formal/corpus/.../vlsat3_a57.smt2, one-shot
   a67   tests/formal/corpus/.../vlsat3_a67.smt2, one-shot
   vlt   --interactive --mode=verilator on a generated randomize transcript
+  cdl   a57 and a80 one-shot on CaDiCaL (DV_SAT_BACKEND=cadical), 180 s cap
+  cube  a57 and a80 on the cube engine (DV_ENGINE=cube), 180 s cap
+  sess  incremental sessions: crc32x16 L=8 property sessions (push, assume;
+        32 queries each) and the latency-deepening session (incr, 16 queries)
+
+The default set is easy,a57,a67,vlt; name the others with --only.
 
 Usage (from the repo root, with env -u LD_LIBRARY_PATH):
 
   python -m tests.perf.hotspots.hotspots gen-vlt  [--bin B] [--n 300]
+  python -m tests.perf.hotspots.hotspots gen-sess   (needs yosys, tools.lock)
   python -m tests.perf.hotspots.hotspots time     [--bin B ...] [--runs 3] [--only easy,a67]
   python -m tests.perf.hotspots.hotspots profile  [--bin B] [--only a67]
 
@@ -38,6 +45,9 @@ VLSAT = REPO / "tests/formal/corpus/smtcomp2025_parallel/smt2/QF_BV/20210312-Bou
 TRANSCRIPT = OUT / "vlt_transcript.smt2"
 EASY_REPS = 10
 EASY_TIMEOUT = 30
+HARD_TIMEOUT = 180
+SESS = [OUT / "crc32x16_l8_push.smt2", OUT / "crc32x16_l8_assume.smt2",
+        OUT / "crc32x16_l8_incr.smt2"]
 
 
 def _easy_list():
@@ -66,14 +76,32 @@ def gen_vlt(binp: Path, n: int, out: Path = TRANSCRIPT):
     print(f"wrote {out}", file=sys.stderr)
 
 
+def gen_sess():
+    """Write the sess workload's sessions (the generators' texts(), no solving)."""
+    sys.path[:0] = [str(REPO), str(REPO / "src"), str(REPO / "tests/formal")]
+    import gen_codegen_equiv as C
+    from tests.perf import latency_incr, property_session
+    OUT.mkdir(exist_ok=True)
+    d = C._crc32(16)
+    _, assume, push, _ = property_session.texts(d, 8)
+    _, incr = latency_incr.texts(d, 8)
+    for f, t in zip(SESS, (push, assume, incr)):
+        f.write_text(t)
+        print(f"wrote {f}", file=sys.stderr)
+
+
 def _workloads(binp: Path):
-    """name -> list of (argv, stdin path or None)."""
+    """name -> list of (argv, stdin path or None[, env dict, timeout s])."""
     easy = [([str(binp), str(f)], None) for f in _easy_list()] * EASY_REPS
+    hard = [str(VLSAT / "vlsat3_a57.smt2"), str(VLSAT / "vlsat3_a80.smt2")]
     return {
         "easy": easy,
         "a57": [([str(binp), str(VLSAT / "vlsat3_a57.smt2")], None)],
         "a67": [([str(binp), str(VLSAT / "vlsat3_a67.smt2")], None)],
         "vlt": [([str(binp), "--interactive", "--mode=verilator"], TRANSCRIPT)],
+        "cdl": [([str(binp), f], None, {"DV_SAT_BACKEND": "cadical"}, HARD_TIMEOUT) for f in hard],
+        "cube": [([str(binp), f], None, {"DV_ENGINE": "cube"}, HARD_TIMEOUT) for f in hard],
+        "sess": [([str(binp), str(f)], None) for f in SESS],
     }
 
 
@@ -83,8 +111,11 @@ def _script(name, cmds, tag=""):
     OUT.mkdir(exist_ok=True)
     script = OUT / f"run_{name}{tag}.sh"
     lines = ["#!/bin/sh"]
-    for argv, stdin in cmds:
-        lines.append(f"timeout {EASY_TIMEOUT} " + " ".join(f"'{a}'" for a in argv) +
+    for argv, stdin, *rest in cmds:
+        env = rest[0] if rest else {}
+        tmo = rest[1] if len(rest) > 1 else EASY_TIMEOUT
+        lines.append("".join(f"{k}={v} " for k, v in env.items()) +
+                     f"timeout {tmo} " + " ".join(f"'{a}'" for a in argv) +
                      (f" < '{stdin}'" if stdin else " < /dev/null") + " > /dev/null 2>&1")
     script.write_text("\n".join(lines) + "\n")
     script.chmod(0o755)
@@ -101,9 +132,15 @@ def _names(only):
     return only.split(",") if only else ["easy", "a57", "a67", "vlt"]
 
 
-def cmd_time(bins, runs, only):
+def _ensure_inputs(binp, only):
     if "vlt" in _names(only) and not TRANSCRIPT.exists():
-        gen_vlt(bins[0], 300)
+        gen_vlt(binp, 300)
+    if "sess" in _names(only) and not all(f.exists() for f in SESS):
+        gen_sess()
+
+
+def cmd_time(bins, runs, only):
+    _ensure_inputs(bins[0], only)
     res = collections.defaultdict(list)
     scripts = {(n, b): _script(n, _workloads(b)[n], f"_{i}")
                for i, b in enumerate(bins) for n in _names(only)}
@@ -164,8 +201,7 @@ def _group(data: Path, binp: Path, top=16):
 
 def cmd_profile(binp, only):
     OUT.mkdir(exist_ok=True)
-    if "vlt" in _names(only) and not TRANSCRIPT.exists():
-        gen_vlt(binp, 300)
+    _ensure_inputs(binp, only)
     w = _workloads(binp)
     for name in _names(only):
         data = OUT / f"perf_{name}.data"
@@ -185,6 +221,7 @@ def main():
     g = sub.add_parser("gen-vlt")
     g.add_argument("--bin", default=str(REPO / "build/dv-solve-smt2"))
     g.add_argument("--n", type=int, default=300)
+    sub.add_parser("gen-sess")
     t = sub.add_parser("time")
     t.add_argument("--bin", action="append")
     t.add_argument("--runs", type=int, default=3)
@@ -195,6 +232,8 @@ def main():
     a = ap.parse_args()
     if a.cmd == "gen-vlt":
         gen_vlt(Path(a.bin).resolve(), a.n)
+    elif a.cmd == "gen-sess":
+        gen_sess()
     elif a.cmd == "time":
         cmd_time([Path(b).resolve() for b in (a.bin or [REPO / "build/dv-solve-smt2"])],
                  a.runs, a.only)
