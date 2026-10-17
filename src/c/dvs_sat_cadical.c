@@ -243,19 +243,16 @@ void *dvs_sat_cadical_create(dvs_alloc_t *alloc, const dvs_sat_vtbl **vt_out) {
         return NULL;
     }
     ccadical_set_option(c->solver, "quiet", 1);
-    /* CaDiCaL 3.x defaults to checking that every variable is declared before
-     * use (factorcheck=1, active while the 'factor' technique is on). Our seam
-     * uses the classic IPASIR streaming contract where add() implicitly defines
-     * variables, so disable the check (this does not disable 'factor' itself). */
-    ccadical_set_option(c->solver, "factorcheck", 0);
-    /* No bounded variable addition: 'factor' mints extension variables past
-     * our max var during a solve, and our variable ids are AIG node ids, so the
-     * next clause added after that solve (an incremental assert, an array
-     * lemma) collides with one and CaDiCaL aborts. Every CaDiCaL user here is
-     * incremental. DV_CADICAL_FACTOR=1 turns it on for A/B tests. */
+    /* Bounded variable addition ('factor') stays on: every variable we use is
+     * declared (cd_declare), so BVA's extension variables never collide with
+     * ours. factorcheck=2 makes CaDiCaL abort on any literal that was not
+     * declared, so a missed translation fails loudly instead of silently
+     * sharing an extension variable. DV_CADICAL_FACTOR=0 turns factor off
+     * for A/B tests. */
+    ccadical_set_option(c->solver, "factorcheck", 2);
     {
         const char *f = getenv("DV_CADICAL_FACTOR");
-        ccadical_set_option(c->solver, "factor", f && f[0] == '1' ? 1 : 0);
+        if (f && f[0] == '0') ccadical_set_option(c->solver, "factor", 0);
     }
     *vt_out = &CADICAL_VTBL;
     return c;
