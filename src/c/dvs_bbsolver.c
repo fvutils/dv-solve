@@ -220,6 +220,20 @@ struct dvs_bbsolver_s {
     /* Variable-list entries bb_grow_vars has seen; a pop sets refill. */
     uint32_t        seen_vars;
     int             refill;
+    /* Session: the problem's variable list as arrays, oldest first. The list
+     * only grows at the newest end and a pop cuts entries from that end, so
+     * a sync walks only the entries added since the last one, and a refill
+     * after a pop needs no walk at all. */
+    dvs_expr_t     *sp_ref;      /* VarSpec at each list position */
+    uint32_t       *sp_id;       /* its var_id */
+    uint32_t       *sp_prev;     /* position + 1 of the previous spec of that id, or 0 */
+    uint32_t        sp_n, sp_cap;
+    uint32_t       *sp_last;     /* by var id: position + 1 of its newest spec, or 0 */
+    uint32_t        sp_last_cap;
+    dvs_expr_t     *sp_new;      /* scratch: refs of the entries added since */
+    uint32_t        sp_new_cap;
+    uint32_t        refill_from; /* lowest var id a pop cleared, while refill */
+    int             sp_failed;   /* out of memory once: always walk the list */
     /* assert_top guards its assertion with the selector of scope
      * assert_frame - 1 (0: none), and tags it in assert_tags. */
     uint32_t        assert_frame;
@@ -2012,6 +2026,7 @@ void dvs_bbsolver_free(dvs_bbsolver_t *S) {
     free(S->reach_mark);
     free(S->rhs_var);
     free(S->slice_head);
+    free(S->sp_ref); free(S->sp_id); free(S->sp_prev); free(S->sp_last); free(S->sp_new);
     free(S->uses);
     free(S->fo_seen);
     free(S->frames);
@@ -3542,31 +3557,12 @@ static void bb_fill_vars(dvs_bbsolver_t *S, uint32_t from, uint32_t walk) {
     }
 }
 
-static void bb_grow_vars(dvs_bbsolver_t *S) {
-    /* A session walks only the variables added since its last sync (the
-     * list is newest first and only grows between pops); after a pop, all
-     * of them, to refill the entries the pop cleared (ids are reused). */
-    uint32_t walk = UINT32_MAX;
-    if (S->sess && !S->refill && S->problem->n_vars >= S->seen_vars)
-        walk = S->problem->n_vars - S->seen_vars;
-    uint32_t max_id = 0, k = 0; int any = 0;
-    for (dvs_expr_t cur = S->problem->vars_head; cur != EXPR_NULL && k < walk; k++) {
-        VarSpec *vs = (VarSpec *)POOL_PTR(S->problem, cur);
-        if (!any || vs->var_id > max_id) { max_id = vs->var_id; any = 1; }
-        cur = vs->next;
-    }
-    uint32_t need = any ? max_id + 1 : 0;
-    if (need <= S->n_vars) {
-        if (S->sess) {
-            bb_fill_vars(S, 0, walk);
-            S->seen_vars = S->problem->n_vars;
-            S->refill = 0;
-        }
-        return;
-    }
+/* Grow the per-variable tables to `need` entries. Returns 0, or -1 on out of
+ * memory with n_vars unchanged, so every index stays in range. */
+static int bb_resize_vars(dvs_bbsolver_t *S, uint32_t need) {
     uint32_t old = S->n_vars;
     bb_var_t *nv = (bb_var_t *)xalloc(S->alloc, need * sizeof(bb_var_t));
-    if (!nv) return;   /* OOM: leave as-is; assert's var_id<n_vars guard holds */
+    if (!nv) return -1;   /* OOM: leave as-is; assert's var_id<n_vars guard holds */
     memset(nv, 0, need * sizeof(bb_var_t));
     if (S->vars) {
         memcpy(nv, S->vars, old * sizeof(bb_var_t));
@@ -3581,7 +3577,7 @@ static void bb_grow_vars(dvs_bbsolver_t *S) {
             xfree(S->alloc, S->subst, old * sizeof(dvs_expr_t));
             S->subst = ns;
         } else {
-            return;
+            return -1;
         }
     }
     if (S->slice_head) {
@@ -3590,7 +3586,7 @@ static void bb_grow_vars(dvs_bbsolver_t *S) {
             for (uint32_t i = old; i < need; i++) nh[i] = BB_NO_SLICE;
             S->slice_head = nh;
         } else {
-            return;   /* OOM: leave n_vars as-is so every index stays in range */
+            return -1;   /* OOM: leave n_vars as-is so every index stays in range */
         }
     }
     if (S->resolving) {
@@ -3601,7 +3597,7 @@ static void bb_grow_vars(dvs_bbsolver_t *S) {
             xfree(S->alloc, S->resolving, old * sizeof(uint8_t));
             S->resolving = nr;
         } else {
-            return;
+            return -1;
         }
     }
     if (S->rhs_var) {
@@ -3615,7 +3611,128 @@ static void bb_grow_vars(dvs_bbsolver_t *S) {
         }
     }
     S->n_vars = need;
-    bb_fill_vars(S, S->sess ? 0 : old, walk);
+    return 0;
+}
+
+static void bb_fill_one(dvs_bbsolver_t *S, uint32_t v, dvs_expr_t ref) {
+    const VarSpec *vs = (const VarSpec *)POOL_PTR(S->problem, ref);
+    bb_var_t *bv = &S->vars[v];
+    bv->width = vs->width; bv->is_signed = vs->is_signed;
+    bv->defined = 1; bv->lo = vs->lo; bv->hi = vs->hi;
+}
+
+/* Grow a zero-filled array to at least `need` entries (doubling). */
+static int bb_grow_u32(uint32_t **a, uint32_t *cap, uint32_t need) {
+    if (need <= *cap) return 0;
+    uint32_t nc = *cap ? *cap : 1024;
+    while (nc < need) nc *= 2;
+    uint32_t *t = (uint32_t *)realloc(*a, (size_t)nc * sizeof(uint32_t));
+    if (!t) return -1;
+    memset(t + *cap, 0, (size_t)(nc - *cap) * sizeof(uint32_t));
+    *a = t;
+    *cap = nc;
+    return 0;
+}
+
+/* Session form of bb_grow_vars: bring the list arrays up to date with the
+ * problem's list, then fill the entries of the new specs, and after a pop the
+ * entries it cleared, each from the newest spec of its id (what a walk of the
+ * newest-first list would find first). Returns -1 on out of memory, for the
+ * caller to fall back to the walk. */
+static int bb_sess_grow_vars(dvs_bbsolver_t *S) {
+    uint32_t N = S->problem->n_vars;
+    /* Walk from the newest entry down to the first position whose spec is
+     * unchanged. Specs are never freed or re-linked (the builder does not
+     * reclaim its pool), so everything older than that is unchanged too. */
+    uint32_t pos = N, k = 0;
+    int found = 0;
+    for (dvs_expr_t cur = S->problem->vars_head; cur != EXPR_NULL && pos > 0; ) {
+        if (pos - 1 < S->sp_n && S->sp_ref[pos - 1] == cur) { found = 1; break; }
+        if (k == S->sp_new_cap) {
+            uint32_t nc = S->sp_new_cap ? 2 * S->sp_new_cap : 256;
+            dvs_expr_t *t = (dvs_expr_t *)realloc(S->sp_new, nc * sizeof(dvs_expr_t));
+            if (!t) return -1;
+            S->sp_new = t; S->sp_new_cap = nc;
+        }
+        S->sp_new[k++] = cur;
+        cur = ((const VarSpec *)POOL_PTR(S->problem, cur))->next;
+        pos--;
+    }
+    if (!found && pos != 0) return -1;    /* list shorter than its count */
+    uint32_t common = pos;
+    if (N > S->sp_cap) {
+        uint32_t nc = S->sp_cap ? S->sp_cap : 1024;
+        while (nc < N) nc *= 2;
+        dvs_expr_t *r = (dvs_expr_t *)realloc(S->sp_ref, (size_t)nc * sizeof(dvs_expr_t));
+        if (!r) return -1;
+        S->sp_ref = r;
+        uint32_t *i = (uint32_t *)realloc(S->sp_id, (size_t)nc * sizeof(uint32_t));
+        if (!i) return -1;
+        S->sp_id = i;
+        uint32_t *pv = (uint32_t *)realloc(S->sp_prev, (size_t)nc * sizeof(uint32_t));
+        if (!pv) return -1;
+        S->sp_prev = pv;
+        S->sp_cap = nc;
+    }
+    /* Drop the positions a pop cut, restoring each id's newest spec. */
+    for (uint32_t p = S->sp_n; p-- > common; )
+        S->sp_last[S->sp_id[p]] = S->sp_prev[p];
+    S->sp_n = common;
+    /* Append the new entries, oldest first. */
+    uint32_t max_id = 0; int any = 0;
+    for (uint32_t i = k; i-- > 0; ) {
+        dvs_expr_t ref = S->sp_new[i];
+        uint32_t v = ((const VarSpec *)POOL_PTR(S->problem, ref))->var_id;
+        if (bb_grow_u32(&S->sp_last, &S->sp_last_cap, v + 1) != 0) return -1;
+        uint32_t p = S->sp_n++;
+        S->sp_ref[p] = ref;
+        S->sp_id[p] = v;
+        S->sp_prev[p] = S->sp_last[v];
+        S->sp_last[v] = p + 1;
+        if (!any || v > max_id) { max_id = v; any = 1; }
+    }
+    if (any && max_id + 1 > S->n_vars && bb_resize_vars(S, max_id + 1) != 0)
+        return 0;   /* OOM: tables unchanged; assert's var_id<n_vars guard holds */
+    for (uint32_t p = common; p < S->sp_n; p++) {
+        uint32_t v = S->sp_id[p];
+        if (v < S->n_vars && !S->vars[v].defined)
+            bb_fill_one(S, v, S->sp_ref[S->sp_last[v] - 1]);
+    }
+    if (S->refill) {
+        uint32_t top = S->n_vars < S->sp_last_cap ? S->n_vars : S->sp_last_cap;
+        for (uint32_t v = S->refill_from; v < top; v++)
+            if (!S->vars[v].defined && S->sp_last[v])
+                bb_fill_one(S, v, S->sp_ref[S->sp_last[v] - 1]);
+    }
+    S->seen_vars = N;
+    S->refill = 0;
+    S->refill_from = UINT32_MAX;
+    return 0;
+}
+
+static void bb_grow_vars(dvs_bbsolver_t *S) {
+    if (S->sess && !S->sp_failed) {
+        if (bb_sess_grow_vars(S) == 0) return;
+        S->sp_failed = 1;    /* out of memory: walk from now on */
+        S->refill = 1;
+    }
+    /* A session walks only the variables added since its last sync (the
+     * list is newest first and only grows between pops); after a pop, all
+     * of them, to refill the entries the pop cleared (ids are reused). */
+    uint32_t walk = UINT32_MAX;
+    if (S->sess && !S->refill && S->problem->n_vars >= S->seen_vars)
+        walk = S->problem->n_vars - S->seen_vars;
+    uint32_t max_id = 0, k = 0; int any = 0;
+    for (dvs_expr_t cur = S->problem->vars_head; cur != EXPR_NULL && k < walk; k++) {
+        VarSpec *vs = (VarSpec *)POOL_PTR(S->problem, cur);
+        if (!any || vs->var_id > max_id) { max_id = vs->var_id; any = 1; }
+        cur = vs->next;
+    }
+    uint32_t need = any ? max_id + 1 : 0;
+    uint32_t old = S->n_vars;
+    if (need > S->n_vars && bb_resize_vars(S, need) != 0) return;
+    if (need > old || S->sess)
+        bb_fill_vars(S, S->sess ? 0 : old, walk);
     if (S->sess) {
         S->seen_vars = S->problem->n_vars;
         S->refill = 0;
@@ -3761,6 +3878,7 @@ int dvs_bbsolver_sess_begin(dvs_bbsolver_t *S) {
         for (uint32_t i = 0; i < n; i++) S->slice_head[i] = BB_NO_SLICE;
     }
     S->sess = 1;
+    S->refill_from = UINT32_MAX;
     return 0;
 }
 
@@ -3813,6 +3931,7 @@ int dvs_bbsolver_sess_pop(dvs_bbsolver_t *S) {
     S->n_slices  = f->n_slices;
     S->sub_floor = S->n_frames ? S->frames[S->n_frames - 1].var_mark : 0;
     S->refill = 1;
+    if (f->var_mark < S->refill_from) S->refill_from = f->var_mark;
     free(S->node_val);
     S->node_val = NULL;
     S->last_result = DVS_BB_UNKNOWN;
