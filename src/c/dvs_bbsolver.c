@@ -67,7 +67,23 @@ typedef struct {
     uint32_t       n_slices;    /* slices at the push */
 } bb_frame_t;
 
-/* Memoization cache entry — one per dvs_expr_t byte offset in the pool. */
+/* Per-node tables (the memo cache, uses[], fo_seen[]) are indexed by
+ * BB_SLOT(ref). Every expression node is at least 1 << BB_SLOT_SHIFT bytes
+ * (asserted below), so two nodes never share a slot, and the tables need one
+ * entry per 8 pool bytes rather than one per byte. */
+#define BB_SLOT_SHIFT 3
+#define BB_SLOT(ref)  ((uint32_t)(ref) >> BB_SLOT_SHIFT)
+#define BB_SLOTS(pool_used) (((uint32_t)(pool_used) + (1u << BB_SLOT_SHIFT) - 1) >> BB_SLOT_SHIFT)
+#define BB_NODE_MIN(T) _Static_assert(sizeof(T) >= (1u << BB_SLOT_SHIFT), \
+                                      #T " is smaller than a memo slot")
+BB_NODE_MIN(ExprConst);     BB_NODE_MIN(ExprConstWide); BB_NODE_MIN(ExprVar);
+BB_NODE_MIN(ExprBinary);    BB_NODE_MIN(ExprUnary);     BB_NODE_MIN(ExprITE);
+BB_NODE_MIN(ExprInRange);   BB_NODE_MIN(ExprInSet);     BB_NODE_MIN(ExprInRanges);
+BB_NODE_MIN(ExprExtend);    BB_NODE_MIN(ExprSvCast);    BB_NODE_MIN(ExprCast);
+BB_NODE_MIN(ExprExtract);   BB_NODE_MIN(ExprConcat);    BB_NODE_MIN(ExprSum);
+BB_NODE_MIN(ExprCountones); BB_NODE_MIN(ExprClog2);     BB_NODE_MIN(ExprArraySelect);
+
+/* Memoization cache entry — one per node slot (BB_SLOT). */
 typedef struct {
     dvs_bv_t bv;      /* size == 0 marks "not yet bit-blasted" */
 } bb_cache_entry_t;
@@ -127,7 +143,7 @@ struct dvs_bbsolver_s {
      * `concat` of a zero and substituted variables passed through to what
      * they wrap. A sum used once may be flattened into its user
      * (dvs_bbsum); one used more often is kept, so it stays shared. */
-    uint8_t        *uses;        /* size uses_cap, or NULL */
+    uint8_t        *uses;        /* by BB_SLOT; size uses_cap, or NULL */
     uint32_t        uses_cap;
     uint8_t        *fo_seen;     /* count_fanout's visited set, size uses_cap */
 
@@ -139,7 +155,7 @@ struct dvs_bbsolver_s {
     uint64_t        n_substs;    /* statistics */
 
     /* Memoization of bit-blast results by dvs_expr_t. Sparse array indexed
-     * by dvs_expr_t (byte offset into the pool). EXPR_CONST nodes are not
+     * by BB_SLOT(dvs_expr_t); cache_cap counts slots. EXPR_CONST nodes are not
      * memoized because their result depends on the caller's hint_width;
      * every other node has a natural width that doesn't depend on hint
      * (variables ignore hint, ops widen to max(operands)). */
@@ -875,12 +891,13 @@ static void count_fanout_from(dvs_bbsolver_t *S, const dvs_expr_t *roots,
     #define FO_EDGE(C) do {                                                    \
         dvs_expr_t c_ = (C);                                                   \
         for (int g_ = 0; g_ < 64 && c_ != EXPR_NULL; g_++) {                   \
-            if (c_ >= cap) break;                                              \
-            if (S->uses[c_] < 255) S->uses[c_]++;                              \
+            uint32_t s_ = BB_SLOT(c_);                                         \
+            if (s_ >= cap) break;                                              \
+            if (S->uses[s_] < 255) S->uses[s_]++;                              \
             dvs_expr_t in_ = fanout_inner(S, c_);                              \
             if (in_ != EXPR_NULL) { c_ = in_; continue; }                      \
-            if (!seen[c_]) {                                                   \
-                seen[c_] = 1;                                                  \
+            if (!seen[s_]) {                                                   \
+                seen[s_] = 1;                                                  \
                 if (n == scap) { size_t nc_ = scap ? 2 * scap : 256;           \
                     dvs_expr_t *t_ = (dvs_expr_t *)realloc(stk, nc_ * sizeof(*t_)); \
                     if (!t_) goto fail;                                        \
@@ -1199,7 +1216,7 @@ static dvs_bv_t err_bv(dvs_bbsolver_t *S, const char *msg) {
  * AND/OR evaluator manages on its explicit stack (and memoizes), as opposed to a
  * leaf operand it blasts directly via bb_predicate. */
 static int bb_is_andor_node(dvs_bbsolver_t *S, dvs_expr_t rf) {
-    if (rf == EXPR_NULL || rf >= S->cache_cap) return 0;
+    if (rf == EXPR_NULL || BB_SLOT(rf) >= S->cache_cap) return 0;
     ExprKind *kk = (ExprKind *)POOL_PTR(S->problem, rf);
     return kk && *kk == EXPR_BINARY &&
            (((const ExprBinary *)kk)->op == DVS_BIN_AND ||
@@ -1302,7 +1319,7 @@ static BB_NOINLINE dvs_bv_t bb_binary(dvs_bbsolver_t *S, const ExprBinary *b, dv
          * (DV_BB_NO_MEMO) or the ref is out of cache range (the only path that
          * can still deep-recurse, both non-default). */
         int memo = !S->no_memo && S->cache != NULL;
-        if (!memo || ref >= S->cache_cap) {
+        if (!memo || BB_SLOT(ref) >= S->cache_cap) {
             dvs_bv_t a = bb_predicate(S, b->lhs);
             dvs_bv_t c = bb_predicate(S, b->rhs);
             if (S->had_error) return a;
@@ -1320,7 +1337,7 @@ static BB_NOINLINE dvs_bv_t bb_binary(dvs_bbsolver_t *S, const ExprBinary *b, dv
         } while (0)
         /* operand predicate: cached AND/OR result, else blast the leaf. */
         #define BB_OPND(RF) ( (bb_is_andor_node(S, (RF)) &&                    \
-            S->cache[(RF)].bv.size != 0) ? S->cache[(RF)].bv                   \
+            S->cache[BB_SLOT(RF)].bv.size != 0) ? S->cache[BB_SLOT(RF)].bv     \
                                          : bb_predicate(S, (RF)) )
         BB_PUSH(ref, 0);
         while (n > 0) {
@@ -1328,7 +1345,7 @@ static BB_NOINLINE dvs_bv_t bb_binary(dvs_bbsolver_t *S, const ExprBinary *b, dv
             const ExprBinary *nb =
                 (const ExprBinary *)POOL_PTR(S->problem, it.ref);
             if (it.phase == 0) {
-                if (S->cache[it.ref].bv.size != 0) continue;   /* shared: done */
+                if (S->cache[BB_SLOT(it.ref)].bv.size != 0) continue; /* shared */
                 BB_PUSH(it.ref, 1);                            /* combine later */
                 if (bb_is_andor_node(S, nb->rhs)) BB_PUSH(nb->rhs, 0);
                 if (bb_is_andor_node(S, nb->lhs)) BB_PUSH(nb->lhs, 0); /* lhs 1st */
@@ -1337,14 +1354,14 @@ static BB_NOINLINE dvs_bv_t bb_binary(dvs_bbsolver_t *S, const ExprBinary *b, dv
                 if (S->had_error) { free(stk); return a; }
                 dvs_bv_t c = BB_OPND(nb->rhs);
                 if (S->had_error) { free(stk); return c; }
-                S->cache[it.ref].bv = (nb->op == DVS_BIN_AND)
+                S->cache[BB_SLOT(it.ref)].bv = (nb->op == DVS_BIN_AND)
                     ? dvs_bb_and(S->bb, a, c) : dvs_bb_or(S->bb, a, c);
             }
         }
         #undef BB_PUSH
         #undef BB_OPND
         free(stk);
-        return S->cache[ref].bv;
+        return S->cache[BB_SLOT(ref)].bv;
     }
     case DVS_BIN_EQ:
     case DVS_BIN_NEQ: {
@@ -1429,7 +1446,8 @@ static BB_NOINLINE dvs_bv_t bb_binary(dvs_bbsolver_t *S, const ExprBinary *b, dv
         switch (b->op) {
         case DVS_BIN_ADD: {
             dvs_bv_t sum = dvs_bbsum_add(S->sum, S->bb, l, r,
-                                 S->uses && ref < S->uses_cap && S->uses[ref] <= 1);
+                                 S->uses && BB_SLOT(ref) < S->uses_cap &&
+                                 S->uses[BB_SLOT(ref)] <= 1);
             dvs_bbword_note_add(S->word, l, r, sum);
             return sum;
         }
@@ -1764,8 +1782,8 @@ static dvs_bv_t bb_expr(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t hint_width) 
      * caller context) so it stays uncached and cheap. DV_BB_NO_MEMO
      * disables the cache for debugging. */
     int memoize = (*kp != EXPR_CONST) && !S->no_memo;
-    if (memoize && ref < S->cache_cap && S->cache[ref].bv.size != 0) {
-        return S->cache[ref].bv;
+    if (memoize && BB_SLOT(ref) < S->cache_cap && S->cache[BB_SLOT(ref)].bv.size != 0) {
+        return S->cache[BB_SLOT(ref)].bv;
     }
     /* Nested deeper than the stack can hold: unsupported, as for SUM below. */
     if (dvs_stack_low(&S->sg)) {
@@ -1798,8 +1816,8 @@ static dvs_bv_t bb_expr(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t hint_width) 
         { dvs_bv_t e = { NULL, 0 }; return e; }
     }
 
-    if (memoize && !S->had_error && ref < S->cache_cap) {
-        S->cache[ref].bv = out;
+    if (memoize && !S->had_error && BB_SLOT(ref) < S->cache_cap) {
+        S->cache[BB_SLOT(ref)].bv = out;
     }
     return out;
 }
@@ -1956,10 +1974,10 @@ static dvs_bbsolver_t *bbsolver_new_ex(dvs_alloc_t *alloc, dvs_problem_t *proble
         }
     }
 
-    /* Memoization cache: sized to the pool's current used range, since
-     * ExprRefs are byte offsets and never exceed used. Zero-initialized
+    /* Memoization cache: one slot per node position in the pool's current
+     * used range (ExprRefs are byte offsets below used). Zero-initialized
      * (bv.size == 0 marks "not yet bit-blasted"). */
-    S->cache_cap = dvs_pool_used(&problem->pool);
+    S->cache_cap = BB_SLOTS(dvs_pool_used(&problem->pool));
     if (S->cache_cap > 0) {
         S->cache = (bb_cache_entry_t *)xalloc(alloc,
                                               S->cache_cap * sizeof(bb_cache_entry_t));
@@ -3613,7 +3631,7 @@ int dvs_bbsolver_rebase(dvs_bbsolver_t *S, dvs_problem_t *problem) {
     S->problem = problem;
     /* Extend the memo cache over the new pool range, so shared subterms of the
      * added constraints are blasted once. */
-    uint32_t cap = dvs_pool_used(&problem->pool);
+    uint32_t cap = BB_SLOTS(dvs_pool_used(&problem->pool));
     if (cap > S->cache_cap) {
         if (cap < 2 * S->cache_cap) cap = 2 * S->cache_cap;   /* amortized growth */
         bb_cache_entry_t *nc = (bb_cache_entry_t *)xalloc(S->alloc,
