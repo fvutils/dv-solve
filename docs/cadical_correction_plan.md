@@ -11,15 +11,15 @@ for Phase S). This file is the resume point: keep the status table and each item
 | C0 | Measurement harness: CaDiCaL, cube and session workloads | done (05a2b6d) | `cdl`, `cube`, `sess`, `gen-sess` |
 | C1 | Reproduce the original `factor` id collision as a test | done (with C2) | C test; real suites never hit it |
 | C2 | Variable translation layer in `dvs_sat_cadical.c` | done | +1.2–1.5% instructions on `sess`; pytest same 29 failures as main |
-| C3 | Turn `factor` back on, with `factorcheck=2` | not started | |
-| C4 | Soundness gates for C2+C3 | not started | |
-| C5 | Measure, and decide whether `factor` needs a size gate | not started | |
+| C3 | Turn `factor` back on, with `factorcheck=2` | done (d94ad27) | a57 9.0 s, a80 3.5 s on CaDiCaL (were timeouts) |
+| C4 | Soundness gates for C2+C3 | done | all clean; see Log |
+| C5 | Measure, and decide whether `factor` needs a size gate | partial | no size gate needed; corpus sweep stopped (low memory) at 60/93, no disagreements |
 | C6 | Re-evaluate cube/portfolio routing with BVA on (follow-up) | not started | |
-| S1 | `_find_var`: keep the name index across pops (A2) | written, gates pending | |
-| S2 | Bit-blast memo keyed by node, not pool byte (A1 = malloc plan P1) | written, gates pending | |
-| S3 | `bb_grow_vars`: doubling growth, no full re-walk after pop (A3 = P7) | written, gates pending | S1–S3: push −56%, assume −52%, incr −36% task-clock |
-| S4 | `dvs_affine_check`: persistent scratch (A4) | not started | |
-| S5 | CLI: skip solver teardown at process exit (A6, optional) | not started | |
+| S1 | `_find_var`: keep the name index across pops (A2) | done (bbc3361) | |
+| S2 | Bit-blast memo keyed by node, not pool byte (A1 = malloc plan P1) | done (c86813b) | Verilator draws byte-identical |
+| S3 | `bb_grow_vars`: no full re-walk after pop (A3) | done (169ce87) | S1–S3: push −56%, assume −52%, incr −36% task-clock |
+| S4 | `dvs_affine_check`: persistent scratch (A4) | dropped | no longer visible after S1–S3 |
+| S5 | CLI: skip solver teardown at process exit (A6, optional) | done | −2.6 to −2.8% instructions |
 
 ## Ground rules
 
@@ -151,7 +151,10 @@ from the 21 noted earlier; they are pre-existing and identical on both sides.
   than silently, which matches the loud-fail policy.
 - Update the comment block at `dvs_sat_cadical.c:155-165`.
 
-Log:
+Log: 2026-10-17, d94ad27. Release build, factor on: vlsat3_a57 unsat in 9.0 s
+(96.6 G instructions) and a80 unsat in 3.5 s (36.9 G) on `DV_SAT_BACKEND=cadical`.
+The cube engine: a57 66 s CPU (17 s wall) and a80 44 s CPU. All four were timeouts
+(>120–150 s) with factor off.
 
 ### C4: soundness gates (C2+C3)
 
@@ -168,7 +171,20 @@ Log:
   above.
 - Full `pytest -q` compared against the parent.
 
-Log:
+Log: 2026-10-17, run at the tip (169ce87: C2+C3+S1–S3), after the commits.
+- Full `pytest -q`: 29 failed / 10099 passed, the same 29 failures as main d629b71.
+  The +4 passes are corpus tests un-skipped by the corpus symlink.
+- Soundness campaign `--doors incr,steps --n 2000`, seeds 1 and 2: 4000 problems,
+  ~28,000 answers, no failures and no regressions written.
+- `ARRAY_FUZZ_N=2000 test_array_lazy.py`: 6045 passed. `FUZZ_N=3000
+  test_fuzz_cross_check.py`: 6001 passed. `FUZZ_N=5000 test_bb_session_fuzz.py`:
+  5000 passed.
+- CaDiCaL with its asserts on (`build-cdassert`: `cmake/cadical.cmake` without
+  `NDEBUG` and `-DCMAKE_CXX_FLAGS_RELEASE=-O2`, since Release adds `-DNDEBUG`
+  globally; the cmake file was restored afterwards): the seam tests, `FUZZ_N=2000`
+  session fuzz, campaign seed 3 `--n 1000`, and a57 on CaDiCaL (unsat, 11 s) and
+  on the cube engine (unsat, 17 s). No assertion fired.
+- The C1 regression test passes.
 
 ### C5: measure and decide
 
@@ -182,7 +198,17 @@ Log:
   instance size (as `dvs_sat_set_light_search` does for kissat probing) rather than
   give up the hard-instance win.
 
-Log:
+Log: 2026-10-17. Decision point: factor costs nothing on the small sessions.
+crc32x16 push/assume/incr with `DV_CADICAL_FACTOR=1` vs `0`: +0.04%/+0.04%/+0.03%
+instructions, the same answers. No size gate.
+
+Corpus sweep (60 s cap, 8 parallel, `build/logs/run1.sh` in the worktree): Claude
+Code stopped it partway because the machine ran critically low on memory (other
+sessions were running too). Partial result, 60 of 93 instances with all three
+configurations: CaDiCaL tip 2 solved (vlsat3_a57 9.6 s, a80 4.0 s), CaDiCaL on main
+0 solved, kissat tip 4 solved. **No disagreements.** Still to do: the remaining 33
+instances, and the cube-engine sweep (tip vs main). Re-run with lower parallelism
+when memory allows.
 
 ### C6: follow-up, cube/portfolio with BVA on
 
@@ -278,7 +304,9 @@ first and measure.
 
 Gates: affine tests (`grep -l affine tests`), QF_BV fuzzer, full pytest.
 
-Log:
+Log: 2026-10-17. Dropped. After S1–S3, kernel time on the push session is 4.6% of
+samples (was 17%), and `dvs_affine` no longer appears in the profile. Revisit if a
+larger AIG brings it back.
 
 ### S5: CLI teardown at exit (A6, optional)
 
@@ -288,7 +316,9 @@ without the teardown, unless built with a sanitizer (`__SANITIZE_ADDRESS__`) or 
 env switch asks for the full teardown (leak checks, alloc tracer). The library API
 keeps its full destroy.
 
-Log:
+Log: 2026-10-17. Done as specified (`_full_teardown()` in `smt2_main.c`; ASan/LSan
+builds and `DV_FULL_TEARDOWN` keep it). crc32x16 push/assume/incr: −2.8%/−2.8%/−2.6%
+instructions, identical output.
 
 ## Expected outcome
 
