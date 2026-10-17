@@ -243,22 +243,28 @@ static uint32_t _var_hash(const char *name, uint32_t len) {
     return h;
 }
 
+/* Insert `slot`. Entries left over from popped scopes stay in the table (the
+ * lookup skips them) and count toward the load, so when it fills up the table
+ * is rebuilt from vars[0, var_idx_n), which drops them. */
 static int _var_index_put(Smt2Frontend *fe, uint32_t slot) {
     if (2 * (fe->var_idx_used + 1) > fe->var_idx_cap) {
-        uint32_t cap = fe->var_idx_cap ? 2 * fe->var_idx_cap : 1024;
+        uint32_t live = 0;
+        for (uint32_t i = 0; i < fe->var_idx_n; i++) live += fe->vars[i].name[0] != 0;
+        uint32_t cap = fe->var_idx_cap ? fe->var_idx_cap : 1024;
+        while (4 * (live + 1) > cap) cap *= 2;
         uint32_t *t = (uint32_t *)calloc(cap, sizeof(uint32_t));
         if (!t) return -1;
-        for (uint32_t i = 0; i < fe->var_idx_cap; i++) {
-            uint32_t e = fe->var_idx[i];
-            if (!e) continue;
-            const char *nm = fe->vars[e - 1].name;
+        for (uint32_t i = 0; i < fe->var_idx_n; i++) {
+            const char *nm = fe->vars[i].name;
+            if (!nm[0]) continue;
             uint32_t j = _var_hash(nm, (uint32_t)strlen(nm)) & (cap - 1);
             while (t[j]) j = (j + 1) & (cap - 1);
-            t[j] = e;
+            t[j] = i + 1;
         }
         free(fe->var_idx);
         fe->var_idx = t;
         fe->var_idx_cap = cap;
+        fe->var_idx_used = live;
     }
     const char *nm = fe->vars[slot].name;
     uint32_t j = _var_hash(nm, (uint32_t)strlen(nm)) & (fe->var_idx_cap - 1);
@@ -272,11 +278,11 @@ static int _var_index_put(Smt2Frontend *fe, uint32_t slot) {
 static Smt2Var *_find_var(Smt2Frontend *fe, const char *name, uint32_t len) {
     uint32_t n = fe->n_vars < fe->vars_cap ? fe->n_vars : fe->vars_cap;
     if (len >= SMT2_MAX_NAME) return NULL;     /* stored names are shorter */
-    if (fe->var_idx_n > n) {                   /* popped: rebuild */
-        if (fe->var_idx) memset(fe->var_idx, 0, fe->var_idx_cap * sizeof(uint32_t));
-        fe->var_idx_used = 0;
-        fe->var_idx_n = 0;
-    }
+    /* After a pop, slots at or above n are gone and slots re-filled since may
+     * hold other names. Their old entries stay: the lookup below skips slots
+     * at or above n, and the name compare rejects a slot that now holds
+     * another name. Slots from var_idx_n up are (re)inserted. */
+    if (fe->var_idx_n > n) fe->var_idx_n = n;
     for (; fe->var_idx_n < n; fe->var_idx_n++) {
         if (!fe->vars[fe->var_idx_n].name[0]) continue;
         if (_var_index_put(fe, fe->var_idx_n)) {
@@ -293,6 +299,7 @@ static Smt2Var *_find_var(Smt2Frontend *fe, const char *name, uint32_t len) {
     Smt2Var *best = NULL;
     for (uint32_t j = _var_hash(name, len) & (fe->var_idx_cap - 1); fe->var_idx[j];
          j = (j + 1) & (fe->var_idx_cap - 1)) {
+        if (fe->var_idx[j] > n) continue;     /* slot popped */
         Smt2Var *v = &fe->vars[fe->var_idx[j] - 1];
         if ((!best || v < best) && v->name[len] == '\0' && memcmp(v->name, name, len) == 0)
             best = v;
@@ -330,22 +337,24 @@ static Smt2SortConst *_find_sort_const(Smt2Frontend *fe, const char *name, uint3
     return NULL;
 }
 
+/* As _var_index_put: a full table is rebuilt from funs[0, fun_idx_n). */
 static int _fun_index_put(Smt2Frontend *fe, uint32_t slot) {
     if (2 * (fe->fun_idx_used + 1) > fe->fun_idx_cap) {
-        uint32_t cap = fe->fun_idx_cap ? 2 * fe->fun_idx_cap : 256;
+        uint32_t live = fe->fun_idx_n;
+        uint32_t cap = fe->fun_idx_cap ? fe->fun_idx_cap : 256;
+        while (4 * (live + 1) > cap) cap *= 2;
         uint32_t *t = (uint32_t *)calloc(cap, sizeof(uint32_t));
         if (!t) return -1;
-        for (uint32_t i = 0; i < fe->fun_idx_cap; i++) {
-            uint32_t e = fe->fun_idx[i];
-            if (!e) continue;
-            const char *nm = fe->funs[e - 1].name;
+        for (uint32_t i = 0; i < fe->fun_idx_n; i++) {
+            const char *nm = fe->funs[i].name;
             uint32_t j = _var_hash(nm, (uint32_t)strlen(nm)) & (cap - 1);
             while (t[j]) j = (j + 1) & (cap - 1);
-            t[j] = e;
+            t[j] = i + 1;
         }
         free(fe->fun_idx);
         fe->fun_idx = t;
         fe->fun_idx_cap = cap;
+        fe->fun_idx_used = live;
     }
     const char *nm = fe->funs[slot].name;
     uint32_t j = _var_hash(nm, (uint32_t)strlen(nm)) & (fe->fun_idx_cap - 1);
@@ -356,15 +365,11 @@ static int _fun_index_put(Smt2Frontend *fe, uint32_t slot) {
 }
 
 /* The first (lowest) slot named `name`, as a scan of funs[] would find. The
- * index is caught up lazily and rebuilt after a pop, as for _find_var. */
+ * index is caught up lazily and kept across pops, as for _find_var. */
 static Smt2FunDef *_find_fun(Smt2Frontend *fe, const char *name, uint32_t len) {
     uint32_t n = fe->n_funs;
     if (len >= SMT2_MAX_NAME) return NULL;     /* stored names are shorter */
-    if (fe->fun_idx_n > n) {
-        if (fe->fun_idx) memset(fe->fun_idx, 0, fe->fun_idx_cap * sizeof(uint32_t));
-        fe->fun_idx_used = 0;
-        fe->fun_idx_n = 0;
-    }
+    if (fe->fun_idx_n > n) fe->fun_idx_n = n;  /* popped: see _find_var */
     for (; fe->fun_idx_n < n; fe->fun_idx_n++) {
         if (_fun_index_put(fe, fe->fun_idx_n)) {
             for (uint32_t i = 0; i < n; i++)    /* out of memory: scan */
@@ -376,6 +381,7 @@ static Smt2FunDef *_find_fun(Smt2Frontend *fe, const char *name, uint32_t len) {
     Smt2FunDef *best = NULL;
     for (uint32_t j = _var_hash(name, len) & (fe->fun_idx_cap - 1); fe->fun_idx[j];
          j = (j + 1) & (fe->fun_idx_cap - 1)) {
+        if (fe->fun_idx[j] > n) continue;     /* slot popped */
         Smt2FunDef *f = &fe->funs[fe->fun_idx[j] - 1];
         if ((!best || f < best) && f->name[len] == '\0' && memcmp(f->name, name, len) == 0)
             best = f;
@@ -7613,7 +7619,9 @@ static int _cmd_pop(Smt2Frontend *fe, const Sexpr *cmd) {
             dvs_solver_restore(fe->ctx, fe->push[fe->push_depth].cp);
         }
         fe->n_vars = fe->push[fe->push_depth].n_vars;
-        fe->var_idx_n = UINT32_MAX;     /* the name index rebuilds */
+        /* The name index keeps its entries; slots from here up are re-inserted
+         * as they are re-filled (_find_var). */
+        if (fe->var_idx_n > fe->n_vars) fe->var_idx_n = fe->n_vars;
 
         /* Free arrays declared inside the popped scope. The solver-side BV
          * vars are already unwound by dvs_solver_restore via the n_vars rewind;
@@ -7683,7 +7691,7 @@ static int _cmd_pop(Smt2Frontend *fe, const Sexpr *cmd) {
          * shadowed a later redefinition -> wrong unsat). */
         if (fe->n_funs > fe->push[fe->push_depth].n_funs) {
             fe->n_funs = fe->push[fe->push_depth].n_funs;
-            fe->fun_idx_n = UINT32_MAX;     /* the name index rebuilds */
+            if (fe->fun_idx_n > fe->n_funs) fe->fun_idx_n = fe->n_funs;  /* see _find_var */
         }
         if (fe->n_sort_aliases > fe->push[fe->push_depth].n_sort_aliases)
             fe->n_sort_aliases = fe->push[fe->push_depth].n_sort_aliases;

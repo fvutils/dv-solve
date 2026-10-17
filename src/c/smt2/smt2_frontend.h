@@ -400,7 +400,8 @@ typedef struct {
     uint32_t             n_vars;
     uint32_t             vars_cap;
     /* Name index over vars[0, var_idx_n): open addressing, slot+1 (0 empty).
-     * Caught up lazily by _find_var; var_idx_n > n_vars (a pop) rebuilds it. */
+     * Caught up lazily by _find_var. A pop lowers var_idx_n and leaves the
+     * popped entries in place; lookups skip them and a resize drops them. */
     uint32_t            *var_idx;
     uint32_t             var_idx_cap;    /* power of two, or 0 */
     uint32_t             var_idx_used;
