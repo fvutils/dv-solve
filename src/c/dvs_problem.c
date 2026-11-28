@@ -48,6 +48,10 @@ dvs_problem_t *solve_problem_init(void *buf, size_t buf_size) {
     sp->exports_head     = EXPR_NULL;
     sp->n_imports        = 0;
     sp->imports_head     = EXPR_NULL;
+    sp->n_befores        = 0;
+    sp->befores_head     = EXPR_NULL;
+    sp->n_array_exports  = 0;
+    sp->array_exports_head = EXPR_NULL;
     sp->_p32             = 0;
 
     size_t pool_buf_size = buf_size - pool_offset;
@@ -89,6 +93,10 @@ void solve_problem_reset(dvs_problem_t *sp) {
     sp->exports_head     = EXPR_NULL;
     sp->n_imports        = 0;
     sp->imports_head     = EXPR_NULL;
+    sp->n_befores        = 0;
+    sp->befores_head     = EXPR_NULL;
+    sp->n_array_exports  = 0;
+    sp->array_exports_head = EXPR_NULL;
     dvs_pool_reset(&sp->pool);
 }
 

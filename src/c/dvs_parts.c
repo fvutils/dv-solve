@@ -41,8 +41,17 @@ typedef struct {
     dvs_expr_t imp;    /* a STATE import: its ImportSpec in the part; else EXPR_NULL */
     uint32_t   elem;   /* a STATE import: the element its DVS_PATH_LOOP selects */
     uint8_t    kind;   /* its dvs_var_kind_t in the assembled problem; for an
-                        * array, whether it is a slot array */
+                        * array, an A_* */
 } src_t;
+
+/* src_t.kind of an array of an assembled problem */
+enum {
+    A_OWN   = 0,   /* the part's own array */
+    A_SLOT  = 1,   /* a slot array: its elements are not read */
+    A_STATE = 2,   /* an import through an inactive slot: a STATE copy of the
+                    * export (src_t.imp its ArrayImportSpec) */
+    A_NULL  = 3    /* an import through a null slot: an empty STATE array */
+};
 
 typedef struct {
     uint64_t     *key;
@@ -189,14 +198,13 @@ static int walk(walk_t *w, dvs_part_t *root) {
  * DVS_PATH_LOOP selects: *at is the object at its end, or NULL through a null
  * slot; *active is whether every slot on the way is active. -1 for a slot
  * the object's part does not have. */
-static int follow(const dvs_part_t *pt, const ImportSpec *im, uint32_t elem,
-                  const dvs_part_t **at, int *active) {
-    const uint32_t *path = (const uint32_t *)(im + 1);
+static int follow_path(const dvs_part_t *pt, uint32_t n_path, const uint32_t *path,
+                       uint32_t elem, const dvs_part_t **at, int *active) {
     *active = 1;
-    for (uint32_t i = 0; i < im->n_path; i++) {
+    for (uint32_t i = 0; i < n_path; i++) {
         if (path[i] >= dvs_handle_n_slots(pt->handle)) return -1;
         const uint32_t a = slot_array(image_of(pt), path[i]);
-        if (a != NONE && i + 1 == im->n_path) return -1;
+        if (a != NONE && i + 1 == n_path) return -1;
         const dvs_slot_t *sl = a == NONE ? &pt->slots[path[i]]
                                : elem_slot(pt, path[i], a,
                                            path[i + 1] & DVS_PATH_LOOP(0) ? elem : path[i + 1]);
@@ -211,6 +219,37 @@ static int follow(const dvs_part_t *pt, const ImportSpec *im, uint32_t elem,
     }
     *at = pt;
     return 0;
+}
+
+static int follow(const dvs_part_t *pt, const ImportSpec *im, uint32_t elem,
+                  const dvs_part_t **at, int *active) {
+    return follow_path(pt, im->n_path, (const uint32_t *)(im + 1), elem, at, active);
+}
+
+/* The ArraySpec of array `a` of image `p`, or NULL */
+static const ArraySpec *array_spec(const dvs_problem_t *p, uint32_t a) {
+    for (dvs_expr_t r = p->n_arrays ? p->arrays_head : EXPR_NULL; r != EXPR_NULL;) {
+        const ArraySpec *as = POOL_PTR(p, r);
+        if (as->array_id == a) return as;
+        r = as->next;
+    }
+    return NULL;
+}
+
+/* Follow import array `as` of part `pt`: *at the object at the end of its
+ * path (NULL through a null slot), *active as follow(), *ea the array the
+ * export names in *at's part. -1 for a bad path, an index the object does
+ * not export, or an element width or sign that differs from the export's. */
+static int follow_array(const dvs_part_t *pt, const ArraySpec *as, const dvs_part_t **at,
+                        int *active, uint32_t *ea) {
+    const ArrayImportSpec *ai = POOL_PTR(image_of(pt), as->import_spec);
+    if (follow_path(pt, ai->n_path, (const uint32_t *)(ai + 1), NONE, at, active)) return -1;
+    *ea = NONE;
+    if (!*at) return 0;
+    *ea = dvs_handle_array_export((*at)->handle, ai->export_index);
+    const ArraySpec *ex = *ea == NO_EXPORT ? NULL : array_spec(image_of(*at), *ea);
+    return !ex || ex->elem_width != as->elem_width || ex->elem_signed != as->elem_signed
+               ? -1 : 0;
 }
 
 static void shape_clear(shape_t *sh) {
@@ -311,7 +350,9 @@ static int per_elem(const ImportSpec *im) {
 static int assemble(shape_t *sh, const walk_t *w) {
     const uint32_t n = w->n;
     uint32_t *moff = malloc((n + 1) * sizeof *moff), *aoff = malloc((n + 1) * sizeof *aoff);
-    uint32_t *map = NULL, *order = NULL;
+    uint32_t *map = NULL, *amap = NULL, *order = NULL, na = 0;
+    uint8_t *srand = NULL;
+    const ArraySpec **aspec = NULL;
     src_t *arr = NULL;
     asm_t c = {w, NULL, NULL, NULL, NULL, NULL, 0, 0, 0};
     const dvs_asm_slots_t sa = {&c, asm_length, asm_live, asm_var};
@@ -327,11 +368,15 @@ static int assemble(shape_t *sh, const walk_t *w) {
     c.spec = calloc(moff[n] ? moff[n] : 1, sizeof *c.spec);
     c.var = malloc((c.cap = moff[n] ? moff[n] : 1) * sizeof *c.var);
     arr = malloc((aoff[n] ? aoff[n] : 1) * sizeof *arr);
+    amap = malloc((aoff[n] ? aoff[n] : 1) * sizeof *amap);
+    aspec = calloc(aoff[n] ? aoff[n] : 1, sizeof *aspec);
+    srand = calloc(aoff[n] ? aoff[n] : 1, 1);
     order = malloc((w->n_post ? w->n_post : 1) * sizeof *order);
     c.b = dvs_builder_create(0, NULL);
     c.moff = moff;
     c.map = map;
-    if (!map || !c.spec || !c.var || !arr || !order || !c.b) goto out;
+    if (!map || !c.spec || !c.var || !arr || !amap || !aspec || !srand || !order || !c.b)
+        goto out;
     memset(map, 0xFF, (moff[n] ? moff[n] : 1) * sizeof *map);
 
     /* The variables of the parts, then the imports. */
@@ -347,9 +392,20 @@ static int assemble(shape_t *sh, const walk_t *w) {
             }
             r = vs->next;
         }
-        for (uint32_t a = 0; a < p->n_arrays; a++)
-            arr[aoff[i] + a] = (src_t){i, a, EXPR_NULL, NONE,
-                                       dvs_handle_array_slot(pt->handle, a) != DVS_NO_SLOT};
+        /* Its own arrays; its imports below */
+        for (dvs_expr_t r = p->n_arrays ? p->arrays_head : EXPR_NULL; r != EXPR_NULL;) {
+            const ArraySpec *as = POOL_PTR(p, r);
+            aspec[aoff[i] + as->array_id] = as;
+            r = as->next;
+        }
+        for (uint32_t a = 0; a < p->n_arrays; a++) {
+            const ArraySpec *as = aspec[aoff[i] + a];
+            amap[aoff[i] + a] = NONE;
+            if (!as || as->import_spec != EXPR_NULL) continue;
+            amap[aoff[i] + a] = na;
+            arr[na++] = (src_t){i, a, EXPR_NULL, NONE,
+                                as->slot != DVS_NO_SLOT ? A_SLOT : A_OWN};
+        }
     }
     for (uint32_t j = 0; j < c.nv; j++)
         if (declare(c.b, j, c.spec[moff[c.var[j].part] + c.var[j].id], c.var[j].kind)) goto out;
@@ -362,6 +418,31 @@ static int assemble(shape_t *sh, const walk_t *w) {
             r = im->next;
         }
     }
+    /* The import arrays: through active slots all the way, the exported
+     * array itself (every object through active slots is in the walk), its
+     * size random if any importer's is; else a STATE array of its own. */
+    for (uint32_t i = 0; i < n; i++) {
+        const dvs_part_t *pt = w->p[i].part;
+        for (uint32_t a = 0; a < image_of(pt)->n_arrays; a++) {
+            const ArraySpec *as = aspec[aoff[i] + a];
+            const dvs_part_t *at;
+            int active;
+            uint32_t ea;
+            if (!as || as->import_spec == EXPR_NULL) continue;
+            if (follow_array(pt, as, &at, &active, &ea)) goto out;
+            if (at && active) {
+                const uint32_t e = amap[aoff[find(w, at)] + ea];
+                if (e == NONE) goto out;
+                amap[aoff[i] + a] = e;
+                srand[e] |= as->size_random;
+                continue;
+            }
+            if (dvs_builder_add_array(c.b, na, as->elem_width, as->elem_signed, DVS_VAR_STATE))
+                goto out;
+            amap[aoff[i] + a] = na;
+            arr[na++] = (src_t){i, a, as->import_spec, NONE, at ? A_STATE : A_NULL};
+        }
+    }
 
     /* The parts by rank, highest first: soft priorities follow on. */
     memset(order, 0xFF, (w->n_post ? w->n_post : 1) * sizeof *order);
@@ -370,11 +451,13 @@ static int assemble(shape_t *sh, const walk_t *w) {
     for (uint32_t k = w->n_post; k-- > 0;) {
         uint32_t np;
         if ((c.i = order[k]) == NONE) continue;
-        if (dvs_tmpl_assemble(c.b, image_of(w->p[c.i].part), map + moff[c.i], aoff[c.i], prio,
+        if (dvs_tmpl_assemble(c.b, image_of(w->p[c.i].part), map + moff[c.i], amap + aoff[c.i], prio,
                               &np, &sa))
             goto out;
         prio += np;
     }
+    for (uint32_t k = 0; k < na; k++)
+        if (srand[k] && dvs_builder_set_array_size_random(c.b, k)) goto out;
     size_t sz = 0;
     dvs_problem_t *img = dvs_builder_finalize(c.b, &sz);
     if (!img) goto out;
@@ -384,7 +467,7 @@ static int assemble(shape_t *sh, const walk_t *w) {
     sh->var = c.var;
     sh->arr = arr;
     sh->n_vars = c.nv;
-    sh->n_arrays = aoff[n];
+    sh->n_arrays = na;
     c.var = arr = NULL;
     rc = DVS_RANDOMIZE_OK;
 out:
@@ -392,6 +475,9 @@ out:
     free(moff);
     free(aoff);
     free(map);
+    free(amap);
+    free(aspec);
+    free(srand);
     free(c.spec);
     free(c.var);
     free(arr);
@@ -408,6 +494,7 @@ typedef struct {
     const src_t         *var;
     const dvs_ref_t     *refs;
     const uint8_t       *nul;   /* per variable: an import through a null slot */
+    const uint8_t       *anul;  /* per array: an import through a null slot */
     dvs_stack_guard_t    g;
 } nchk_t;
 
@@ -450,6 +537,15 @@ static int live(nchk_t *c, dvs_expr_t r) {
     const void *n = POOL_PTR(c->p, r);
     switch (*(const uint32_t *)n) {
     case EXPR_VAR: return c->nul[((const ExprVar *)n)->var_id];
+    /* Of an import array through null: its size and an element are read; a
+     * reduction over it is vacuous */
+    case EXPR_ARRAY_SIZE: return c->anul[((const ExprArraySize *)n)->array_id];
+    case EXPR_ELEM:
+        if (c->anul[((const ExprElem *)n)->array_id]) return 1;
+        break;
+    case EXPR_REDUCE:
+        if (c->anul[((const ExprReduce *)n)->array_id]) return 0;
+        break;
     case EXPR_ITE: {
         const ExprITE *it = n;
         int k = known(c, it->cond);
@@ -484,14 +580,27 @@ static int list_live(nchk_t *c, dvs_expr_t head, uint32_t count) {
     return 0;
 }
 
-static int reads_null(const shape_t *sh, const dvs_ref_t *refs, const uint8_t *nul) {
-    nchk_t c = {dvs_handle_problem(sh->h), sh->var, refs, nul, {0, 0}};
+static int reads_null(const shape_t *sh, const dvs_ref_t *refs, const uint8_t *nul,
+                      const uint8_t *anul) {
+    nchk_t c = {dvs_handle_problem(sh->h), sh->var, refs, nul, anul, {0, 0}};
     const dvs_problem_t *p = c.p;
     if (list_live(&c, p->constraints_head, p->n_constraints)
             || list_live(&c, p->softs_head, p->n_softs))
         return 1;
     for (dvs_expr_t f = p->n_foreachs ? p->foreachs_head : EXPR_NULL; f != EXPR_NULL;) {
         const ForeachSpec *fe = POOL_PTR(p, f);
+        /* A foreach over an import array through null, or nested in one, is
+         * vacuous */
+        int vacuous = 0;
+        for (dvs_expr_t q = f; q != EXPR_NULL && !vacuous;) {
+            const ForeachSpec *qe = POOL_PTR(p, q);
+            vacuous = anul[qe->array_id];
+            q = qe->parent;
+        }
+        if (vacuous) {
+            f = fe->next;
+            continue;
+        }
         if (list_live(&c, fe->constraints_head, fe->n_constraints)
                 || list_live(&c, fe->softs_head, fe->n_softs))
             return 1;
@@ -532,7 +641,7 @@ static int parts_call(dvs_part_t *root, uint64_t seed, int sizes) {
     dvs_handle_t *rh = root->handle;
     dvs_array_ref_t **arr = NULL, *copy = NULL;
     dvs_ref_t *refs = NULL;
-    uint8_t *nul = NULL, *zeros = NULL;
+    uint8_t *nul = NULL, *anul = NULL, *zeros = NULL;
     walk_t w;
     memset(&w, 0, sizeof w);
     w.sizes = sizes;
@@ -581,7 +690,8 @@ static int parts_call(dvs_part_t *root, uint64_t seed, int sizes) {
     refs = malloc((sh->n_vars ? sh->n_vars : 1) * sizeof *refs);
     arr = malloc((sh->n_arrays ? sh->n_arrays : 1) * sizeof *arr);
     nul = calloc(sh->n_vars ? sh->n_vars : 1, 1);
-    if (!refs || !arr || !nul) goto out;
+    anul = calloc(sh->n_arrays ? sh->n_arrays : 1, 1);
+    if (!refs || !arr || !nul || !anul) goto out;
     int any_null = 0;
     for (uint32_t j = 0; j < sh->n_vars; j++) {
         const src_t *s = &sh->var[j];
@@ -603,25 +713,40 @@ static int parts_call(dvs_part_t *root, uint64_t seed, int sizes) {
         if (ev == NO_EXPORT) goto out;
         refs[j] = at->refs[ev];
     }
-    /* A slot array's elements are not read: solved in a copy reading zeros */
+    /* A slot array's elements are not read: solved in a copy reading zeros.
+     * An import array through an inactive slot is a copy of the export, one
+     * through a null slot an empty copy: neither is written back. */
     uint32_t most = 0;
+    if (!(copy = malloc((sh->n_arrays ? sh->n_arrays : 1) * sizeof *copy))) goto out;
     for (uint32_t k = 0; k < sh->n_arrays; k++) {
-        arr[k] = &w.p[sh->arr[k].part].part->arrays[sh->arr[k].id];
-        if (sh->arr[k].kind && arr[k]->n_elems > most) most = arr[k]->n_elems;
+        const src_t *s = &sh->arr[k];
+        const dvs_part_t *pt = w.p[s->part].part, *at;
+        int active;
+        uint32_t ea;
+        if (s->kind == A_OWN || s->kind == A_SLOT) {
+            arr[k] = &pt->arrays[s->id];
+            if (s->kind == A_SLOT && arr[k]->n_elems > most) most = arr[k]->n_elems;
+            continue;
+        }
+        /* The shape fixes the slot states; the object's class may differ */
+        if (follow_array(pt, array_spec(image_of(pt), s->id), &at, &active, &ea)
+                || (at == NULL) != (s->kind == A_NULL))
+            goto out;
+        copy[k] = at ? at->arrays[ea] : (dvs_array_ref_t){NULL, 0, 0};
+        arr[k] = &copy[k];
+        if (!at) anul[k] = any_null = 1;
     }
-    if (!(copy = malloc((sh->n_arrays ? sh->n_arrays : 1) * sizeof *copy))
-            || !(zeros = calloc(most + 1, 1)))
-        goto out;
+    if (!(zeros = calloc(most + 1, 1))) goto out;
     for (uint32_t k = 0; k < sh->n_arrays; k++) {
-        if (!sh->arr[k].kind) continue;
+        if (sh->arr[k].kind != A_SLOT) continue;
         copy[k] = (dvs_array_ref_t){zeros, arr[k]->n_elems, 0};
         arr[k] = &copy[k];
     }
-    rc = any_null && reads_null(sh, refs, nul)
+    rc = any_null && reads_null(sh, refs, nul, anul)
              ? DVS_RANDOMIZE_NULL
              : solve(sh->h, refs, arr, sh->n_arrays, sizes, seed);
     for (uint32_t k = 0; k < sh->n_arrays; k++)
-        if (sh->arr[k].kind)
+        if (sh->arr[k].kind == A_SLOT)
             w.p[sh->arr[k].part].part->arrays[sh->arr[k].id].n_elems = copy[k].n_elems;
 out:
     free(w.p);
@@ -631,6 +756,7 @@ out:
     free(copy);
     free(zeros);
     free(nul);
+    free(anul);
     return rc;
 }
 

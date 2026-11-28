@@ -432,7 +432,7 @@ def _wire_builder_argtypes(lib: ctypes.CDLL) -> None:
     lib.dvs_builder_expr_clog2.argtypes = [c.c_void_p, c.c_uint32, c.c_uint32]
 
     lib.dvs_builder_set_var_order.restype  = c.c_int
-    lib.dvs_builder_set_var_order.argtypes = [c.c_void_p, c.c_uint32, c.c_uint8]
+    lib.dvs_builder_set_var_order.argtypes = [c.c_void_p, c.c_uint32, c.c_uint16]
     lib.dvs_builder_set_var_kind.restype  = c.c_int
     lib.dvs_builder_set_var_kind.argtypes = [c.c_void_p, c.c_uint32, c.c_int]
 
@@ -453,6 +453,10 @@ def _wire_builder_argtypes(lib: ctypes.CDLL) -> None:
     lib.dvs_builder_foreach_begin.argtypes = [c.c_void_p, c.c_uint32, c.c_uint32]
     lib.dvs_builder_foreach_end.restype  = c.c_int
     lib.dvs_builder_foreach_end.argtypes = [c.c_void_p]
+    lib.dvs_builder_set_array_order.restype  = c.c_int
+    lib.dvs_builder_set_array_order.argtypes = [c.c_void_p, c.c_uint32, c.c_uint16]
+    lib.dvs_builder_add_before.restype  = c.c_int
+    lib.dvs_builder_add_before.argtypes = [c.c_void_p, c.c_uint32, c.c_uint32]
 
     # Problem handles (dv_solve.h): one buffer compiled once, solved per call.
     lib.dvs_handle_new.restype  = c.c_void_p

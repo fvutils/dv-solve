@@ -339,9 +339,9 @@ typedef struct {
                           * ones are bit-blasted)       */
     uint8_t  is_signed;  /* non-zero = signed          */
     uint8_t  kind;       /* dvs_var_kind_t (DVS_VAR_RAND, ...)          */
-    uint8_t  order;      /* solve-order stage: 0 none, else 1.. earliest
-                          * first (dvs_builder_set_var_order)          */
-    uint8_t  _p8;
+    uint16_t order;      /* solve-order stage: 0 none, else 1.. earliest
+                          * first (dvs_builder_set_var_order); with
+                          * BeforeSpecs, a lower bound                 */
     int64_t  lo;         /* initial lower bound        */
     int64_t  hi;         /* initial upper bound        */
 } VarSpec;
@@ -434,13 +434,39 @@ typedef struct {
     uint32_t   elem_width;  /* 1..64 */
     uint8_t    elem_signed;
     uint8_t    kind;        /* dvs_var_kind_t: RAND or STATE */
-    uint8_t    order;       /* solve-order stage of every element, as VarSpec */
     uint8_t    size_random; /* its size is solved before the call's elements
                              * (dvs_builder_set_array_size_random)         */
+    uint8_t    _p8;
     uint32_t   slot;        /* a slot array: the slot it takes
                              * (dvs_builder_add_slot_array); else DVS_NO_SLOT */
+    uint16_t   order;       /* solve-order stage of every element, as VarSpec */
+    uint16_t   _p16;
+    dvs_expr_t import_spec; /* an import array (dvs_builder_add_array_import):
+                             * its ArrayImportSpec; else EXPR_NULL           */
     uint32_t   _p32;
 } ArraySpec;
+
+/**
+ * ArrayImportSpec -- what an import array stands for: array export
+ * `export_index` of the object reached through its slot path, as
+ * ImportSpec (no DVS_PATH_LOOP word). `n_path` (at least 1) uint32_t slot
+ * indices follow in pool memory. Named by ArraySpec.import_spec.
+ */
+typedef struct {
+    uint32_t   export_index;
+    uint32_t   n_path;
+} ArrayImportSpec;
+
+/**
+ * ArrayExportSpec -- one array export of a part (dvs_builder_add_array_export):
+ * a RAND array, not a slot array or an import, other parts may import. Its
+ * index is its place in the order the array exports were declared; the list
+ * links them newest first.
+ */
+typedef struct {
+    dvs_expr_t next;        /* next ArrayExportSpec, or EXPR_NULL */
+    uint32_t   array_id;
+} ArrayExportSpec;
 
 /**
  * ForeachSpec -- constraints instantiated once per element of an array,
@@ -460,7 +486,23 @@ typedef struct {
     uint32_t   n_softs;
     dvs_expr_t dists_head;
     uint32_t   n_dists;
+    dvs_expr_t befores_head;    /* its BeforeSpecs, per element */
+    uint32_t   n_befores;
 } ForeachSpec;
+
+/**
+ * BeforeSpec -- `solve lhs before rhs` (dvs_builder_add_before), at top level
+ * or in a ForeachSpec body. Each end is an EXPR_VAR or EXPR_ELEM node, or
+ * DVS_ARRAY_MEMBER_BIT | array id for every element of an array. Expansion
+ * folds the ends to variables per instance; the stages are the longest
+ * paths over them (dvs_before_stages, dvs_tmpl.h).
+ */
+typedef struct {
+    dvs_expr_t next;        /* next BeforeSpec, or EXPR_NULL */
+    uint32_t   lhs;
+    uint32_t   rhs;
+    uint32_t   _p32;
+} BeforeSpec;
 
 /** An all-different member that is a whole array (its elements), not a
  *  variable. */
@@ -527,6 +569,10 @@ struct dvs_problem_s {
     dvs_expr_t    exports_head;      /* head of ExportSpec linked list   */
     uint32_t   n_imports;         /* number of ImportSpecs             */
     dvs_expr_t    imports_head;      /* head of ImportSpec linked list   */
+    uint32_t   n_befores;         /* number of top-level BeforeSpecs   */
+    dvs_expr_t    befores_head;      /* head of BeforeSpec linked list   */
+    uint32_t   n_array_exports;   /* number of ArrayExportSpecs        */
+    dvs_expr_t    array_exports_head; /* head of ArrayExportSpec linked list */
     uint32_t   _p32;              /* keeps `pool` 8-aligned            */
     dvs_pool_t pool;              /* MUST be last field                */
     /* pool data region follows immediately in the same buffer         */
@@ -611,7 +657,7 @@ uint32_t dvs_dist_rand_reads(const dvs_problem_t *p, const DistSpec *ds,
  *  untouched), -1 with the reason in `why` (starting "DIST_RAND: ") when no
  *  order does: a distribution reads its own variable, one solved in its
  *  stage or after it, or distributions read each other in a cycle. */
-int dvs_problem_dist_order(const dvs_problem_t *p, uint8_t *order, char *why, size_t whylen);
+int dvs_problem_dist_order(const dvs_problem_t *p, uint16_t *order, char *why, size_t whylen);
 
 /** Describe the node at `node`, which has `avail` bytes of image after it
  *  (dvs_image.c). -1 if its kind or operator is unknown or it does not fit. */

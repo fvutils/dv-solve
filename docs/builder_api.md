@@ -72,6 +72,52 @@ ExprRef dvs_builder_add_source(SolveProblemBuilder *b, uint32_t n_vars,
 
 
 
+### Parts: exports and imports
+
+A part (one class's problem, solved with others by `dvs_randomize_parts`)
+reads another object's variables and dynamic arrays through imports, bound to
+the exports of the object at a slot path. These calls are in `dvs_writer.h`
+and use its type names (`dvs_builder_t`). See
+`docs/site/reference/c-api.md` ("Parts") and `docs/verilator_problem_buffer.md`
+("Parts") for the semantics.
+
+```c
+// Export a variable at the next export index (call order).  A derived
+// class's part declares its base class's exports first.
+// Returns the index, or -1 if the variable is not declared or is an import.
+int dvs_builder_add_export(dvs_builder_t *b, uint32_t var_id);
+
+// Make a declared variable an import of export `export_index` of the object
+// at slot path `path` (n_path slot indices, or DVS_PATH_LOOP(level) after a
+// slot array).  Returns 0, or -1.
+int dvs_builder_add_import(dvs_builder_t *b, uint32_t var_id, uint32_t n_path,
+                           const uint32_t *path, uint32_t export_index);
+
+// DVS_HAS_ARRAY_IMPORTS is defined when the next two calls exist.
+
+// Export a RAND array (not a slot array or an import) at the next array
+// export index: the call order, apart from variable exports.  A derived
+// class's part declares its base class's array exports first.
+// Returns the index, or -1 if the array is not declared, is not RAND, or is
+// a slot array or an import.
+int dvs_builder_add_array_export(dvs_builder_t *b, uint32_t array_id);
+
+// Make an array declared with dvs_builder_add_array (its kind ignored) an
+// import of array export `export_index` of the object at slot path `path`,
+// as dvs_builder_add_import but with no DVS_PATH_LOOP word.  Declare it with
+// the export's element width and signedness.  set_array_size_random on it
+// makes the exported array's size random.  In the call, its
+// dvs_part_t.arrays entry is not read: pass {NULL, 0}.
+// Returns 0, or -1 if the array is not declared, is already an import, is a
+// slot array or an array export, n_path is 0, or the path has a
+// DVS_PATH_LOOP word.
+int dvs_builder_add_array_import(dvs_builder_t *b, uint32_t array_id,
+                                 uint32_t n_path, const uint32_t *path,
+                                 uint32_t export_index);
+```
+
+Python has no bindings for these calls.
+
 ### Finalize
 
 ```c

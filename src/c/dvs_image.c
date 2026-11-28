@@ -61,7 +61,7 @@ AT(ExprArraySelect, base_var_id, 4); AT(ExprArraySelect, n_elems, 8);
 AT(ExprArraySelect, result, 12); AT(ExprArraySelect, index, 16);
 SIZE(VarSpec, 32); AT(VarSpec, next, 0); AT(VarSpec, var_id, 4); AT(VarSpec, width, 8);
 AT(VarSpec, is_signed, 12); AT(VarSpec, kind, 13); AT(VarSpec, order, 14);
-AT(VarSpec, _p8, 15); AT(VarSpec, lo, 16); AT(VarSpec, hi, 24);
+AT(VarSpec, lo, 16); AT(VarSpec, hi, 24);
 SIZE(ConstraintSpec, 12); AT(ConstraintSpec, next, 0); AT(ConstraintSpec, root, 4);
 AT(ConstraintSpec, constraint_id, 8);
 SIZE(SourceSpec, 8); AT(SourceSpec, next, 0); AT(SourceSpec, n_vars, 4);
@@ -77,15 +77,21 @@ SIZE(ExprElem, 16); AT(ExprElem, kind, 0); AT(ExprElem, array_id, 4);
 AT(ExprElem, index, 8); AT(ExprElem, _pad, 12);
 SIZE(ExprReduce, 20); AT(ExprReduce, kind, 0); AT(ExprReduce, op, 4);
 AT(ExprReduce, array_id, 8); AT(ExprReduce, level, 12); AT(ExprReduce, body, 16);
-SIZE(ArraySpec, 24); AT(ArraySpec, next, 0); AT(ArraySpec, array_id, 4);
+SIZE(ArraySpec, 32); AT(ArraySpec, next, 0); AT(ArraySpec, array_id, 4);
 AT(ArraySpec, elem_width, 8); AT(ArraySpec, elem_signed, 12); AT(ArraySpec, kind, 13);
-AT(ArraySpec, order, 14); AT(ArraySpec, size_random, 15); AT(ArraySpec, slot, 16);
-AT(ArraySpec, _p32, 20);
-SIZE(ForeachSpec, 40); AT(ForeachSpec, next, 0); AT(ForeachSpec, parent, 4);
+AT(ArraySpec, size_random, 14); AT(ArraySpec, _p8, 15); AT(ArraySpec, slot, 16);
+AT(ArraySpec, order, 20); AT(ArraySpec, _p16, 22); AT(ArraySpec, import_spec, 24);
+AT(ArraySpec, _p32, 28);
+SIZE(ArrayImportSpec, 8); AT(ArrayImportSpec, export_index, 0); AT(ArrayImportSpec, n_path, 4);
+SIZE(ArrayExportSpec, 8); AT(ArrayExportSpec, next, 0); AT(ArrayExportSpec, array_id, 4);
+SIZE(BeforeSpec, 16); AT(BeforeSpec, next, 0); AT(BeforeSpec, lhs, 4);
+AT(BeforeSpec, rhs, 8); AT(BeforeSpec, _p32, 12);
+SIZE(ForeachSpec, 48); AT(ForeachSpec, next, 0); AT(ForeachSpec, parent, 4);
 AT(ForeachSpec, array_id, 8); AT(ForeachSpec, level, 12);
 AT(ForeachSpec, constraints_head, 16); AT(ForeachSpec, n_constraints, 20);
 AT(ForeachSpec, softs_head, 24); AT(ForeachSpec, n_softs, 28);
 AT(ForeachSpec, dists_head, 32); AT(ForeachSpec, n_dists, 36);
+AT(ForeachSpec, befores_head, 40); AT(ForeachSpec, n_befores, 44);
 SIZE(dvs_dist_entry_t, 24); AT(dvs_dist_entry_t, lo, 0); AT(dvs_dist_entry_t, hi, 8);
 AT(dvs_dist_entry_t, weight, 16); AT(dvs_dist_entry_t, is_per_value, 20);
 AT(dvs_dist_entry_t, _dpad, 21);
@@ -97,7 +103,7 @@ AT(dvs_pool_t, overflow, 8); AT(dvs_pool_t, _pad, 12);
 SIZE(ExportSpec, 8); AT(ExportSpec, next, 0); AT(ExportSpec, var_id, 4);
 SIZE(ImportSpec, 16); AT(ImportSpec, next, 0); AT(ImportSpec, var_id, 4);
 AT(ImportSpec, export_index, 8); AT(ImportSpec, n_path, 12);
-SIZE(dvs_problem_t, 120); AT(dvs_problem_t, magic, 0);
+SIZE(dvs_problem_t, 136); AT(dvs_problem_t, magic, 0);
 AT(dvs_problem_t, format_version, 4); AT(dvs_problem_t, n_vars, 8);
 AT(dvs_problem_t, n_constraints, 12); AT(dvs_problem_t, n_sources, 16);
 AT(dvs_problem_t, vars_head, 20); AT(dvs_problem_t, constraints_head, 24);
@@ -110,7 +116,9 @@ AT(dvs_problem_t, arrays_head, 68); AT(dvs_problem_t, n_foreachs, 72);
 AT(dvs_problem_t, foreachs_head, 76); AT(dvs_problem_t, n_slots, 80);
 AT(dvs_problem_t, n_exports, 84); AT(dvs_problem_t, exports_head, 88);
 AT(dvs_problem_t, n_imports, 92); AT(dvs_problem_t, imports_head, 96);
-AT(dvs_problem_t, _p32, 100); AT(dvs_problem_t, pool, 104);
+AT(dvs_problem_t, n_befores, 100); AT(dvs_problem_t, befores_head, 104);
+AT(dvs_problem_t, n_array_exports, 108); AT(dvs_problem_t, array_exports_head, 112);
+AT(dvs_problem_t, _p32, 116); AT(dvs_problem_t, pool, 120);
 
 /* The stored enumerations: the last value of each. */
 _Static_assert(EXPR_REDUCE == 21 && DVS_BIN_ASHR == 18 && DVS_UN_INVERT == 2
@@ -275,6 +283,36 @@ static int _dist_mark(const DistSpec *ds, uint64_t end, uint8_t *reach) {
     return 0;
 }
 
+/* A list of `count` BeforeSpecs from `head`: each in range, each end an
+ * EXPR_VAR of a declared id or an EXPR_ELEM (marked reachable, so the node
+ * pass checks it), or a whole declared array. -1 if not. */
+static int _befores_ok(const dvs_problem_t *p, const uint8_t *pool, uint64_t end,
+                       dvs_expr_t head, uint32_t count, uint8_t *reach) {
+    uint32_t i = 0;
+    for (dvs_expr_t r = count ? head : EXPR_NULL; r != EXPR_NULL; i++) {
+        if (i == count || r < sizeof(dvs_pool_t) || r % DVS_IMAGE_ALIGN
+                || (uint64_t)r + sizeof(BeforeSpec) > end)
+            return -1;
+        const BeforeSpec *bs = (const BeforeSpec *)(pool + r);
+        const uint32_t ends[2] = {bs->lhs, bs->rhs};
+        for (int k = 0; k < 2; k++) {
+            const uint32_t e = ends[k];
+            if (e & DVS_ARRAY_MEMBER_BIT) {
+                if ((e & ~DVS_ARRAY_MEMBER_BIT) >= p->n_arrays) return -1;
+                continue;
+            }
+            if (e < sizeof(dvs_pool_t) || e % DVS_IMAGE_ALIGN || (uint64_t)e + 8 > end)
+                return -1;
+            const uint32_t *w = (const uint32_t *)(pool + e);
+            if (!((w[0] == EXPR_VAR && w[1] < p->n_vars) || w[0] == EXPR_ELEM)) return -1;
+            const uint32_t s = (e - (uint32_t)sizeof(dvs_pool_t)) / DVS_IMAGE_ALIGN;
+            reach[s / 8] |= (uint8_t)(1u << (s % 8));
+        }
+        r = bs->next;
+    }
+    return i == count ? 0 : -1;
+}
+
 int dvs_problem_check_image(const void *img, size_t size, char *why, size_t whylen) {
     const size_t pool_at = offsetof(dvs_problem_t, pool);
     if ((uintptr_t)img % DVS_IMAGE_ALIGN)
@@ -350,12 +388,37 @@ int dvs_problem_check_image(const void *img, size_t size, char *why, size_t whyl
                  || (a->kind != DVS_VAR_RAND && a->kind != DVS_VAR_STATE)
                  || (a->slot != DVS_NO_SLOT && a->slot >= p->n_slots))
             rc = _fail(why, whylen, "array list item %u is malformed", ai);
-        else
+        else if (a->import_spec != EXPR_NULL) {
+            /* An import array: not a slot array, its path's first slot one
+             * of this part's, the path in range */
+            const ArrayImportSpec *ai_s = (const ArrayImportSpec *)(pool + a->import_spec);
+            if (a->slot != DVS_NO_SLOT || !OFF_OK(a->import_spec, sizeof(ArrayImportSpec))
+                    || ai_s->n_path == 0
+                    || !OFF_OK(a->import_spec, sizeof(ArrayImportSpec)
+                                                   + (uint64_t)ai_s->n_path * sizeof(uint32_t))
+                    || ((const uint32_t *)(ai_s + 1))[0] >= p->n_slots)
+                rc = _fail(why, whylen, "the import of array list item %u is malformed", ai);
+            else
+                r = a->next;
+        } else
             r = a->next;
     }
     if (!rc && p->n_arrays && ai != p->n_arrays)
         rc = _fail(why, whylen, "array list has %u items, the header says %u", ai,
                    p->n_arrays);
+    ai = 0;
+    for (dvs_expr_t r = p->n_array_exports ? p->array_exports_head : EXPR_NULL;
+         r != EXPR_NULL && !rc; ai++) {
+        const ArrayExportSpec *e = (const ArrayExportSpec *)(pool + r);
+        if (ai == p->n_array_exports || !OFF_OK(r, sizeof(ArrayExportSpec))
+                || e->array_id >= p->n_arrays)
+            rc = _fail(why, whylen, "array export list item %u is malformed", ai);
+        else
+            r = e->next;
+    }
+    if (!rc && ai != p->n_array_exports)
+        rc = _fail(why, whylen, "array export list has %u items, the header says %u", ai,
+                   p->n_array_exports);
     ai = 0;
     for (dvs_expr_t r = p->n_foreachs ? p->foreachs_head : EXPR_NULL;
          r != EXPR_NULL && !rc; ai++) {
@@ -399,11 +462,15 @@ int dvs_problem_check_image(const void *img, size_t size, char *why, size_t whyl
             if (!rc && body[l].count && j != body[l].count)
                 rc = _fail(why, whylen, "the body of foreach %u is malformed", ai);
         }
+        if (!rc && _befores_ok(p, pool, end, fe->befores_head, fe->n_befores, reach))
+            rc = _fail(why, whylen, "the solve-before list of foreach %u is malformed", ai);
         r = fe->next;
     }
     if (!rc && p->n_foreachs && ai != p->n_foreachs)
         rc = _fail(why, whylen, "foreach list has %u items, the header says %u", ai,
                    p->n_foreachs);
+    if (!rc && _befores_ok(p, pool, end, p->befores_head, p->n_befores, reach))
+        rc = _fail(why, whylen, "the solve-before list is malformed");
 
     /* Each node's children lie below it, so one pass from the top visits
      * every node reachable from a root after all of its parents. */
@@ -810,10 +877,20 @@ uint32_t dvs_dist_rand_reads(const dvs_problem_t *p, const DistSpec *ds,
     return n;
 }
 
-/* Stage keys while ordering: an explicit stage 1..255, or 256 (none). */
-#define DO_LAST 256u
+/* Stage keys while ordering: an explicit stage 1..65535, or 65536 (none). */
+#define DO_LAST 65536u
 
-int dvs_problem_dist_order(const dvs_problem_t *p, uint8_t *order, char *why, size_t whylen) {
+/* A variable's place in the stages: by (ek, -hk). */
+typedef struct { uint32_t ek, hk, v; } do_key_t;
+
+static int _do_cmp(const void *a, const void *b) {
+    const do_key_t *x = a, *y = b;
+    if (x->ek != y->ek) return x->ek < y->ek ? -1 : 1;
+    if (x->hk != y->hk) return x->hk > y->hk ? -1 : 1;
+    return (x->v > y->v) - (x->v < y->v);
+}
+
+int dvs_problem_dist_order(const dvs_problem_t *p, uint16_t *order, char *why, size_t whylen) {
     const uint32_t n = p->n_vars;
     int rc = 0, any = 0;
     for (dvs_expr_t r = p->dists_head; r != EXPR_NULL;) {
@@ -823,7 +900,8 @@ int dvs_problem_dist_order(const dvs_problem_t *p, uint8_t *order, char *why, si
     }
     if (!any || !n) return 0;
     uint8_t  *kind = calloc(n, 1);
-    uint16_t *e = calloc(n, sizeof *e), *ek = calloc(n, sizeof *ek), *hk = calloc(n, sizeof *hk);
+    uint32_t *e = calloc(n, sizeof *e), *ek = calloc(n, sizeof *ek), *hk = calloc(n, sizeof *hk);
+    do_key_t *keys = NULL;
     uint32_t *indeg = calloc(n, sizeof *indeg), *topo = calloc(n, sizeof *topo);
     /* The edges r -> x (r is read by a dist on x), as (r, x) pairs. */
     uint32_t n_edges = 0, cap_edges = 64, rd[256];
@@ -905,33 +983,30 @@ int dvs_problem_dist_order(const dvs_problem_t *p, uint8_t *order, char *why, si
                            "variable %u, solved after it", x, v);
                 goto out;
             }
-            if (ek[x] == ek[v] && hk[x] + 1u > hk[v]) hk[v] = (uint16_t)(hk[x] + 1u);
+            if (ek[x] == ek[v] && hk[x] + 1u > hk[v]) hk[v] = hk[x] + 1u;
         }
     }
     /* The stages in order of (ek, -hk); the last, (DO_LAST, 0), stays 0. */
+    if (!(keys = malloc(n * sizeof *keys))) {
+        rc = _fail(why, whylen, "out of memory");
+        goto out;
+    }
+    for (uint32_t v = 0; v < n; v++) keys[v] = (do_key_t){ek[v], hk[v], v};
+    qsort(keys, n, sizeof *keys, _do_cmp);
     uint32_t n_groups = 0;
-    for (uint32_t key = 1; key <= DO_LAST; key++) {
-        uint16_t top = 0;
-        int used = 0;
-        for (uint32_t v = 0; v < n; v++)
-            if (ek[v] == key) { used = 1; if (hk[v] > top) top = hk[v]; }
-        if (!used) continue;
-        for (uint32_t hh = top + 1u; hh-- > 0;) {
-            int here = 0;
-            for (uint32_t v = 0; v < n && !here; v++) here = ek[v] == key && hk[v] == hh;
-            if (!here) continue;
-            const int last = key == DO_LAST && hh == 0;
-            if (!last && ++n_groups > 255) {
-                rc = _fail(why, whylen, "DIST_RAND: more than 255 solve-order stages");
-                goto out;
-            }
-            for (uint32_t v = 0; order && v < n; v++)
-                if (ek[v] == key && hk[v] == hh) order[v] = last ? 0 : (uint8_t)n_groups;
+    for (uint32_t i = 0; i < n; i++) {
+        const do_key_t *k = &keys[i];
+        const int last = k->ek == DO_LAST && k->hk == 0;
+        const int fresh = i == 0 || keys[i - 1].ek != k->ek || keys[i - 1].hk != k->hk;
+        if (!last && fresh && ++n_groups > 65535) {
+            rc = _fail(why, whylen, "DIST_RAND: more than 65535 solve-order stages");
+            goto out;
         }
+        if (order) order[k->v] = last ? 0 : (uint16_t)n_groups;
     }
     rc = 1;
 out:
-    free(kind); free(e); free(ek); free(hk); free(indeg); free(topo); free(edges);
+    free(kind); free(e); free(ek); free(hk); free(indeg); free(topo); free(edges); free(keys);
     return rc;
 }
 #undef DO_LAST

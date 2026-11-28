@@ -456,12 +456,12 @@ class SolveProblemBuilder:
 
         Args:
             var_id: A declared variable.
-            stage: 0 to 255.
+            stage: 0 to 65535.
         """
-        if not 0 <= stage <= 255:
-            raise ValueError("solve-order stage must be 0..255, got %d" % stage)
+        if not 0 <= stage <= 65535:
+            raise ValueError("solve-order stage must be 0..65535, got %d" % stage)
         if self._lib.dvs_builder_set_var_order(
-                self._b, ctypes.c_uint32(var_id), ctypes.c_uint8(stage)) != 0:
+                self._b, ctypes.c_uint32(var_id), ctypes.c_uint16(stage)) != 0:
             raise ValueError("set_var_order: variable %d is not declared" % var_id)
 
     def set_var_kind(self, var_id: int, kind: int) -> None:
@@ -519,6 +519,27 @@ class SolveProblemBuilder:
         """Close the innermost open foreach."""
         if self._lib.dvs_builder_foreach_end(self._b) != 0:
             raise ValueError("foreach_end: no foreach is open")
+
+    def set_array_order(self, array_id: int, stage: int) -> None:
+        """Put every element of array *array_id* in solve-order stage
+        *stage* (0 to 65535), as :meth:`set_var_order`."""
+        if not 0 <= stage <= 65535:
+            raise ValueError("solve-order stage must be 0..65535, got %d" % stage)
+        if self._lib.dvs_builder_set_array_order(
+                self._b, ctypes.c_uint32(array_id), ctypes.c_uint16(stage)) != 0:
+            raise ValueError("set_array_order: array %d is not declared" % array_id)
+
+    def add_before(self, lhs: int, rhs: int) -> None:
+        """``solve lhs before rhs``, at top level or in the open foreach (per
+        element). Each end is an :meth:`expr_var` or :meth:`expr_elem`
+        expression, or :func:`array_member` of an array (all its elements).
+        The stages are computed when the problem is expanded for the call's
+        sizes; a cycle among the actual variables fails that call with
+        ``RANDOMIZE_ORDER_CYCLE``."""
+        if self._lib.dvs_builder_add_before(
+                self._b, ctypes.c_uint32(lhs), ctypes.c_uint32(rhs)) != 0:
+            raise ValueError("add_before: an end is not a variable, an element "
+                             "or a whole array")
 
     def add_dist(self, var_id: int, entries) -> int:
         """Give a variable a weighted distribution, like SystemVerilog's ``dist``.
@@ -608,3 +629,9 @@ class SolveProblemBuilder:
         why = ctypes.create_string_buffer(512)
         rc = self._lib.dvs_problem_validate(buf, why, len(why))
         return rc == 0, why.value.decode()
+
+
+def array_member(array_id: int) -> int:
+    """All the elements of array *array_id*, as an end of
+    :meth:`SolveProblemBuilder.add_before` (``DVS_ARRAY_MEMBER``)."""
+    return 0x80000000 | array_id

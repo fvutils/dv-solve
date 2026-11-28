@@ -80,14 +80,35 @@ typedef struct {
  * Add the constraints, arrays, foreachs, distributions, all-differents and
  * sources of the part image `p` to the builder `b` of an assembled problem:
  * its variable v is var_map[v], which the caller declares; its array a is
- * array_base + a; its soft priorities, ranked densely from 0, are added to
+ * array_map[a] (also in its solve-before edges), which it declares unless it
+ * is an import array (the caller declares those); its soft priorities, ranked densely from 0, are added to
  * prio_base, and *n_prios receives how many distinct ones it has. A foreach
  * over a slot array is instantiated per element of `sa`.
  * @return 0, or -1 if building fails.
  */
 int dvs_tmpl_assemble(dvs_builder_t *b, const dvs_problem_t *p, const uint32_t *var_map,
-                      uint32_t array_base, uint32_t prio_base, uint32_t *n_prios,
+                      const uint32_t *array_map, uint32_t prio_base, uint32_t *n_prios,
                       const dvs_asm_slots_t *sa);
+
+/**
+ * Solve-before stages (BeforeSpec, dvs_builder_add_before): `n_edges` edges
+ * (from, to, weight 0 or 1: three words each) over `n_nodes` nodes, the
+ * first `n_real` of them variables (the others join a whole array's
+ * elements). out[v] for each variable v: at least lower[v], at least 1 when
+ * involved[v], and at least the stage of each edge's `from` plus its weight;
+ * 0 (the last, unordered) otherwise.
+ * @return DVS_RANDOMIZE_OK; DVS_RANDOMIZE_ORDER_CYCLE if the edges form a
+ *         cycle; DVS_RANDOMIZE_TOO_LARGE over 65535 stages; or
+ *         DVS_RANDOMIZE_ERROR out of memory.
+ */
+int dvs_before_stages(uint32_t n_real, uint32_t n_nodes, const uint32_t *edges,
+                      uint32_t n_edges, const uint16_t *lower, const uint8_t *involved,
+                      uint16_t *out);
+
+/** A problem without arrays: fold its BeforeSpecs (whose ends are all
+ *  variables) into its VarSpec stages, in place. @return as
+ *  dvs_before_stages(). */
+int dvs_problem_apply_befores(dvs_problem_t *p);
 
 /** The assembled problems kept on a part's handle. */
 typedef struct dvs_shapes_s dvs_shapes_t;
@@ -103,6 +124,8 @@ const dvs_problem_t *dvs_handle_problem(const dvs_handle_t *h);
 /** The var_id of export `k` of a handle's part, or NO_EXPORT. */
 #define NO_EXPORT 0xFFFFFFFFu
 uint32_t dvs_handle_export(const dvs_handle_t *h, uint32_t k);
+/** The array_id of array export `k` of a handle's part, or NO_EXPORT. */
+uint32_t dvs_handle_array_export(const dvs_handle_t *h, uint32_t k);
 /* DVS_CAPTURE: the id the handle's calls are recorded with, 0 when not. */
 uint32_t dvs_handle_cap_id(const dvs_handle_t *h);
 

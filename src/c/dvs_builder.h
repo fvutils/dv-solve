@@ -67,6 +67,10 @@ struct dvs_builder_s {
     dvs_expr_t       exports_head;
     uint32_t      n_imports;
     dvs_expr_t       imports_head;
+    uint32_t      n_befores;
+    dvs_expr_t       befores_head;
+    uint32_t      n_array_exports;
+    dvs_expr_t       array_exports_head;
     dvs_expr_t       foreach_open;     /* innermost open ForeachSpec, or EXPR_NULL */
     uint32_t      levels_bound;     /* bit per level of the open foreachs */
 };

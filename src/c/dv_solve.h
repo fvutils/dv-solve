@@ -118,11 +118,9 @@ typedef struct {
                                              * (dvs_builder_add_dist_ex)     */
 #define DVS_COMPILE_ADD_UNSUPPORTED   (-7)  /* dvs_solver_add_constraint():
                                              * the problem has a distribution
-                                             * with expressions, one on a
+                                             * with expressions, or one on a
                                              * variable whose compiled
-                                             * distribution has them, or
-                                             * the context would hold more
-                                             * than 64 soft constraints     */
+                                             * distribution has them        */
 
 /* ------------------------------------------------------------------ */
 /* Solving                                                             */
@@ -438,6 +436,16 @@ enum {
  *  (dvs_builder_add_dist_ex). */
 #define DVS_HAS_DIST_RAND_READS 1
 
+/** This library solves any number of soft constraints in one problem (it
+ *  had at most 64: the active set was a 64-bit mask). */
+#define DVS_HAS_MANY_SOFTS 1
+
+/** This library takes `solve before` as edges of the problem
+ *  (dvs_builder_add_before), per element in a foreach, with the stages
+ *  computed when the problem is expanded for the call's sizes; stages are
+ *  16 bits (image format 7); and DVS_RANDOMIZE_ORDER_CYCLE. */
+#define DVS_HAS_SOLVE_BEFORE 1
+
 /** Where the value of one variable lives. refs[i] is variable i.
  *
  *  A variable over 64 bits takes a DVS_REF_WORDS ref of its width; any
@@ -501,11 +509,16 @@ enum {
                                    * solve together, over 65536 elements
                                    * (dvs_randomize_arrays); or over
                                    * 4096 objects or 65536 slot-array
-                                   * elements (dvs_randomize_parts)     */
-    DVS_RANDOMIZE_NULL = -3       /* a constraint reads a variable through
+                                   * elements (dvs_randomize_parts); or
+                                   * over 65535 solve-order stages     */
+    DVS_RANDOMIZE_NULL = -3,      /* a constraint reads a variable through
                                    * a null handle, and no guard of STATE
                                    * values rules the read out
                                    * (dvs_randomize_parts)              */
+    DVS_RANDOMIZE_ORDER_CYCLE = -4 /* the solve-before edges
+                                   * (dvs_builder_add_before) order the
+                                   * variables of this call's sizes in a
+                                   * cycle                               */
 };
 
 /**
@@ -622,6 +635,14 @@ typedef struct dvs_slot_s {
 
 /** The slot of array `array_id` if it is a slot array, else DVS_NO_SLOT. */
 DVS_API uint32_t dvs_handle_array_slot(const dvs_handle_t *h, uint32_t array_id);
+
+/** dvs_handle_array_import() of an array that is not an import. */
+#define DVS_NO_IMPORT 0xFFFFFFFFu
+
+/** The array export index that array `array_id` imports
+ *  (dvs_builder_add_array_import), or DVS_NO_IMPORT. The dvs_part_t.arrays
+ *  entry of an import is not read or written (pass {NULL, 0}). */
+DVS_API uint32_t dvs_handle_array_import(const dvs_handle_t *h, uint32_t array_id);
 
 /** One object of a dvs_randomize_parts() call. The part's address is the
  *  object's identity: an object reached through several slots is given by

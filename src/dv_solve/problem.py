@@ -87,7 +87,8 @@ class _ProblemHeader(ctypes.Structure):
         "sources_head", "n_alldiffs", "allDiff_head", "n_softs", "softs_head",
         "n_dists", "dists_head", "next_constraint_id", "flags",
         "n_arrays", "arrays_head", "n_foreachs", "foreachs_head",
-        "n_slots", "n_exports", "exports_head", "n_imports", "imports_head", "_p32",
+        "n_slots", "n_exports", "exports_head", "n_imports", "imports_head",
+        "n_befores", "befores_head", "n_array_exports", "array_exports_head", "_p32",
         "pool_capacity", "pool_used", "pool_overflow", "pool_flags")]
 
 

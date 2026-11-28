@@ -2,7 +2,7 @@
  * imports through nested slots, a cycle, one object reached twice, null and
  * inactive slots, soft priorities across objects, a derived class's part in
  * a slot of its base class, arrays in a part, slot arrays (dynamic arrays of
- * handles), and the shape cache. Problems
+ * handles), array exports and imports, and the shape cache. Problems
  * are EXPLICIT, as Verilator builds them. */
 #include <stdio.h>
 #include <stdint.h>
@@ -568,6 +568,341 @@ static void check_slot_arrays(void) {
     dvs_handle_free(L);
 }
 
+/* ------------------------------------------------------------------ */
+/* Array exports and imports (another object's dynamic array)         */
+/* ------------------------------------------------------------------ */
+
+static dvs_expr_t asize(uint32_t a) { return dvs_builder_expr_array_size(B, a); }
+static dvs_expr_t aelem(uint32_t a, uint32_t l) {
+    return dvs_builder_expr_elem(B, a, dvs_builder_expr_loop_index(B, l));
+}
+static dvs_expr_t asum(uint32_t a) {
+    return dvs_builder_expr_reduce(B, DVS_BIN_ADD, a, 0, aelem(a, 0));
+}
+
+/* A child: RAND 8-bit array 0, its array export 0; `lim` > 0: a.size() <
+ * lim, a random size. */
+static dvs_handle_t *achild(int lim) {
+    begin(0);
+    dvs_builder_add_array(B, 0, 8, 0, DVS_VAR_RAND);
+    dvs_builder_add_array_export(B, 0);
+    if (lim > 0) {
+        dvs_builder_set_array_size_random(B, 0);
+        hard(bin(DVS_BIN_LT, asize(0), c32(lim)));
+    }
+    return finish();
+}
+
+/* Array 0 imports array export `k` through the `n` slots of `path`; `w`
+ * bits; `rnd`: the importer makes its size random. */
+static void aimport(uint32_t n, const uint32_t *path, uint32_t k, uint32_t w, int rnd) {
+    dvs_builder_add_array(B, 0, w, 0, DVS_VAR_STATE);
+    dvs_builder_add_array_import(B, 0, n, path, k);
+    if (rnd) dvs_builder_set_array_size_random(B, 0);
+}
+
+static int all_below(const uint8_t *d, uint32_t n, int lim) {
+    for (uint32_t i = 0; i < n; i++)
+        if (d[i] >= lim) return 0;
+    return 1;
+}
+static int sum8(const uint8_t *d, uint32_t n) {
+    int s = 0;
+    for (uint32_t i = 0; i < n; i++) s += d[i];
+    return s;
+}
+
+static void check_array_imports(void) {
+    uint8_t cd[16], none8 = 0;
+    dvs_ref_t noref[1] = {{0}};
+    (void)none8;
+
+    /* 1: the parent fixes the size of the child's array (child: size < 10) */
+    dvs_handle_t *C10 = achild(10);
+    begin(1);
+    aimport(1, S0, 0, 8, 0);
+    hard(bin(DVS_BIN_EQ, asize(0), c32(3)));
+    dvs_builder_foreach_begin(B, 0, 0);
+    hard(bin(DVS_BIN_LT, aelem(0, 0), c8(50)));
+    dvs_builder_foreach_end(B);
+    dvs_handle_t *P1 = finish();
+    CHECK(C10 && P1, "array import: handles");
+    if (!C10 || !P1) return;
+    CHECK(dvs_handle_array_import(P1, 0) == 0 && dvs_handle_array_import(C10, 0) == DVS_NO_IMPORT
+              && dvs_handle_array_import(P1, 7) == DVS_NO_IMPORT,
+          "array import: dvs_handle_array_import");
+    dvs_array_ref_t carr[1] = {{NULL, 0, 0}}, parr[1] = {{NULL, 0, 0}};
+    dvs_part_t c = {C10, noref, carr, NULL};
+    dvs_slot_t sl[] = {slot(DVS_SLOT_ACTIVE, &c)};
+    dvs_part_t p = {P1, noref, parr, sl};
+    int ok = 1;
+    for (uint64_t s = 1; s <= 10 && ok; s++) {
+        carr[0] = (dvs_array_ref_t){NULL, 0, 0};
+        ok = dvs_randomize_parts_sizes(&p, s) == DVS_RANDOMIZE_OK && carr[0].n_elems == 3
+             && parr[0].n_elems == 0;
+        memset(cd, 0xFF, sizeof cd);
+        carr[0].data = cd;
+        ok = ok && dvs_randomize_parts(&p, s) == DVS_RANDOMIZE_OK && carr[0].n_elems == 3
+             && all_below(cd, 3, 50) && cd[3] == 0xFF;
+    }
+    CHECK(ok, "array import 1: the parent's size constraint resizes the child's array");
+    CHECK(dvs_randomize_arrays(P1, noref, parr, NULL, 1) == DVS_RANDOMIZE_ERROR
+              && dvs_randomize_sizes(P1, noref, (uint32_t[]){0}, 1) == DVS_RANDOMIZE_ERROR,
+          "array import 10: an import array is solved by dvs_randomize_parts alone");
+
+    /* 2 and 9: foreach and sum over an import array of a size the caller
+     * gives; one shape for every size */
+    dvs_handle_t *C0 = achild(0);
+    begin(1);
+    aimport(1, S0, 0, 8, 0);
+    dvs_builder_foreach_begin(B, 0, 0);
+    hard(bin(DVS_BIN_LT, aelem(0, 0), c8(5)));
+    dvs_builder_foreach_end(B);
+    hard(bin(DVS_BIN_EQ, asum(0), c8(10)));
+    dvs_handle_t *P2 = finish();
+    CHECK(C0 && P2, "array import 2: handles");
+    if (!C0 || !P2) return;
+    c.handle = C0;
+    p.handle = P2;
+    ok = 1;
+    for (uint64_t s = 1; s <= 12 && ok; s++) {
+        const uint32_t n = 3 + (uint32_t)(s % 3);
+        carr[0] = (dvs_array_ref_t){cd, n, 0};
+        ok = dvs_randomize_parts_sizes(&p, s) == DVS_RANDOMIZE_OK && carr[0].n_elems == n
+             && dvs_randomize_parts(&p, s) == DVS_RANDOMIZE_OK && all_below(cd, n, 5)
+             && sum8(cd, n) == 10;
+    }
+    CHECK(ok, "array import 2: foreach and sum over the child's array, from the parent");
+    CHECK(dvs_parts_n_assembled(P2) == 1, "array import 9: one shape across array sizes");
+
+    /* 3: only the importer constrains the size, and makes it random */
+    begin(1);
+    aimport(1, S0, 0, 8, 1);
+    hard(bin(DVS_BIN_EQ, asize(0), c32(4)));
+    dvs_handle_t *P3 = finish();
+    CHECK(P3 != NULL, "array import 3: handle");
+    if (!P3) return;
+    p.handle = P3;
+    carr[0] = (dvs_array_ref_t){NULL, 1, 0};
+    ok = dvs_randomize_parts_sizes(&p, 5) == DVS_RANDOMIZE_OK && carr[0].n_elems == 4;
+    carr[0].data = cd;
+    ok = ok && dvs_randomize_parts(&p, 5) == DVS_RANDOMIZE_OK && carr[0].n_elems == 4;
+    CHECK(ok, "array import 3: the importer's size_random resizes the exported array");
+
+    /* 4: inactive slot: a STATE copy of the export's size and elements */
+    begin(1);
+    var8(0, DVS_VAR_RAND);
+    aimport(1, S0, 0, 8, 0);
+    hard(bin(DVS_BIN_EQ, var(0), asum(0)));
+    dvs_handle_t *P4 = finish();
+    begin(1);
+    aimport(1, S0, 0, 8, 1);
+    hard(bin(DVS_BIN_EQ, asize(0), c32(4)));
+    dvs_handle_t *P4u = finish();
+    CHECK(P4 && P4u, "array import 4: handles");
+    if (!P4 || !P4u) return;
+    uint8_t r = 0, st[3] = {1, 2, 3};
+    dvs_ref_t prefs[] = {r8(&r)};
+    carr[0] = (dvs_array_ref_t){st, 3, 0};
+    sl[0] = slot(DVS_SLOT_INACTIVE, &c);
+    p = (dvs_part_t){P4, prefs, parr, sl};
+    CHECK(dvs_randomize_parts_sizes(&p, 1) == DVS_RANDOMIZE_OK && carr[0].n_elems == 3
+              && dvs_randomize_parts(&p, 1) == DVS_RANDOMIZE_OK && r == 6 && st[0] == 1
+              && st[1] == 2 && st[2] == 3 && carr[0].n_elems == 3,
+          "array import 4: through an inactive slot, the export's values are read");
+    p.handle = P4u;
+    {
+        int rs = dvs_randomize_parts_sizes(&p, 1), re = dvs_randomize_parts(&p, 1);
+        /* Its size is not random: the size phase has nothing to solve */
+        CHECK(rs == DVS_RANDOMIZE_OK && re == DVS_RANDOMIZE_UNSAT && carr[0].n_elems == 3,
+              "array import 4: an inactive export's size is not solved (UNSAT)");
+    }
+
+    /* 5: null slot: an unguarded size() fails the call, a guarded one and a
+     * foreach over the empty array do not */
+    begin(1);
+    aimport(1, S0, 0, 8, 0);
+    hard(bin(DVS_BIN_EQ, asize(0), c32(3)));
+    dvs_handle_t *P5u = finish();
+    begin(1);
+    aimport(1, S0, 0, 8, 0);
+    dvs_builder_add_var(B, 0, 1, 0, 0, 1);
+    dvs_builder_set_var_kind(B, 0, DVS_VAR_STATE);
+    hard(dvs_builder_expr_ite(B, var(0), bin(DVS_BIN_EQ, asize(0), c32(3)), c1(1)));
+    dvs_builder_foreach_begin(B, 0, 0);
+    hard(bin(DVS_BIN_LT, aelem(0, 0), c8(5)));
+    dvs_builder_foreach_end(B);
+    hard(bin(DVS_BIN_EQ, asum(0), c8(0)));
+    dvs_handle_t *P5g = finish();
+    CHECK(P5u && P5g, "array import 5: handles");
+    if (!P5u || !P5g) return;
+    uint8_t g = 0;
+    dvs_ref_t grefs[] = {r1(&g)};
+    sl[0] = slot(DVS_SLOT_NULL, NULL);
+    p = (dvs_part_t){P5u, noref, parr, sl};
+    CHECK(dvs_randomize_parts_sizes(&p, 1) == DVS_RANDOMIZE_NULL
+              && dvs_randomize_parts(&p, 1) == DVS_RANDOMIZE_NULL,
+          "array import 5: an unguarded size() through a null slot is DVS_RANDOMIZE_NULL");
+    p = (dvs_part_t){P5g, grefs, parr, sl};
+    CHECK(dvs_randomize_parts_sizes(&p, 1) == DVS_RANDOMIZE_OK
+              && dvs_randomize_parts(&p, 1) == DVS_RANDOMIZE_OK,
+          "array import 5: a guarded size(), a foreach and a sum over null are no read");
+    g = 1;
+    CHECK(dvs_randomize_parts(&p, 1) == DVS_RANDOMIZE_NULL,
+          "array import 5: a read under a true guard fails the call");
+
+    /* 6: a cycle: the child reads the parent's array through a handle back */
+    begin(1);   /* parent: own array a, export 0, size 2, a[i] < 10 */
+    dvs_builder_add_array(B, 0, 8, 0, DVS_VAR_RAND);
+    dvs_builder_add_array_export(B, 0);
+    dvs_builder_set_array_size_random(B, 0);
+    hard(bin(DVS_BIN_EQ, asize(0), c32(2)));
+    dvs_builder_foreach_begin(B, 0, 0);
+    hard(bin(DVS_BIN_LT, aelem(0, 0), c8(10)));
+    dvs_builder_foreach_end(B);
+    dvs_handle_t *Pc = finish();
+    begin(1);   /* child: x == up.a.sum(), x > 12 */
+    var8(0, DVS_VAR_RAND);
+    aimport(1, S0, 0, 8, 0);
+    hard(bin(DVS_BIN_EQ, var(0), asum(0)));
+    hard(bin(DVS_BIN_GT, var(0), c8(12)));
+    dvs_handle_t *Cc = finish();
+    CHECK(Pc && Cc, "array import 6: handles");
+    if (!Pc || !Cc) return;
+    uint8_t x = 0, pd[4];
+    dvs_ref_t xrefs[] = {r8(&x)};
+    dvs_array_ref_t pown[1] = {{NULL, 0, 0}}, cimp[1] = {{NULL, 0, 0}};
+    dvs_part_t pp, cc;
+    dvs_slot_t psl[] = {slot(DVS_SLOT_ACTIVE, &cc)}, csl[] = {slot(DVS_SLOT_ACTIVE, &pp)};
+    pp = (dvs_part_t){Pc, noref, pown, psl};
+    cc = (dvs_part_t){Cc, xrefs, cimp, csl};
+    ok = 1;
+    for (uint64_t s = 1; s <= 10 && ok; s++) {
+        pown[0] = (dvs_array_ref_t){NULL, 0, 0};
+        ok = dvs_randomize_parts_sizes(&pp, s) == DVS_RANDOMIZE_OK && pown[0].n_elems == 2;
+        pown[0].data = pd;
+        ok = ok && dvs_randomize_parts(&pp, s) == DVS_RANDOMIZE_OK && all_below(pd, 2, 10)
+             && x == pd[0] + pd[1] && x > 12;
+    }
+    CHECK(ok, "array import 6: a cycle, the child reads the parent's array");
+
+    /* 7: a derived class's array layout extends its base's: export 0 is
+     * array 1 of the derived part */
+    begin(0);   /* derived: b (array 0), a (array 1); exports a, b; a[i] == 7 */
+    dvs_builder_add_array(B, 0, 8, 0, DVS_VAR_RAND);
+    dvs_builder_add_array(B, 1, 8, 0, DVS_VAR_RAND);
+    CHECK(dvs_builder_add_array_export(B, 1) == 0 && dvs_builder_add_array_export(B, 0) == 1,
+          "array import 7: array export indices in call order");
+    dvs_builder_set_array_size_random(B, 0);
+    hard(bin(DVS_BIN_EQ, asize(0), asize(1)));
+    dvs_builder_foreach_begin(B, 1, 0);
+    hard(bin(DVS_BIN_EQ, aelem(1, 0), c8(7)));
+    dvs_builder_foreach_end(B);
+    dvs_handle_t *Der = finish();
+    begin(1);   /* parent: c.a.size() == 2 (random by the importer) */
+    aimport(1, S0, 0, 8, 1);
+    hard(bin(DVS_BIN_EQ, asize(0), c32(2)));
+    dvs_handle_t *P7 = finish();
+    CHECK(Der && P7, "array import 7: handles");
+    if (!Der || !P7) return;
+    uint8_t da[4], db[4];
+    dvs_array_ref_t darr[2] = {{NULL, 0, 0}, {NULL, 0, 0}};
+    dvs_part_t d = {Der, noref, darr, NULL};
+    sl[0] = slot(DVS_SLOT_ACTIVE, &d);
+    p = (dvs_part_t){P7, noref, parr, sl};
+    ok = dvs_randomize_parts_sizes(&p, 3) == DVS_RANDOMIZE_OK && darr[0].n_elems == 2
+         && darr[1].n_elems == 2;
+    darr[0].data = db;
+    darr[1].data = da;
+    ok = ok && dvs_randomize_parts(&p, 3) == DVS_RANDOMIZE_OK && da[0] == 7 && da[1] == 7;
+    CHECK(ok, "array import 7: through the base layout, the derived object's array");
+
+    /* 8: unique over an import array */
+    begin(1);
+    aimport(1, S0, 0, 8, 0);
+    const uint32_t mem[] = {DVS_ARRAY_MEMBER_BIT | 0};
+    dvs_builder_add_all_different(B, 1, mem);
+    dvs_builder_foreach_begin(B, 0, 0);
+    hard(bin(DVS_BIN_LT, aelem(0, 0), c8(3)));
+    dvs_builder_foreach_end(B);
+    dvs_handle_t *P8 = finish();
+    CHECK(P8 != NULL, "array import 8: handle");
+    if (!P8) return;
+    c.handle = C0;
+    sl[0] = slot(DVS_SLOT_ACTIVE, &c);
+    p = (dvs_part_t){P8, noref, parr, sl};
+    ok = 1;
+    for (uint64_t s = 1; s <= 10 && ok; s++) {
+        carr[0] = (dvs_array_ref_t){cd, 3, 0};
+        ok = dvs_randomize_parts(&p, s) == DVS_RANDOMIZE_OK && all_below(cd, 3, 3)
+             && cd[0] != cd[1] && cd[1] != cd[2] && cd[0] != cd[2];
+    }
+    CHECK(ok, "array import 8: unique over the child's array");
+
+    /* 10: a width mismatch is refused when assembled; the builder and the
+     * image refuse what an import cannot be */
+    begin(1);
+    aimport(1, S0, 0, 16, 0);
+    hard(bin(DVS_BIN_EQ, asize(0), c32(3)));
+    dvs_handle_t *P10 = finish();
+    CHECK(P10 != NULL, "array import 10: handle");
+    if (P10) {
+        p = (dvs_part_t){P10, noref, parr, sl};
+        CHECK(dvs_randomize_parts(&p, 1) == DVS_RANDOMIZE_ERROR,
+              "array import 10: an element width other than the export's is refused");
+    }
+    begin(0);
+    dvs_builder_add_array(B, 0, 8, 0, DVS_VAR_RAND);
+    dvs_builder_add_array_import(B, 0, 1, S0, 0);
+    {
+        size_t sz;
+        dvs_problem_t *img = dvs_builder_finalize(B, &sz);
+        char why[200] = "";
+        CHECK(dvs_problem_validate(img, why, sizeof why) != 0,
+              "array import 10: dvs_problem_validate refuses an import in a part with no slots");
+        dvs_builder_free_problem(B, img, sz);
+        dvs_builder_destroy(B);
+    }
+    begin(2);
+    dvs_builder_add_array(B, 0, 8, 0, DVS_VAR_RAND);
+    dvs_builder_add_array(B, 1, 8, 0, DVS_VAR_STATE);
+    dvs_builder_add_slot_array(B, 2, 1);
+    dvs_builder_add_array(B, 3, 8, 0, DVS_VAR_RAND);
+    const uint32_t loop[] = {1, DVS_PATH_LOOP(0)};
+    CHECK(dvs_builder_add_array_export(B, 1) == -1 && dvs_builder_add_array_export(B, 2) == -1
+              && dvs_builder_add_array_export(B, 9) == -1,
+          "builder: a STATE, slot or undeclared array is not exported");
+    CHECK(dvs_builder_add_array_import(B, 2, 1, S0, 0) == -1
+              && dvs_builder_add_array_import(B, 9, 1, S0, 0) == -1
+              && dvs_builder_add_array_import(B, 0, 0, S0, 0) == -1
+              && dvs_builder_add_array_import(B, 0, 2, loop, 0) == -1,
+          "builder: no import of a slot or undeclared array, an empty or a loop path");
+    CHECK(dvs_builder_add_array_import(B, 0, 1, S0, 0) == 0
+              && dvs_builder_add_array_import(B, 0, 1, S0, 0) == -1
+              && dvs_builder_add_array_export(B, 0) == -1,
+          "builder: an import is imported once and not exported");
+    CHECK(dvs_builder_add_array_export(B, 3) == 0
+              && dvs_builder_add_array_import(B, 3, 1, S0, 0) == -1,
+          "builder: an array export is not an import");
+    dvs_builder_destroy(B);
+
+    dvs_handle_free(P10);
+    dvs_handle_free(P8);
+    dvs_handle_free(P7);
+    dvs_handle_free(Der);
+    dvs_handle_free(Pc);
+    dvs_handle_free(Cc);
+    dvs_handle_free(P5u);
+    dvs_handle_free(P5g);
+    dvs_handle_free(P4);
+    dvs_handle_free(P4u);
+    dvs_handle_free(P3);
+    dvs_handle_free(P2);
+    dvs_handle_free(P1);
+    dvs_handle_free(C0);
+    dvs_handle_free(C10);
+}
+
 int main(void) {
     check_tree();
     check_cycle();
@@ -577,6 +912,7 @@ int main(void) {
     check_arrays();
     check_plain_and_image();
     check_slot_arrays();
+    check_array_imports();
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "OK", failures,
            failures == 1 ? "" : "s");
     return failures != 0;

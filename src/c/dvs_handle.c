@@ -55,6 +55,8 @@ struct dvs_handle_s {
                                 * the problem as asked                      */
     dvs_tmpl_t    *tmpl;       /* a problem with arrays: it solves the call */
     uint32_t      *exports;    /* var_id per export index                   */
+    uint32_t      *aexports;   /* array_id per array export index           */
+    int            aimports;   /* an import array: dvs_randomize_parts() alone */
     dvs_shapes_t  *shapes;     /* a part's assembled problems (dvs_parts.c) */
     int            canonical;  /* DVS_CANONICAL=1: dvs_solve_opts_t.canonical */
     int            validate;   /* DVS_VALIDATE=1: re-check each model      */
@@ -149,6 +151,14 @@ static dvs_handle_t *handle_new(const void *buf, size_t size, int top) {
         dvs_handle_free(h);
         return NULL;
     }
+    /* Without arrays, the solve-before edges are between variables: their
+     * stages now (with arrays, each expansion computes its own). A cycle
+     * is refused. */
+    if (!h->p->n_arrays && !h->p->n_foreachs && h->p->n_befores
+            && dvs_problem_apply_befores(h->p) != DVS_RANDOMIZE_OK) {
+        dvs_handle_free(h);
+        return NULL;
+    }
     size_t psize = size;
     /* What it cannot narrow stays as it is: dvs_problem_validate() refuses
      * it when soft constraints, a dist or randc keep it from bit-blast, and
@@ -225,6 +235,37 @@ static dvs_handle_t *handle_new(const void *buf, size_t size, int top) {
         h->exports[--k] = e->var_id;
         r = e->next;
     }
+    /* An array export is a RAND array of this part, not a slot array or an
+     * import. */
+    h->aexports = malloc((h->p->n_array_exports ? h->p->n_array_exports : 1)
+                         * sizeof *h->aexports);
+    if (!h->aexports) {
+        dvs_handle_free(h);
+        return NULL;
+    }
+    k = h->p->n_array_exports;
+    for (dvs_expr_t r = k ? h->p->array_exports_head : EXPR_NULL; r != EXPR_NULL;) {
+        const ArrayExportSpec *e = POOL_PTR(h->p, r);
+        const ArraySpec *as = NULL;
+        for (dvs_expr_t q = h->p->n_arrays ? h->p->arrays_head : EXPR_NULL;
+             q != EXPR_NULL && !as;) {
+            const ArraySpec *c = POOL_PTR(h->p, q);
+            if (c->array_id == e->array_id) as = c;
+            q = c->next;
+        }
+        if (!as || as->slot != DVS_NO_SLOT || as->import_spec != EXPR_NULL
+                || as->kind != DVS_VAR_RAND) {
+            dvs_handle_free(h);
+            return NULL;
+        }
+        h->aexports[--k] = e->array_id;
+        r = e->next;
+    }
+    for (dvs_expr_t q = h->p->n_arrays ? h->p->arrays_head : EXPR_NULL; q != EXPR_NULL;) {
+        const ArraySpec *c = POOL_PTR(h->p, q);
+        h->aimports |= c->import_spec != EXPR_NULL;
+        q = c->next;
+    }
     if ((h->p->n_arrays || h->p->n_foreachs) && !(h->tmpl = dvs_tmpl_new(h->p))) {
         dvs_handle_free(h);
         return NULL;
@@ -251,6 +292,7 @@ void dvs_handle_free(dvs_handle_t *h) {
     dvs_tmpl_free(h->tmpl);
     dvs_shapes_free(h->shapes);
     free(h->exports);
+    free(h->aexports);
     for (uint32_t v = 0; h->hist && v < h->n_vars; v++) free(h->hist[v]);
     free(h->hist);
     free(h->n_hist);
@@ -670,7 +712,7 @@ static void handle_settle(dvs_handle_t *h) {
      * call, starting from every soft, does not have. */
     if (!lcg || c->n_root_pins) return;
     uint32_t na = c->n_assumptions;
-    int relaxed = na && c->assumption_active_mask != (na >= 64 ? ~0ULL : (1ULL << na) - 1);
+    int relaxed = na && !dvs_soft_all_active(c);
     if (h->keep && !relaxed) {
         /* The trail still holds this call's clause reasons; the next call's
          * reset drops them before any analysis reads one. */
@@ -796,6 +838,23 @@ uint32_t dvs_handle_export(const dvs_handle_t *h, uint32_t k) {
     return k < h->p->n_exports ? h->exports[k] : NO_EXPORT;
 }
 
+uint32_t dvs_handle_array_export(const dvs_handle_t *h, uint32_t k) {
+    return k < h->p->n_array_exports ? h->aexports[k] : NO_EXPORT;
+}
+
+uint32_t dvs_handle_array_import(const dvs_handle_t *h, uint32_t array_id) {
+    const dvs_problem_t *p = h ? h->p : NULL;
+    for (dvs_expr_t r = p && p->n_arrays ? p->arrays_head : EXPR_NULL; r != EXPR_NULL;) {
+        const ArraySpec *a = POOL_PTR(p, r);
+        if (a->array_id == array_id)
+            return a->import_spec == EXPR_NULL
+                       ? DVS_NO_IMPORT
+                       : ((const ArrayImportSpec *)POOL_PTR(p, a->import_spec))->export_index;
+        r = a->next;
+    }
+    return DVS_NO_IMPORT;
+}
+
 uint32_t dvs_handle_n_slots(const dvs_handle_t *h) {
     return h ? h->p->n_slots : 0;
 }
@@ -811,7 +870,8 @@ static int randomize_arrays(dvs_handle_t *h, const dvs_ref_t *refs,
                             const dvs_array_ref_t *arrays, const uint32_t *modes,
                             uint64_t seed) {
     if (!h || !h->tmpl) return randomize(h, refs, modes, seed);
-    if ((h->n_vars && !refs) || modes) return DVS_RANDOMIZE_ERROR;
+    /* An import array is another object's: dvs_randomize_parts() alone */
+    if ((h->n_vars && !refs) || modes || h->aimports) return DVS_RANDOMIZE_ERROR;
     for (uint32_t v = 0; v < h->n_vars; v++)
         if (refs[v].addr && !ref_bytes(&refs[v])) return DVS_RANDOMIZE_ERROR;
     h->called = 1;
@@ -820,7 +880,7 @@ static int randomize_arrays(dvs_handle_t *h, const dvs_ref_t *refs,
 
 static int randomize_sizes(dvs_handle_t *h, const dvs_ref_t *refs, uint32_t *sizes,
                            uint64_t seed) {
-    if (!h || (h->n_vars && !refs)) return DVS_RANDOMIZE_ERROR;
+    if (!h || (h->n_vars && !refs) || h->aimports) return DVS_RANDOMIZE_ERROR;
     if (!h->tmpl) return DVS_RANDOMIZE_OK;
     for (uint32_t v = 0; v < h->n_vars; v++)
         if (refs[v].addr && !ref_bytes(&refs[v])) return DVS_RANDOMIZE_ERROR;

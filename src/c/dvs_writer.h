@@ -24,7 +24,7 @@ extern "C" {
 
 /** The version of the problem image format. A runtime solves only images of
  *  its own version: dvs_handle_new() refuses any other. */
-#define DVS_PROBLEM_FORMAT_VERSION 6u
+#define DVS_PROBLEM_FORMAT_VERSION 7u
 
 /** DVS_PROBLEM_FORMAT_VERSION of the linked library. */
 DVS_API uint32_t dvs_problem_format_version(void);
@@ -185,12 +185,36 @@ DVS_API dvs_expr_t dvs_builder_add_soft_constraint(dvs_builder_t *b, dvs_expr_t 
  * on; variables in stage 0 (the default) come last. Each stage is chosen
  * among the values that leave the constraints satisfiable, and in a seeded
  * fair_pick solve the last stage is uniform over the solutions that remain.
- * Declare the variable first.
+ * Declare the variable first. `stage` is 1 to 65535 (it was a uint8_t before
+ * image format 7). With dvs_builder_add_before() edges, it is a lower bound.
  *
  * @return 0, or -1 if no variable `var_id` has been declared.
  */
 DVS_API int dvs_builder_set_var_order(dvs_builder_t *b, uint32_t var_id,
-                                      uint8_t stage);
+                                      uint16_t stage);
+
+/**
+ * `solve lhs before rhs` (IEEE 1800-2023 18.5.10), as an edge of the
+ * problem: at top level, or in the body of the open foreach, where it holds
+ * for each element. Each end is
+ *  - an EXPR_VAR expression (dvs_builder_expr_var) of a declared variable;
+ *  - an EXPR_ELEM expression (dvs_builder_expr_elem) whose index reads loop
+ *    indices, array sizes and constants: the element it names in each
+ *    instance; an index out of range drops the edge, and one that reads any
+ *    other value stands for every element of the array;
+ *  - DVS_ARRAY_MEMBER(array_id): every element of the array.
+ * When the problem is expanded for the call's sizes, the stages are the
+ * longest paths over the variables the edges reach, from stage 1 (or the
+ * stage set by dvs_builder_set_var_order/set_array_order, a lower bound).
+ * A cycle among the actual variables fails that call with
+ * DVS_RANDOMIZE_ORDER_CYCLE, and more than 65535 stages with
+ * DVS_RANDOMIZE_TOO_LARGE. In a problem without arrays, a cycle makes
+ * dvs_handle_new() fail. An array an edge names is solved with the problem,
+ * not element by element.
+ *
+ * @return 0, or -1 if an end is not one of these.
+ */
+DVS_API int dvs_builder_add_before(dvs_builder_t *b, uint32_t lhs, uint32_t rhs);
 
 /**
  * What a variable is to the solve (SV terms). The value is stored in the
@@ -373,7 +397,7 @@ DVS_API int dvs_builder_add_array(dvs_builder_t *b, uint32_t array_id,
 /** Put every element of array `array_id` in solve-order stage `stage`
  *  (dvs_builder_set_var_order). @return 0, or -1 if it is not declared. */
 DVS_API int dvs_builder_set_array_order(dvs_builder_t *b, uint32_t array_id,
-                                        uint8_t stage);
+                                        uint16_t stage);
 
 /** Make the size of RAND array (or slot array) `array_id` random:
  *  dvs_randomize_sizes() solves it, with the constraints that read no
@@ -494,7 +518,52 @@ DVS_API int dvs_builder_add_slot_array(dvs_builder_t *b, uint32_t array_id, uint
 DVS_API int dvs_builder_add_import(dvs_builder_t *b, uint32_t var_id, uint32_t n_path,
                                    const uint32_t *path, uint32_t export_index);
 
-/** In dvs_builder_add_all_different(): all the elements of array `id`. */
+/** This library takes array exports and imports: a dynamic array or queue
+ *  of another object named by a constraint (dvs_builder_add_array_export,
+ *  dvs_builder_add_array_import, dvs_handle_array_import). */
+#define DVS_HAS_ARRAY_IMPORTS 1
+
+/**
+ * Export array `array_id`: the next array export index, in the order of the
+ * calls (its own index space, apart from variable exports). The array is a
+ * RAND array declared with dvs_builder_add_array, not a slot array or an
+ * import. A derived class's part declares its base class's array exports
+ * first, in the same order.
+ *
+ * @return  the index, or -1 if the array is not declared, is not RAND, or is
+ *          a slot array or an import.
+ */
+DVS_API int dvs_builder_add_array_export(dvs_builder_t *b, uint32_t array_id);
+
+/**
+ * Make array `array_id` (declared first with dvs_builder_add_array, its kind
+ * ignored) an import: it stands for array export `export_index` of the
+ * object reached through slot path `path`, as dvs_builder_add_import (no
+ * DVS_PATH_LOOP word: the path cannot go through a slot-array element).
+ * Declare it with the export's element width and signedness; assembly
+ * refuses a mismatch. A dvs_builder_set_array_size_random() on the import
+ * makes the exported array's size random (the assembled array's size is
+ * random if the exporter's or any importer's is).
+ *
+ * In dvs_randomize_parts(): through active slots all the way, the import is
+ * the exported array itself; through an inactive slot, a STATE array of the
+ * export's current size and elements; through a null slot, an empty STATE
+ * array, whose size or elements a constraint may read only under a STATE
+ * guard that rules the read out (else DVS_RANDOMIZE_NULL); a foreach or a
+ * reduction over it is vacuous. Its order is the exporter's: an import
+ * array's own dvs_builder_set_array_order is not read. A problem with an
+ * import array is solved by dvs_randomize_parts() alone.
+ *
+ * @return  0, or -1 if the array is not declared, is already an import, is a
+ *          slot array or an array export, `n_path` is 0, or the path has a
+ *          DVS_PATH_LOOP word.
+ */
+DVS_API int dvs_builder_add_array_import(dvs_builder_t *b, uint32_t array_id,
+                                         uint32_t n_path, const uint32_t *path,
+                                         uint32_t export_index);
+
+/** In dvs_builder_add_all_different() and dvs_builder_add_before(): all the
+ *  elements of array `id`. */
 #define DVS_ARRAY_MEMBER(id)  (0x80000000u | (uint32_t)(id))
 
 /**

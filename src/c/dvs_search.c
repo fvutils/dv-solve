@@ -349,7 +349,7 @@ static inline uint64_t _dom_size(const dvs_ctx_t *ctx, uint32_t i,
 
 /* Solve order (dvs_builder_set_var_order): a variable's stage key, with the
  * unordered variables, stage 0, last. */
-#define DVS_ORDER_LAST 256u
+#define DVS_ORDER_LAST 65536u
 static inline uint32_t _order_key(const dvs_ctx_t *ctx, uint32_t i) {
     if (!ctx->var_order || i >= ctx->n_decl_vars) return DVS_ORDER_LAST;
     return ctx->var_order[i] ? ctx->var_order[i] : DVS_ORDER_LAST;
@@ -1975,7 +1975,9 @@ static DvsWMemo *_wmemo_find(dvs_ctx_t *ctx, uint32_t x, uint32_t nb) {
 #define WMIX(v) do { uint64_t v_ = (uint64_t)(v); \
         a = (a ^ v_) * 0x100000001B3ULL; b = ((b ^ v_) * 0xFF51AFD7ED558CCDULL); b ^= b >> 29; } while (0)
     WMIX(x); WMIX(ctx->wmemo_epoch);
-    WMIX(ctx->n_vars); WMIX(ctx->n_props); WMIX(ctx->assumption_active_mask);
+    WMIX(ctx->n_vars); WMIX(ctx->n_props);
+    for (uint32_t w = 0; w < DVS_SOFT_WORDS(ctx->n_assumptions); w++)
+        WMIX(ctx->assumption_active[w]);
     WMIX(ctx->restore_gen);
     for (uint32_t i = 0; i < ctx->n_vars; i++) {
         const Variable *v = &ctx->vars[i];
@@ -4305,7 +4307,7 @@ static dvs_result_t _solver_solve_core(dvs_ctx_t *ctx, const dvs_solve_opts_t *o
  * additive re-add refinement below can reuse the identical pinning. */
 static void _pin_inactive_assumptions(dvs_ctx_t *ctx) {
     for (uint32_t i = 0; i < ctx->n_assumptions; i++) {
-        if (!(ctx->assumption_active_mask & (1ULL << i))) {
+        if (!dvs_soft_is_active(ctx, i)) {
             uint32_t av = ctx->assumption_var_ids[i];
             Variable *v = &ctx->vars[av];
             if (ctx->n_checkpoints > 0) {
@@ -4341,37 +4343,43 @@ static void _pin_inactive_assumptions(dvs_ctx_t *ctx) {
  * it sidesteps the "pin all assumption vars to 0 → re-solve spuriously UNSAT"
  * engine quirk that blocks a from-scratch additive primary. Monotonic: it only
  * ever re-activates softs, so it cannot worsen the subtractive result. Bounded by
- * the (≤64) assumption count, and only runs when a relaxation actually occurred
- * (soft conflict present), so the common no-conflict hot path is untouched. */
+ * the assumption count, and only runs when a relaxation actually occurred
+ * (soft conflict present), so the common no-conflict hot path is untouched.
+ *
+ * The softs are tried in (priority, index) order, each once: a trial changes
+ * only the tried soft, so the inactive softs after the last one tried in that
+ * order are exactly those not yet tried. */
 static void _refine_readd_softs(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts) {
     uint32_t na = ctx->n_assumptions;
-    if (na > 64) na = 64;            /* assumption_active_mask is 64-bit */
-    uint64_t tried = 0;              /* dropped softs already attempted   */
+    int last = -1;                   /* the soft tried last              */
+    uint32_t last_pri = 0;
     for (;;) {
         /* Pick the not-yet-tried, currently-inactive soft with the smallest
          * priority value (= highest preference). */
         int best = -1;
         uint32_t best_pri = 0;
         for (uint32_t i = 0; i < na; i++) {
-            uint64_t bit = (1ULL << i);
-            if ((ctx->assumption_active_mask & bit) || (tried & bit))
+            if (dvs_soft_is_active(ctx, i))
                 continue;
-            if (best < 0 || ctx->assumption_priorities[i] < best_pri) {
-                best_pri = ctx->assumption_priorities[i];
+            uint32_t pri = ctx->assumption_priorities[i];
+            if (last >= 0 && (pri < last_pri || (pri == last_pri && (int)i <= last)))
+                continue;            /* tried already */
+            if (best < 0 || pri < best_pri) {
+                best_pri = pri;
                 best = (int)i;
             }
         }
         if (best < 0)
             break;
-        tried |= (1ULL << best);
+        last = best;
+        last_pri = best_pri;
 
-        uint64_t saved = ctx->assumption_active_mask;
-        ctx->assumption_active_mask |= (1ULL << best);
+        dvs_soft_activate(ctx, (uint32_t)best);
         _solver_reset(ctx);
         _pin_inactive_assumptions(ctx);
         if (ctx->pin_conflict || dvs_solver_propagate(ctx) == PROP_CONFLICT ||
                 _solver_solve_core(ctx, opts) != DVS_SOLVE_OK) {
-            ctx->assumption_active_mask = saved;   /* keep it dropped */
+            dvs_soft_relax(ctx, (uint32_t)best);   /* keep it dropped */
         }
     }
     /* Materialize the final accepted set: the last trial may have been a revert,
@@ -4512,19 +4520,16 @@ static dvs_result_t _solver_solve(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts) 
 
 static dvs_result_t _solver_solve_relax(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts) {
     /* Re-activate all soft assumptions at entry. dvs_solver_reset() restores the
-     * assumption vars to [1,1] but does NOT touch assumption_active_mask, so on a
-     * RE-SOLVE of a reused ctx (the backend's plan-reuse path) the mask would
+     * assumption vars to [1,1] but does NOT touch assumption_active, so on a
+     * RE-SOLVE of a reused ctx (the backend's plan-reuse path) the set would
      * still carry the previous call's relaxations — the conflict then relaxes the
-     * remaining kept soft and drops the whole set. Resetting the mask here makes
+     * remaining kept soft and drops the whole set. Resetting the set here makes
      * each solve start from the full soft set, matching a fresh compile. The
      * assumption vars are already [1,1] (compile or dvs_solver_reset restored them);
      * any var the previous call pinned to [0,0] was a direct live-write that
      * dvs_solver_reset has since undone from initial_vars. */
-    if (ctx->n_assumptions > 0) {
-        uint32_t na = ctx->n_assumptions;
-        ctx->assumption_active_mask =
-            (na >= 64) ? ~0ULL : ((1ULL << na) - 1);
-    }
+    if (ctx->n_assumptions > 0)
+        dvs_soft_activate_all(ctx);
     /* Subtractive MaxSAT relaxation: drop the lowest-preference (highest priority
      * value) active soft on each UNSAT, re-propagate, retry.
      *
@@ -4559,7 +4564,7 @@ static dvs_result_t _solver_solve_relax(dvs_ctx_t *ctx, const dvs_solve_opts_t *
         }
 
         /* Check if we can relax a soft constraint assumption */
-        if (ctx->n_assumptions == 0 || ctx->assumption_active_mask == 0)
+        if (ctx->n_assumptions == 0 || !dvs_soft_any_active(ctx))
             return res;
 
         /* Find the lowest-priority active assumption (highest priority value) */
@@ -4567,7 +4572,7 @@ static dvs_result_t _solver_solve_relax(dvs_ctx_t *ctx, const dvs_solve_opts_t *
         uint32_t worst_pri = 0;
         int found = 0;
         for (uint32_t i = 0; i < ctx->n_assumptions; i++) {
-            if (ctx->assumption_active_mask & (1ULL << i)) {
+            if (dvs_soft_is_active(ctx, i)) {
                 if (!found || ctx->assumption_priorities[i] >= worst_pri) {
                     worst_pri = ctx->assumption_priorities[i];
                     worst_idx = i;
@@ -4578,7 +4583,7 @@ static dvs_result_t _solver_solve_relax(dvs_ctx_t *ctx, const dvs_solve_opts_t *
         if (!found) return res;
 
         /* Relax this assumption */
-        ctx->assumption_active_mask &= ~(1ULL << worst_idx);
+        dvs_soft_relax(ctx, worst_idx);
         relaxed_any = 1;
 
         /* Reset solver to post-compile state, keeping the pins */
@@ -4916,7 +4921,7 @@ int dvs_solver_solve_n(dvs_ctx_t *ctx, uint32_t n_solves,
 
 int dvs_solver_soft_active(const dvs_ctx_t *ctx, uint32_t assumption_idx) {
     if (!ctx || assumption_idx >= ctx->n_assumptions) return -1;
-    return (ctx->assumption_active_mask & (1ULL << assumption_idx)) ? 1 : 0;
+    return dvs_soft_is_active(ctx, assumption_idx);
 }
 
 

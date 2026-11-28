@@ -157,13 +157,35 @@ soft constraints conflict, those with the highest priority number are dropped
 first. See {doc}`../concepts/soft-constraints`.
 ```
 
-```{c:function} int dvs_builder_set_var_order(dvs_builder_t *b, uint32_t var_id, uint8_t stage)
+```{c:function} int dvs_builder_set_var_order(dvs_builder_t *b, uint32_t var_id, uint16_t stage)
 Put a variable in a solve-order stage (SystemVerilog `solve ... before`). The
 variables of stage 1 are chosen first, then those of stage 2, and so on;
 variables in stage 0 (the default) come last. Each stage is chosen among the
 values that leave the constraints satisfiable, and in a seeded `fair_pick`
 solve the last stage is uniform over the solutions that remain. Declare the
-variable first. Returns 0, or -1 if no variable `var_id` has been declared.
+variable first. `stage` is 1 to 65535 (a `uint8_t` before image format 7).
+With {c:func}`dvs_builder_add_before` edges it is a lower bound. Returns 0, or
+-1 if no variable `var_id` has been declared.
+```
+
+```{c:function} int dvs_builder_add_before(dvs_builder_t *b, uint32_t lhs, uint32_t rhs)
+`solve lhs before rhs` (IEEE 1800-2023 18.5.10) as an edge of the problem: at
+top level, or in the body of the open foreach, where it holds for each
+element. Each end is an `EXPR_VAR` expression of a declared variable
+({c:func}`dvs_builder_expr_var`); an `EXPR_ELEM` expression
+({c:func}`dvs_builder_expr_elem`) whose index reads loop indices, array sizes
+and constants, the element it names in each instance (out of range, the edge
+is dropped; an index that reads any other value stands for every element); or
+{c:macro}`DVS_ARRAY_MEMBER` of an array, all its elements. When the problem is
+expanded for the call's sizes, the stages are the longest paths over the
+variables the edges reach, from stage 1 or the stage set by
+{c:func}`dvs_builder_set_var_order` or {c:func}`dvs_builder_set_array_order`
+(a lower bound). A cycle among the actual variables fails that call with
+{c:enumerator}`DVS_RANDOMIZE_ORDER_CYCLE`, and more than 65535 stages with
+{c:enumerator}`DVS_RANDOMIZE_TOO_LARGE`; in a problem without arrays, a cycle
+makes {c:func}`dvs_handle_new` fail. An array an edge names is solved with the
+problem, not element by element. Returns 0, or -1 if an end is not one of
+these.
 ```
 
 ````{c:enum} dvs_var_kind_t
@@ -291,7 +313,7 @@ Declare array `array_id` with elements of `elem_width` bits (1 to
 width or kind.
 ```
 
-```{c:function} int dvs_builder_set_array_order(dvs_builder_t *b, uint32_t array_id, uint8_t stage)
+```{c:function} int dvs_builder_set_array_order(dvs_builder_t *b, uint32_t array_id, uint16_t stage)
 Put every element of the array in solve-order stage `stage`, as
 {c:func}`dvs_builder_set_var_order`.
 ```
@@ -356,8 +378,8 @@ index and elements of STATE arrays.
 ```
 
 ```{c:macro} DVS_ARRAY_MEMBER(id)
-A member of {c:func}`dvs_builder_add_all_different` that is all the elements
-of array `id`.
+A member of {c:func}`dvs_builder_add_all_different`, or an end of
+{c:func}`dvs_builder_add_before`, that is all the elements of array `id`.
 ```
 
 ```{c:macro} DVS_MAX_LOOP_LEVELS
@@ -477,6 +499,44 @@ Returns 0, or −1 if the array could not be added.
 ```{c:macro} DVS_PATH_LOOP(level)
 In an import path, after a slot array: the element at the index bound to loop
 `level`, so a foreach over the slot array reads each element's export.
+```
+
+A constraint on another object's dynamic array or queue (of integral elements
+of up to 64 bits) reads an *import array*, bound to an *array export* of the
+object at a slot path, as a variable import is bound to an export. Array
+exports have their own index space.
+
+```{c:macro} DVS_HAS_ARRAY_IMPORTS
+Defined by a library that takes array exports and imports
+({c:func}`dvs_builder_add_array_export`, {c:func}`dvs_builder_add_array_import`,
+{c:func}`dvs_handle_array_import`).
+```
+
+```{c:function} int dvs_builder_add_array_export(dvs_builder_t *b, uint32_t array_id)
+Export a RAND array (declared with {c:func}`dvs_builder_add_array`, not a slot
+array or an import), at the next array export index. A derived class's part
+declares its base class's array exports first, in the same order. Returns the
+index, or −1 if the array is not declared, is not RAND, or is a slot array or
+an import.
+```
+
+```{c:function} int dvs_builder_add_array_import(dvs_builder_t *b, uint32_t array_id, uint32_t n_path, const uint32_t *path, uint32_t export_index)
+Make a declared array (its kind ignored) an import of array export
+`export_index` of the object reached through slot path `path`, as
+{c:func}`dvs_builder_add_import`, but with no {c:macro}`DVS_PATH_LOOP` word.
+Declare it with the export's element width and signedness: assembly refuses a
+mismatch. {c:func}`dvs_builder_set_array_size_random` on the import makes the
+exported array's size random: the size is random if the exporter's or any
+importer's is. Through active slots all the way the import is the exported
+array itself; through an inactive slot it is a STATE array of the export's
+current size and elements; through a null slot it is an empty STATE array,
+whose size and elements a constraint may read only under a STATE guard that
+rules the read out (else {c:enumerator}`DVS_RANDOMIZE_NULL`), while a foreach
+or a reduction over it is vacuous. Its solve order is the exporter's. A
+problem with an import array is solved by {c:func}`dvs_randomize_parts`
+alone. Returns 0, or −1 if the array is not declared, is already an import, is
+a slot array or an array export, `n_path` is 0, or the path has a
+{c:macro}`DVS_PATH_LOOP` word.
 ```
 
 ```{c:macro} DVS_API
@@ -864,9 +924,8 @@ other in a cycle.
 
 ```{c:macro} DVS_COMPILE_ADD_UNSUPPORTED
 −7: {c:func}`dvs_solver_add_constraint` cannot take the problem: it has a
-distribution with expressions ({c:func}`dvs_builder_add_dist_ex`), a
-distribution on a variable whose compiled distribution has them, or more
-soft constraints than the 64 a context holds in all.
+distribution with expressions ({c:func}`dvs_builder_add_dist_ex`), or a
+distribution on a variable whose compiled distribution has them.
 ```
 
 ## Incremental solving
@@ -997,6 +1056,19 @@ Defined by a library whose distributions may read RAND variables
 ({c:func}`dvs_builder_add_dist_ex`).
 ```
 
+```{c:macro} DVS_HAS_MANY_SOFTS
+Defined by a library that solves any number of soft constraints in one
+problem. One without it holds at most 64.
+```
+
+```{c:macro} DVS_HAS_SOLVE_BEFORE
+Defined by a library that takes `solve before` as edges of the problem
+({c:func}`dvs_builder_add_before`), per element in a foreach, with the stages
+computed when the problem is expanded for the call's sizes; whose stages are
+16 bits (image format 7); and that returns
+{c:enumerator}`DVS_RANDOMIZE_ORDER_CYCLE`.
+```
+
 ```{c:function} dvs_handle_t *dvs_handle_new(const void *buf, size_t size)
 Make a handle for the problem image `buf` of `size` bytes, as
 {c:func}`dvs_builder_finalize` returns it. The image is copied, so `buf` may
@@ -1053,12 +1125,18 @@ An unsupported ref or `modes`, a compile error, or the search gave up.
 {c:func}`dvs_randomize_arrays`: the arrays the call must solve together are
 too large (over 65536 elements).
 {c:func}`dvs_randomize_parts`: also over 4096 objects or 65536 slot-array
-elements.
+elements. Also more than 65535 solve-order stages
+({c:func}`dvs_builder_add_before`).
 ```
 
 ```{c:enumerator} DVS_RANDOMIZE_NULL
 {c:func}`dvs_randomize_parts`: a constraint reads a variable through a null
 handle, and no guard of STATE values rules the read out.
+```
+
+```{c:enumerator} DVS_RANDOMIZE_ORDER_CYCLE
+The solve-before edges ({c:func}`dvs_builder_add_before`) order the variables
+of this call's sizes in a cycle.
 ```
 
 ```{c:function} int dvs_randomize(dvs_handle_t *h, const dvs_ref_t *refs, const uint32_t *modes, uint64_t seed)
@@ -1175,7 +1253,8 @@ The problem of the object's class.
 ```
 
 ```{c:member} dvs_array_ref_t *arrays
-{c:func}`dvs_handle_n_arrays` entries.
+{c:func}`dvs_handle_n_arrays` entries; those of import arrays are not read or
+written (pass `{NULL, 0}`).
 ```
 
 ```{c:member} const dvs_slot_t *slots
@@ -1199,6 +1278,15 @@ in the call, its elements are null (a dynamic array resized larger).
 The slot of array `array_id` if it is a slot array, else `DVS_NO_SLOT`.
 ```
 
+```{c:function} uint32_t dvs_handle_array_import(const dvs_handle_t *h, uint32_t array_id)
+The array export index that array `array_id` imports
+({c:func}`dvs_builder_add_array_import`), else {c:macro}`DVS_NO_IMPORT`.
+```
+
+```{c:macro} DVS_NO_IMPORT
+{c:func}`dvs_handle_array_import` of an array that is not an import.
+```
+
 ```{c:function} int dvs_randomize_parts(dvs_part_t *root, uint64_t seed)
 Solve `root` and the objects reached from it through active slots together:
 the constraints of each, its imports bound to the exports they name. An import
@@ -1210,7 +1298,10 @@ rule the read out (`if (h != null) ... h.x ...`, the guard a STATE bit with
 of an object rank above those of the objects it reaches, those through a later
 slot (or a later element of a slot array) above those through an earlier one,
 and an object reached twice takes the higher rank. A foreach over a slot array
-is instantiated per element, each with that element's imports. The problem
+is instantiated per element, each with that element's imports. An import
+array is the exported array, a STATE copy of it, or an empty STATE array, as
+{c:func}`dvs_builder_add_array_import` describes; only an owner's size is
+written back. The problem
 assembled for each shape (the classes, the slot states and the slot array
 sizes) is kept on `root`'s handle; a root without slots is solved as by
 {c:func}`dvs_randomize_arrays`.

@@ -70,8 +70,23 @@ static int _solver_checkpoint(dvs_ctx_t *ctx) {
     m->initial_vars_cap = ctx->initial_vars_cap;
     m->assumption_var_ids     = ctx->assumption_var_ids;
     m->assumption_priorities  = ctx->assumption_priorities;
-    m->assumption_active_mask = ctx->assumption_active_mask;
+    m->assumption_active      = ctx->assumption_active;
+    m->assumption_active0     = ctx->n_assumptions ? ctx->assumption_active[0] : 0;
+    m->assumption_active_saved = EXPR_NULL;
     m->n_assumptions          = ctx->n_assumptions;
+    if (DVS_SOFT_WORDS(ctx->n_assumptions) > 1) {
+        /* A solve in the scope changes the active set in place: copy it,
+         * after pool_mark, so the restore frees the copy. */
+        uint32_t bytes = DVS_SOFT_WORDS(ctx->n_assumptions) * (uint32_t)sizeof(uint64_t);
+        uint32_t ref = dvs_spool_alloc(&ctx->pool, bytes, (uint32_t)_Alignof(uint64_t));
+        if (ref == EXPR_NULL) {
+            dvs_spool_release(&ctx->pool, m->pool_mark);
+            ctx->n_checkpoints = cp;
+            return -1;
+        }
+        memcpy(dvs_spool_ptr(&ctx->pool, ref), ctx->assumption_active, bytes);
+        m->assumption_active_saved = ref;
+    }
 
     if (ctx->dynamic)
         m->stack_mark = dvs_stack_push(ctx->dynamic);
@@ -366,8 +381,14 @@ static void _solver_restore(dvs_ctx_t *ctx, uint32_t cp) {
     /* The soft constraints an add in the scope appended go with it. */
     ctx->assumption_var_ids     = m->assumption_var_ids;
     ctx->assumption_priorities  = m->assumption_priorities;
-    ctx->assumption_active_mask = m->assumption_active_mask;
+    ctx->assumption_active      = m->assumption_active;
     ctx->n_assumptions          = m->n_assumptions;
+    if (m->assumption_active_saved != EXPR_NULL)
+        memcpy(ctx->assumption_active,
+               dvs_spool_ptr(&ctx->pool, m->assumption_active_saved),
+               DVS_SOFT_WORDS(m->n_assumptions) * sizeof(uint64_t));
+    else if (m->n_assumptions)
+        ctx->assumption_active[0] = m->assumption_active0;
 
     _rewind_pool(ctx, m, n_vars_was);
 }

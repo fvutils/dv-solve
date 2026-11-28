@@ -29,6 +29,7 @@ RANDOMIZE_UNSAT = 1
 RANDOMIZE_ERROR = -1
 RANDOMIZE_TOO_LARGE = -2
 RANDOMIZE_NULL = -3
+RANDOMIZE_ORDER_CYCLE = -4
 
 REF_SCALAR = 0   # DVS_REF_SCALAR: one word of 1, 2, 4 or 8 bytes
 REF_WORDS = 1    # DVS_REF_WORDS: ceil(width / 32) 32-bit words, low first

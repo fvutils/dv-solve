@@ -162,7 +162,9 @@ def test_undeclared_variable_is_an_error():
         b.add_var(0, 8, False, 0, 255)
         with pytest.raises(ValueError):
             b.set_var_order(5, 1)
+        # Stages are 16 bits from image format 7: 300 is one, 70000 is not.
+        b.set_var_order(0, 300)
         with pytest.raises(ValueError):
-            b.set_var_order(0, 300)
+            b.set_var_order(0, 70000)
     finally:
         b.destroy()

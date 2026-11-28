@@ -16,6 +16,11 @@
  * that had none. A dvs_randomize_parts* call is counted and timed on its
  * root's handle.
  *
+ * An array import's entry in a part's arrays (dvs_handle_array_import) is
+ * not read or written by the library: it is rebuilt from the capture, and
+ * the entries rebuilt in a root's parts calls are counted, with those that
+ * are not {NULL, 0}, on a "handle ID: N array import entries" line.
+ *
  * --extract ID -o OUT writes a capture of the calls rooted at handle ID, in
  * order, and of the handles they name: a standalone repro of that root.
  * Every call on ID is kept, the earlier ones giving it the state the later
@@ -74,6 +79,9 @@ static double now_ns(void) {
 typedef struct {
     dvs_handle_t *h;
     uint32_t calls, parts, timed;  /* parts: the calls that are parts calls */
+    /* The array import entries rebuilt in its parts calls, and those of
+     * them that are not {NULL, 0} */
+    uint32_t imports, imports_set;
     double ns, best_ns;
     int used;  /* --extract: a handle the calls kept name */
 } site_t;
@@ -293,6 +301,11 @@ static uint32_t replay_parts(rd_t *r, uint64_t call, int check, uint32_t warmup)
         p->part = (dvs_part_t){NULL, p->refs, p->arrays, p->slots};
         if (extract_id == id) site(p->hid)->used = 1;
         else if (!extract_id && p->hid) p->part.handle = opened(call, p->hid);
+        for (uint32_t a = 0; p->part.handle && a < p->n_arrays; a++)
+            if (dvs_handle_array_import(p->part.handle, a) != DVS_NO_IMPORT) {
+                site(id)->imports++;
+                site(id)->imports_set += p->arrays[a].data || p->arrays[a].n_elems;
+            }
     }
     int rc = 0;
     if (!extract_id) {
@@ -425,6 +438,7 @@ int main(int argc, char **argv) {
             dvs_handle_free(sites[i].h);
             sites[i].h = NULL;
             sites[i].calls = sites[i].parts = sites[i].timed = 0;
+            sites[i].imports = sites[i].imports_set = 0;
             sites[i].ns = 0;
         }
         rd_t r = {buf + ml, buf + size};
@@ -486,6 +500,9 @@ int main(int argc, char **argv) {
                    s->calls, s->parts, s->timed, s->best_ns / s->timed / 1e3, s->best_ns / 1e6);
         else
             printf("handle %u: %u calls (%u parts), none timed\n", i, s->calls, s->parts);
+        if (s->imports)
+            printf("handle %u: %u array import entries, %u not {NULL, 0}\n", i, s->imports,
+                   s->imports_set);
         dvs_handle_free(s->h);
     }
     if (timed_total)

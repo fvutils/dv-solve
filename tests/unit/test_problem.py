@@ -123,8 +123,7 @@ class VarSpec(ctypes.Structure):
         ("width",     ctypes.c_uint32),
         ("is_signed", ctypes.c_uint8),
         ("kind",      ctypes.c_uint8),
-        ("order",     ctypes.c_uint8),
-        ("_p8",       ctypes.c_uint8),
+        ("order",     ctypes.c_uint16),
         ("lo",        ctypes.c_int64),
         ("hi",        ctypes.c_int64),
     ]

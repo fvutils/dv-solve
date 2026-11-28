@@ -84,10 +84,16 @@ typedef struct {
     uint32_t         initial_n_vars;
     uint32_t         initial_vars_cap;
     /* The soft-constraint assumptions as they stood: an add in the scope
-     * appends to them, in arrays the restore frees. */
+     * appends to them, in arrays the restore frees. The active set is
+     * copied, as a solve in the scope changes it in place: its first word
+     * here, and the whole set, when it has more than one, at pool offset
+     * assumption_active_saved (allocated after pool_mark, so the restore
+     * frees it too; EXPR_NULL: none). */
     uint32_t        *assumption_var_ids;
     uint32_t        *assumption_priorities;
-    uint64_t         assumption_active_mask;
+    uint64_t        *assumption_active;
+    uint64_t         assumption_active0;
+    uint32_t         assumption_active_saved;
     uint32_t         n_assumptions;
 } CheckpointMark;
 
@@ -317,7 +323,7 @@ typedef struct dvs_ctx_s {
                                        * removes propagators            */
     uint32_t           n_decl_vars;   /* vars the problem declared; compile
                                        * adds its own after them         */
-    uint8_t           *var_order;     /* [n_decl_vars] solve-order stage
+    uint16_t          *var_order;     /* [n_decl_vars] solve-order stage
                                        * (VarSpec.order), NULL: none     */
     uint32_t           var_order_n;   /* its length                    */
     DvsModLink        *mod_links;
@@ -398,7 +404,10 @@ typedef struct dvs_ctx_s {
     uint32_t          *assumption_var_ids;   /* var_id per assumption  */
     uint32_t          *assumption_priorities;/* priority per assumption*/
     uint32_t           n_assumptions;        /* number of assumptions  */
-    uint64_t           assumption_active_mask;/* bit set = active      */
+    /* The active assumptions: bit i % 64 of word i / 64 set = assumption i
+     * is active. DVS_SOFT_WORDS(n_assumptions) words of pool memory, like
+     * assumption_var_ids; NULL without assumptions. */
+    uint64_t          *assumption_active;
     /* The pins since the last dvs_solver_reset() outside any checkpoint.
      * Relaxing a soft constraint resets the context to its compiled state,
      * so they are re-applied (a checkpoint's scope_log does the same for
@@ -555,6 +564,50 @@ static inline uint32_t dvs_value_src(const dvs_ctx_t *ctx, uint32_t id) {
         id = ctx->ext_memo[i].src;
     }
     return id;
+}
+
+/* ---- The active set of soft-constraint assumptions ---- */
+
+/** Words of an active set of `n` assumptions. */
+#define DVS_SOFT_WORDS(n) (((n) + 63u) / 64u)
+
+/** Assumption i is active. */
+static inline int dvs_soft_is_active(const dvs_ctx_t *ctx, uint32_t i) {
+    return (int)((ctx->assumption_active[i / 64u] >> (i % 64u)) & 1u);
+}
+/** Make assumption i active. */
+static inline void dvs_soft_activate(dvs_ctx_t *ctx, uint32_t i) {
+    ctx->assumption_active[i / 64u] |= 1ULL << (i % 64u);
+}
+/** Relax assumption i. */
+static inline void dvs_soft_relax(dvs_ctx_t *ctx, uint32_t i) {
+    ctx->assumption_active[i / 64u] &= ~(1ULL << (i % 64u));
+}
+/** Relax every assumption. */
+static inline void dvs_soft_relax_all(dvs_ctx_t *ctx) {
+    for (uint32_t w = 0; w < DVS_SOFT_WORDS(ctx->n_assumptions); w++)
+        ctx->assumption_active[w] = 0;
+}
+/** Make every assumption active (the bits above n_assumptions stay 0). */
+static inline void dvs_soft_activate_all(dvs_ctx_t *ctx) {
+    uint32_t n = ctx->n_assumptions, nw = DVS_SOFT_WORDS(n);
+    for (uint32_t w = 0; w < nw; w++)
+        ctx->assumption_active[w] = ~0ULL;
+    if (n % 64u) ctx->assumption_active[nw - 1] = (1ULL << (n % 64u)) - 1;
+}
+/** Every assumption is active. */
+static inline int dvs_soft_all_active(const dvs_ctx_t *ctx) {
+    uint32_t n = ctx->n_assumptions;
+    for (uint32_t w = 0; w < n / 64u; w++)
+        if (ctx->assumption_active[w] != ~0ULL) return 0;
+    return n % 64u == 0
+        || ctx->assumption_active[n / 64u] == (1ULL << (n % 64u)) - 1;
+}
+/** Some assumption is active. */
+static inline int dvs_soft_any_active(const dvs_ctx_t *ctx) {
+    for (uint32_t w = 0; w < DVS_SOFT_WORDS(ctx->n_assumptions); w++)
+        if (ctx->assumption_active[w]) return 1;
+    return 0;
 }
 
 /* The context's heap memory comes from ctx->alloc (dvs_alloc.h). */

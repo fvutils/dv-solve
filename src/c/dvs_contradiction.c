@@ -158,7 +158,7 @@ static int _is_sat(SolverInstance *si, uint32_t *calls) {
 
     /* Pin deactivated assumptions to 0 */
     for (uint32_t i = 0; i < ctx->n_assumptions; i++) {
-        if (!(ctx->assumption_active_mask & (1ULL << i))) {
+        if (!dvs_soft_is_active(ctx, i)) {
             uint32_t av = ctx->assumption_var_ids[i];
             Variable *v = &ctx->vars[av];
             v->lo = 0; v->hi = 0;
@@ -187,8 +187,8 @@ static int _is_sat(SolverInstance *si, uint32_t *calls) {
 
 static void _activate_set(dvs_ctx_t *ctx, const uint32_t *indices, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) {
-        if (indices[i] < 64)
-            ctx->assumption_active_mask |= (1ULL << indices[i]);
+        if (indices[i] < ctx->n_assumptions)
+            dvs_soft_activate(ctx, indices[i]);
     }
 }
 
@@ -207,7 +207,7 @@ static void _quickxplain(SolverInstance *si,
 
     if (n_cand == 1) {
         /* Check if bg alone (without candidate) is SAT */
-        si->ctx->assumption_active_mask = 0;
+        dvs_soft_relax_all(si->ctx);
         _activate_set(si->ctx, bg, n_bg);
         if (_is_sat(si, calls) == 1) {
             /* bg is SAT, so this candidate is necessary for UNSAT */
@@ -222,7 +222,7 @@ static void _quickxplain(SolverInstance *si,
     uint32_t n_c1 = mid, n_c2 = n_cand - mid;
 
     /* Test if bg + c1 is SAT */
-    si->ctx->assumption_active_mask = 0;
+    dvs_soft_relax_all(si->ctx);
     _activate_set(si->ctx, bg, n_bg);
     _activate_set(si->ctx, c1, n_c1);
 
@@ -266,10 +266,10 @@ static void _deletion_mus(SolverInstance *si,
     memset(necessary, 1, core_n);
 
     for (uint32_t i = 0; i < core_n; i++) {
-        si->ctx->assumption_active_mask = 0;
+        dvs_soft_relax_all(si->ctx);
         for (uint32_t j = 0; j < core_n; j++) {
-            if (j != i && necessary[j] && core[j] < 64)
-                si->ctx->assumption_active_mask |= (1ULL << core[j]);
+            if (j != i && necessary[j] && core[j] < si->ctx->n_assumptions)
+                dvs_soft_activate(si->ctx, core[j]);
         }
         if (_is_sat(si, calls) == 0)
             necessary[i] = 0;  /* Still UNSAT without i -> redundant */
@@ -306,8 +306,7 @@ int contra_quick_core(dvs_ctx_t *ctx, dvs_problem_t *sp,
         return 0;
     }
 
-    si.ctx->assumption_active_mask =
-        (gated.n_hard < 64) ? ((1ULL << gated.n_hard) - 1) : ~0ULL;
+    dvs_soft_activate_all(si.ctx);
     if (_is_sat(&si, NULL) == 1) {
         *out_n = 0; /* Problem is SAT */
     } else {
@@ -444,8 +443,7 @@ int contra_analyze_unsat(dvs_ctx_t *ctx, dvs_problem_t *sp,
 
     /* Phase 1: verify UNSAT */
     {
-        si.ctx->assumption_active_mask =
-            (gated.n_hard < 64) ? ((1ULL << gated.n_hard) - 1) : ~0ULL;
+        dvs_soft_activate_all(si.ctx);
         solver_calls++;
 
         /* First try with standard budget */
@@ -744,7 +742,7 @@ int contra_explain_soft(dvs_ctx_t *ctx, dvs_problem_t *sp,
     uint32_t relaxed_indices[64];
 
     for (uint32_t i = 0; i < ctx->n_assumptions; i++) {
-        if (!(ctx->assumption_active_mask & (1ULL << i))) {
+        if (!dvs_soft_is_active(ctx, i)) {
             if (n_relaxed < 64)
                 relaxed_indices[n_relaxed++] = i;
         }
@@ -1267,7 +1265,7 @@ static int _relax_search(dvs_problem_t *orig,
         int rc = _solver_create(&si, sub);
         int feasible = 0;
         if (rc >= 0 && rc != -2) {
-            si.ctx->assumption_active_mask = 0;
+            dvs_soft_relax_all(si.ctx);
             uint32_t saved = si.ctx->n_assumptions;
             si.ctx->n_assumptions = 0;
             dvs_solve_opts_t sopts;

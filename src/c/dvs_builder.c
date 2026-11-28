@@ -104,6 +104,10 @@ dvs_builder_t *dvs_builder_create(uint32_t block_size, dvs_alloc_t *alloc) {
     b->exports_head     = EXPR_NULL;
     b->imports_head     = EXPR_NULL;
     b->foreachs_head    = EXPR_NULL;
+    b->befores_head     = EXPR_NULL;
+    b->n_array_exports  = 0;
+    b->array_exports_head = EXPR_NULL;
+    b->n_befores        = 0;
     b->foreach_open     = EXPR_NULL;
 
     /* Allocate the first block */
@@ -151,6 +155,10 @@ void dvs_builder_reset(dvs_builder_t *b) {
     b->imports_head     = EXPR_NULL;
     b->n_foreachs       = 0;
     b->foreachs_head    = EXPR_NULL;
+    b->befores_head     = EXPR_NULL;
+    b->n_array_exports  = 0;
+    b->array_exports_head = EXPR_NULL;
+    b->n_befores        = 0;
     b->foreach_open     = EXPR_NULL;
     b->levels_bound     = 0;
 }
@@ -286,6 +294,10 @@ dvs_problem_t *dvs_builder_finalize(dvs_builder_t *b, size_t *out_size) {
     sp->exports_head     = b->exports_head;
     sp->n_imports        = b->n_imports;
     sp->imports_head     = b->imports_head;
+    sp->n_befores        = b->n_befores;
+    sp->befores_head     = b->befores_head;
+    sp->n_array_exports  = b->n_array_exports;
+    sp->array_exports_head = b->array_exports_head;
 
     /* Init the embedded pool header: mark it as fully used */
     sp->pool.capacity = pool_data_size;
@@ -377,6 +389,10 @@ dvs_problem_t *dvs_builder_finalize_append(dvs_builder_t *b, dvs_problem_t *prev
     sp->exports_head     = b->exports_head;
     sp->n_imports        = b->n_imports;
     sp->imports_head     = b->imports_head;
+    sp->n_befores        = b->n_befores;
+    sp->befores_head     = b->befores_head;
+    sp->n_array_exports  = b->n_array_exports;
+    sp->array_exports_head = b->array_exports_head;
     if (size) *size = sizeof(dvs_problem_t) + sp->pool.capacity;
     return sp;
 }
@@ -415,6 +431,10 @@ dvs_problem_t *dvs_builder_finalize_reserve(dvs_builder_t *b, size_t *out_size,
     sp->exports_head     = b->exports_head;
     sp->n_imports        = b->n_imports;
     sp->imports_head     = b->imports_head;
+    sp->n_befores        = b->n_befores;
+    sp->befores_head     = b->befores_head;
+    sp->n_array_exports  = b->n_array_exports;
+    sp->array_exports_head = b->array_exports_head;
 
     /* Leave headroom: capacity > used, so the in-place expr_ / problem_add_var
      * API can append lemma nodes + new vars into the slack after finalize
@@ -950,7 +970,7 @@ static VarSpec *_find_var(dvs_builder_t *b, uint32_t var_id) {
 }
 
 int dvs_builder_set_var_order(dvs_builder_t *b, uint32_t var_id,
-                              uint8_t stage) {
+                              uint16_t stage) {
     VarSpec *v = _find_var(b, var_id);
     if (!v) return -1;
     v->order = stage;
@@ -1180,6 +1200,7 @@ int dvs_builder_add_array(dvs_builder_t *b, uint32_t array_id, uint32_t elem_wid
     a->elem_signed = elem_signed ? 1 : 0;
     a->kind        = (uint8_t)kind;
     a->slot        = DVS_NO_SLOT;
+    a->import_spec = EXPR_NULL;
     b->arrays_head = ref;
     b->n_arrays++;
     return 0;
@@ -1191,7 +1212,61 @@ int dvs_builder_add_slot_array(dvs_builder_t *b, uint32_t array_id, uint32_t slo
     return 0;
 }
 
-int dvs_builder_set_array_order(dvs_builder_t *b, uint32_t array_id, uint8_t stage) {
+static ArraySpec *_find_array(dvs_builder_t *b, uint32_t array_id) {
+    for (dvs_expr_t r = b->arrays_head; r != EXPR_NULL;) {
+        ArraySpec *a = (ArraySpec *)dvs_builder_ref_ptr(b, r);
+        if (a->array_id == array_id) return a;
+        r = a->next;
+    }
+    return NULL;
+}
+
+static int _array_exported(dvs_builder_t *b, uint32_t array_id) {
+    for (dvs_expr_t r = b->array_exports_head; r != EXPR_NULL;) {
+        const ArrayExportSpec *e = (const ArrayExportSpec *)dvs_builder_ref_ptr(b, r);
+        if (e->array_id == array_id) return 1;
+        r = e->next;
+    }
+    return 0;
+}
+
+int dvs_builder_add_array_export(dvs_builder_t *b, uint32_t array_id) {
+    const ArraySpec *a = b ? _find_array(b, array_id) : NULL;
+    if (!a || a->slot != DVS_NO_SLOT || a->import_spec != EXPR_NULL
+            || a->kind != DVS_VAR_RAND)
+        return -1;
+    dvs_expr_t ref = dvs_builder_alloc(b, (uint32_t)sizeof(ArrayExportSpec), DVS_IMAGE_ALIGN);
+    if (ref == EXPR_NULL) return -1;
+    ArrayExportSpec *e = (ArrayExportSpec *)dvs_builder_ref_ptr(b, ref);
+    e->next = b->array_exports_head;
+    e->array_id = array_id;
+    b->array_exports_head = ref;
+    return (int)b->n_array_exports++;
+}
+
+int dvs_builder_add_array_import(dvs_builder_t *b, uint32_t array_id, uint32_t n_path,
+                                 const uint32_t *path, uint32_t export_index) {
+    const ArraySpec *a = b ? _find_array(b, array_id) : NULL;
+    if (!a || a->slot != DVS_NO_SLOT || a->import_spec != EXPR_NULL || n_path == 0 || !path
+            || _array_exported(b, array_id))
+        return -1;
+    for (uint32_t i = 0; i < n_path; i++)
+        if (path[i] & DVS_PATH_LOOP(0)) return -1;   /* phase 1: no slot-array element */
+    dvs_expr_t ref = dvs_builder_alloc(
+        b, (uint32_t)(sizeof(ArrayImportSpec) + n_path * sizeof(uint32_t)), DVS_IMAGE_ALIGN);
+    if (ref == EXPR_NULL) return -1;
+    ArrayImportSpec *im = (ArrayImportSpec *)dvs_builder_ref_ptr(b, ref);
+    im->export_index = export_index;
+    im->n_path = n_path;
+    memcpy(im + 1, path, n_path * sizeof(uint32_t));
+    /* An import is RAND in the importer's view: its size may be made random */
+    ArraySpec *as = _find_array(b, array_id);
+    as->import_spec = ref;
+    as->kind = DVS_VAR_RAND;
+    return 0;
+}
+
+int dvs_builder_set_array_order(dvs_builder_t *b, uint32_t array_id, uint16_t stage) {
     for (dvs_expr_t r = b->arrays_head; r != EXPR_NULL;) {
         ArraySpec *a = (ArraySpec *)dvs_builder_ref_ptr(b, r);
         if (a->array_id == array_id) { a->order = stage; return 0; }
@@ -1269,6 +1344,8 @@ int dvs_builder_foreach_begin(dvs_builder_t *b, uint32_t array_id, uint32_t leve
     fe->constraints_head = EXPR_NULL;
     fe->softs_head       = EXPR_NULL;
     fe->dists_head       = EXPR_NULL;
+    fe->befores_head     = EXPR_NULL;
+    fe->n_befores        = 0;
     b->foreach_open = ref;
     b->levels_bound |= 1u << level;
     return 0;
@@ -1283,6 +1360,35 @@ int dvs_builder_foreach_end(dvs_builder_t *b) {
     fe->next = b->foreachs_head;
     b->foreachs_head = ref;
     b->n_foreachs++;
+    return 0;
+}
+
+/* An end of a BeforeSpec: an EXPR_VAR or EXPR_ELEM node, or a whole array. */
+static int _before_end_ok(dvs_builder_t *b, uint32_t e) {
+    if (e & DVS_ARRAY_MEMBER_BIT) return 0;
+    if (e == EXPR_NULL) return -1;
+    const uint32_t *n = (const uint32_t *)dvs_builder_ref_ptr(b, e);
+    return n && (n[0] == EXPR_VAR || n[0] == EXPR_ELEM) ? 0 : -1;
+}
+
+int dvs_builder_add_before(dvs_builder_t *b, uint32_t lhs, uint32_t rhs) {
+    if (!b || _before_end_ok(b, lhs) || _before_end_ok(b, rhs)) return -1;
+    dvs_expr_t ref = dvs_builder_alloc(b, (uint32_t)sizeof(BeforeSpec), DVS_IMAGE_ALIGN);
+    if (ref == EXPR_NULL) return -1;
+    BeforeSpec *bs = (BeforeSpec *)dvs_builder_ref_ptr(b, ref);
+    bs->lhs  = lhs;
+    bs->rhs  = rhs;
+    bs->_p32 = 0;
+    if (b->foreach_open != EXPR_NULL) {
+        ForeachSpec *fe = (ForeachSpec *)dvs_builder_ref_ptr(b, b->foreach_open);
+        bs->next = fe->befores_head;
+        fe->befores_head = ref;
+        fe->n_befores++;
+        return 0;
+    }
+    bs->next = b->befores_head;
+    b->befores_head = ref;
+    b->n_befores++;
     return 0;
 }
 

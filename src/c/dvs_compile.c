@@ -5096,7 +5096,7 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
     dvs_ctx_free(ctx, ctx->dist_late, ctx->var_order_n);
     ctx->dist_late      = NULL;
     ctx->dist_sp        = NULL;
-    dvs_ctx_free(ctx, ctx->var_order, ctx->var_order_n);
+    dvs_ctx_free(ctx, ctx->var_order, ctx->var_order_n * sizeof *ctx->var_order);
     ctx->var_order      = NULL;
     ctx->var_order_n    = 0;
     /* Initialise unassigned_mask -- set after variable init below */
@@ -5121,9 +5121,9 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
         if (vs->kind == DVS_VAR_AUX) flags |= VAR_AUX;
         if (vs->order) {
             if (!ctx->var_order) {
-                ctx->var_order = (uint8_t *)DVS_ALLOC(ctx->alloc, n);
+                ctx->var_order = (uint16_t *)DVS_ALLOC(ctx->alloc, n * sizeof *ctx->var_order);
                 if (!ctx->var_order) return -1;
-                memset(ctx->var_order, 0, n);
+                memset(ctx->var_order, 0, n * sizeof *ctx->var_order);
                 ctx->var_order_n = n;
             }
             ctx->var_order[id] = vs->order;
@@ -5379,7 +5379,7 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
     ctx->n_assumptions = 0;
     ctx->assumption_var_ids = NULL;
     ctx->assumption_priorities = NULL;
-    ctx->assumption_active_mask = 0;
+    ctx->assumption_active = NULL;
 
     if (sp->n_softs > 0) {
         uint32_t ns = sp->n_softs;
@@ -5390,9 +5390,13 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
         uint32_t ap_ref = dvs_spool_alloc(&ctx->pool,
                                           ns * (uint32_t)sizeof(uint32_t),
                                           (uint32_t)_Alignof(uint32_t));
-        if (av_ref != EXPR_NULL && ap_ref != EXPR_NULL) {
+        uint32_t aa_ref = dvs_spool_alloc(&ctx->pool,
+                                          DVS_SOFT_WORDS(ns) * (uint32_t)sizeof(uint64_t),
+                                          (uint32_t)_Alignof(uint64_t));
+        if (av_ref != EXPR_NULL && ap_ref != EXPR_NULL && aa_ref != EXPR_NULL) {
             ctx->assumption_var_ids = (uint32_t *)dvs_spool_ptr(&ctx->pool, av_ref);
             ctx->assumption_priorities = (uint32_t *)dvs_spool_ptr(&ctx->pool, ap_ref);
+            ctx->assumption_active = (uint64_t *)dvs_spool_ptr(&ctx->pool, aa_ref);
 
             uint32_t aidx = 0;
             dvs_expr_t sref = sp->softs_head;
@@ -5435,8 +5439,7 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
             }
             ctx->n_assumptions = aidx;
             /* All assumptions start active */
-            ctx->assumption_active_mask = (aidx < 64)
-                ? ((1ULL << aidx) - 1) : ~0ULL;
+            dvs_soft_activate_all(ctx);
         }
     }
 
@@ -5466,7 +5469,7 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
         uint8_t *kinds = NULL;
         const uint32_t nd = ctx->n_decl_vars < sp->n_vars ? ctx->n_decl_vars : sp->n_vars;
         if (ctx->dist_dyn && nd) {
-            uint8_t *ord = (uint8_t *)calloc(sp->n_vars, 1);
+            uint16_t *ord = (uint16_t *)calloc(sp->n_vars, sizeof *ord);
             kinds = (uint8_t *)calloc(sp->n_vars, 1);
             if (!ord || !kinds) { free(ord); free(kinds); return -1; }
             for (dvs_expr_t r = sp->vars_head; r != EXPR_NULL;) {
@@ -5481,7 +5484,7 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
             if (orc < 0) { free(ord); free(kinds); return DVS_COMPILE_DIST_RAND; }
             if (orc == 1) {
                 if (!ctx->var_order) {
-                    ctx->var_order = (uint8_t *)DVS_ALLOC(ctx->alloc, nd);
+                    ctx->var_order = (uint16_t *)DVS_ALLOC(ctx->alloc, nd * sizeof *ctx->var_order);
                     if (ctx->var_order) ctx->var_order_n = nd;
                 }
                 if (ctx->var_order)
@@ -6038,11 +6041,10 @@ static int _solver_add_constraint_body(dvs_ctx_t *ctx, dvs_problem_t *aux_sp) {
     int n_uncompiled = 0;
 
     /* ---- What an add cannot take, refused before anything changes ----
-     * The assumption mask is 64 bits. A distribution with expressions is
+     * A distribution with expressions is
      * evaluated on each solve from its problem (dvs_solver_eval_dists), which
      * an add does not keep; nor may an added one share a variable with a
      * compiled one that is, as that evaluation rewrites the variable's slot. */
-    if (ctx->n_assumptions + aux_sp->n_softs > 64) return DVS_COMPILE_ADD_UNSUPPORTED;
     for (dvs_expr_t d = aux_sp->dists_head; d != EXPR_NULL; ) {
         const DistSpec *ds = (const DistSpec *)dvs_pool_ptr(&aux_sp->pool, d);
         if (ds->has_exprs) return DVS_COMPILE_ADD_UNSUPPORTED;
@@ -6170,15 +6172,22 @@ static int _solver_add_constraint_body(dvs_ctx_t *ctx, dvs_problem_t *aux_sp) {
                                           (uint32_t)_Alignof(uint32_t));
         uint32_t ap_ref = dvs_spool_alloc(&ctx->pool, ns * (uint32_t)sizeof(uint32_t),
                                           (uint32_t)_Alignof(uint32_t));
-        if (av_ref == EXPR_NULL || ap_ref == EXPR_NULL) return -1;
+        uint32_t aa_ref = dvs_spool_alloc(&ctx->pool,
+                                          DVS_SOFT_WORDS(ns) * (uint32_t)sizeof(uint64_t),
+                                          (uint32_t)_Alignof(uint64_t));
+        if (av_ref == EXPR_NULL || ap_ref == EXPR_NULL || aa_ref == EXPR_NULL) return -1;
         uint32_t *av = (uint32_t *)dvs_spool_ptr(&ctx->pool, av_ref);
         uint32_t *ap = (uint32_t *)dvs_spool_ptr(&ctx->pool, ap_ref);
+        uint64_t *aa = (uint64_t *)dvs_spool_ptr(&ctx->pool, aa_ref);
+        memset(aa, 0, DVS_SOFT_WORDS(ns) * sizeof *aa);
         if (old_n) {
             memcpy(av, ctx->assumption_var_ids, old_n * sizeof *av);
             memcpy(ap, ctx->assumption_priorities, old_n * sizeof *ap);
+            memcpy(aa, ctx->assumption_active, DVS_SOFT_WORDS(old_n) * sizeof *aa);
         }
         ctx->assumption_var_ids = av;
         ctx->assumption_priorities = ap;
+        ctx->assumption_active = aa;
         for (dvs_expr_t sref = aux_sp->softs_head; sref != EXPR_NULL; ) {
             SoftSpec *ss = (SoftSpec *)dvs_pool_ptr(&aux_sp->pool, sref);
             uint32_t avar_id = ctx->n_vars;
@@ -6192,7 +6201,7 @@ static int _solver_add_constraint_body(dvs_ctx_t *ctx, dvs_problem_t *aux_sp) {
             uint32_t aidx = ctx->n_assumptions++;
             av[aidx] = avar_id;
             ap[aidx] = ss->priority;
-            ctx->assumption_active_mask |= 1ULL << aidx;
+            dvs_soft_activate(ctx, aidx);
             /* A body that cannot be compiled gated is counted, not dropped. */
             if (_compile_gated_constraint(ctx, aux_sp, ss->root, avar_id) == 0) {
                 n_uncompiled++;

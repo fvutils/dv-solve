@@ -239,9 +239,10 @@ Implemented 2026-11-07 (format version 4; `src/c/dvs_parts.c`,
   higher-ranked part, so the soft count is unchanged.
 - **Cache.** The key is the walk: each part's handle, each slot's state, and the
   walk index of each active slot's object. The assembled problem is rebuilt
-  through the builder (`dvs_tmpl_assemble`: variables renumbered, arrays offset)
-  and kept in an LRU of 4 on the root's handle. Arrays in parts go through the
-  assembled handle's template unchanged (`dvs_randomize_parts_sizes`, then
+  through the builder (`dvs_tmpl_assemble`: variables and arrays renumbered
+  through each part's `var_map` and `array_map`) and kept in an LRU of 4 on
+  the root's handle. Arrays in parts go through the assembled handle's
+  template unchanged (`dvs_randomize_parts_sizes`, then
   `dvs_randomize_parts`). A root with no slots is solved directly.
 - **Slot arrays** (format version 5; dynamic arrays and queues of handles). An
   array of the image takes a slot (`ArraySpec.slot`,
@@ -255,6 +256,74 @@ Implemented 2026-11-07 (format version 4; `src/c/dvs_parts.c`,
   element bit constants, each import mapped to its element's export or a STATE
   variable); the size phase has no such foreach. At most 65536 elements walked
   per call.
+- **Solve-before edges** (format version 7). `BeforeSpec` (`lhs`, `rhs`: an
+  `EXPR_VAR` or `EXPR_ELEM` node, or `DVS_ARRAY_MEMBER` of an array) is a
+  top-level list and a list per `ForeachSpec`. Assembly replays each part's
+  edges with the part's variables and arrays mapped (`var_map`, `array_map`),
+  so the stages are computed over the assembled problem when it is expanded,
+  not mixed from parts numbered on their own. Stages (`VarSpec.order`,
+  `ArraySpec.order`) are 16 bits.
+- **Array exports and imports** (format version 7; dynamic arrays and queues of
+  scalars; `DVS_HAS_ARRAY_IMPORTS` in `dvs_writer.h`). A constraint on another
+  object's dynamic array reads an *import array*, bound to an *array export* of
+  the object at a slot path, as an import variable is bound to an export.
+  - *Builder.* `dvs_builder_add_array_export(b, array_id)` exports a RAND array
+    that is not a slot array or an import, and returns its array export index:
+    the call order, an index space apart from variable exports. A derived
+    class's part declares its base class's array exports first, so the base
+    layout is a prefix. `dvs_builder_add_array_import(b, array_id, n_path,
+    path, export_index)` makes an array declared with `dvs_builder_add_array`
+    (its kind ignored, and set to RAND) an import of array export
+    `export_index` of the object at slot path `path`, as
+    `dvs_builder_add_import` but with no `DVS_PATH_LOOP` word (phase 1). It
+    refuses (-1) an undeclared array, one that is already an import, a slot
+    array or an array export, an empty path and a `DVS_PATH_LOOP` word.
+    Declare the import with the export's element width and signedness.
+  - *Call.* `dvs_handle_array_import(h, array_id)` gives the array export
+    index an array imports, or `DVS_NO_IMPORT`. The `dvs_part_t.arrays` entry
+    of an import array is not read or written: pass `{NULL, 0}`. Only the
+    owner's entry holds the array. A handle with an import array is solved by
+    `dvs_randomize_parts*` alone: `dvs_randomize_arrays` and
+    `dvs_randomize_sizes` on it return `DVS_RANDOMIZE_ERROR`.
+  - *Semantics.* Assembly declares the parts' own arrays first, then resolves
+    each import array through its path (`follow_array`). Through active slots
+    all the way, `array_map` names the exporter's assembled array: the import
+    *is* that array. Through an inactive slot, it is a new STATE array bound
+    on each call to a copy of the exporter's `arrays[export]` (its size and
+    elements). Through a null slot, it is a new empty STATE array. A `size()`
+    or element read of a null import fails the call (`DVS_RANDOMIZE_NULL`)
+    unless STATE values rule the read out, as for a null scalar import; a
+    foreach or a reduction over it is vacuous. Copies are not written back,
+    so in the size phase only owners' sizes are. The element width and sign
+    must match the export's, and a bad path or an export index the object
+    does not have fails the call (`DVS_RANDOMIZE_ERROR`). This is checked at
+    assembly and again on every call for an inactive slot, because the class
+    of an inactive slot's object is not in the shape key.
+  - *Random size.* `dvs_builder_set_array_size_random` on an import array
+    makes the exported array's size random. The assembled array's
+    `size_random` is the OR of the exporter's flag and every active
+    importer's, so an array whose size only another object constrains is
+    still resized. Through an inactive or null slot the flag has no effect:
+    the STATE copy's size is fixed, and a size it cannot have makes the
+    element phase UNSAT, not the size phase.
+  - *Order.* An import array's own solve order is not read; its order is the
+    exporter's. The library maps a `solve before` edge on an import array
+    through `array_map` and does not refuse it; Verilator refuses it.
+  - *Image.* `ArraySpec` is 32 bytes: `import_spec` at 24 (`EXPR_NULL`, or the
+    offset of an `ArrayImportSpec`) and `_p32` at 28. `ArrayImportSpec` is
+    `export_index` and `n_path`, followed by `n_path` slot words. The header
+    has `n_array_exports` at 108 and `array_exports_head` at 112, then
+    `_p32` at 116 and the pool at 120 (a 136-byte header). The list is of
+    `ArrayExportSpec` (`next`, `array_id`), newest first.
+    `dvs_problem_check_image` checks each export's `array_id` and the list's
+    length, and that each import array is not a slot array and has a path in
+    range whose first word is one of the part's slots. A handle refuses an
+    export that is not a RAND array of its own, or is a slot array or an
+    import. So an import array in a part with no slots is refused, as a
+    scalar import is.
+  - *Capture.* `DVS_CAPTURE` records the image whole and the part records
+    unchanged. `dvs_capture_replay` rebuilds each import entry as the
+    `{NULL, 0}` the client passed (`tests/c/test_capture_parts.sh`).
 
 ## Lifecycle
 

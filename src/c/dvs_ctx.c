@@ -216,7 +216,7 @@ static dvs_ctx_t *_ctx_init(dvs_ctx_t *ctx, void *pool_buf, size_t pool_size,
     ctx->assumption_var_ids = NULL;
     ctx->assumption_priorities = NULL;
     ctx->n_assumptions   = 0;
-    ctx->assumption_active_mask = 0;
+    ctx->assumption_active = NULL;
     ctx->var_alias       = NULL;
     ctx->current_prop_ref  = EXPR_NULL;
     ctx->prop_aborted      = 0;
@@ -503,7 +503,7 @@ void dvs_solver_destroy(dvs_ctx_t *ctx) {
     ctx->enum_root = NULL; ctx->enum_root_cap = 0; ctx->enum_root_n = 0;
     dvs_ctx_free(ctx, ctx->dist_late, ctx->var_order_n);
     ctx->dist_late = NULL;
-    dvs_ctx_free(ctx, ctx->var_order, ctx->var_order_n);
+    dvs_ctx_free(ctx, ctx->var_order, ctx->var_order_n * sizeof *ctx->var_order);
     ctx->var_order = NULL; ctx->var_order_n = 0;
     dvs_ctx_free(ctx, ctx->value_fails, ctx->value_fails_cap);
     ctx->value_fails = NULL; ctx->value_fails_cap = 0;

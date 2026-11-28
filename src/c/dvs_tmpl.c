@@ -15,6 +15,11 @@
  * A node whose value does not depend on a loop index is built once per
  * expansion; one that does is built again when an index it reads changes.
  *
+ * Solve-before edges (BeforeSpec) are folded per instance to the variables
+ * they name, and the expansion's stages are the longest paths over them
+ * (dvs_before_stages), so `solve a[i] before a[i+1]` orders elements, not
+ * the array before itself. An array an edge names is expanded.
+ *
  * The size of an element-local array is a STATE variable of the expansion,
  * not a constant, so a new size of such an array needs no new expansion.
  *
@@ -58,7 +63,8 @@ typedef struct {
 
 typedef struct {
     uint32_t      width;
-    uint8_t       is_signed, kind, order, local;
+    uint8_t       is_signed, kind, local;
+    uint16_t      order;
     uint8_t       in_key;  /* the expansion depends on its size: expanded */
     uint8_t       size_random;
     uint32_t      slot;    /* a slot array's slot, or DVS_NO_SLOT */
@@ -85,6 +91,7 @@ struct dvs_tmpl_s {
     dvs_ref_t   *refs;     /* scratch: refs of the problem being solved */
     uint32_t     cap_refs;
     int          any_size_random;
+    int          any_befores;  /* the problem has solve-before edges */
     dvs_handle_t *size_h;  /* the problem of the random sizes */
     dvs_stack_guard_t sg;  /* the recursive walks' guard, written through a
                             * const template too (dvs_stackinfo.h) */
@@ -485,7 +492,7 @@ static int fe_body_walk(const dvs_tmpl_t *t, const ForeachSpec *fe, uint32_t *se
  * distributions are on that element. */
 static int fe_is_local(const dvs_tmpl_t *t, dvs_expr_t f, uint32_t *seen, uint32_t *mark) {
     const ForeachSpec *fe = fe_at(t, f);
-    if (fe->parent != EXPR_NULL || fe_has_children(t, f)
+    if (fe->parent != EXPR_NULL || fe_has_children(t, f) || fe->n_befores
             || t->arr[fe->array_id].kind != DVS_VAR_RAND)
         return 0;
     for (dvs_expr_t r = fe->n_dists ? fe->dists_head : EXPR_NULL; r != EXPR_NULL;) {
@@ -497,6 +504,22 @@ static int fe_is_local(const dvs_tmpl_t *t, dvs_expr_t f, uint32_t *seen, uint32
     }
     body_arg_t ba = {fe->array_id, fe->level};
     return fe_body_walk(t, fe, seen, ++*mark, body_ok, &ba) == 0;
+}
+
+/* The arrays a list of solve-before edges names, whole or by an element, are
+ * expanded. */
+static int mark_befores(dvs_tmpl_t *t, dvs_expr_t head, uint32_t n, uint32_t *seen,
+                        uint32_t mark) {
+    for (dvs_expr_t r = n ? head : EXPR_NULL; r != EXPR_NULL;) {
+        const BeforeSpec *bs = POOL_PTR(t->p, r);
+        const uint32_t ends[2] = {bs->lhs, bs->rhs};
+        for (int k = 0; k < 2; k++) {
+            if (ends[k] & DVS_ARRAY_MEMBER_BIT) t->arr[ends[k] & ~DVS_ARRAY_MEMBER_BIT].local = 0;
+            else if (walk(t, ends[k], seen, mark, mark_outside, NULL)) return -1;
+        }
+        r = bs->next;
+    }
+    return 0;
 }
 
 static int classify(dvs_tmpl_t *t) {
@@ -545,6 +568,10 @@ static int classify(dvs_tmpl_t *t) {
         if (t->arr[fe->array_id].local) continue;
         rc = fe_body_walk(t, fe, seen, mark, mark_outside, NULL);
     }
+    if (!rc) rc = mark_befores(t, p->befores_head, p->n_befores, seen, mark);
+    for (dvs_expr_t f = p->n_foreachs ? p->foreachs_head : EXPR_NULL; f != EXPR_NULL && !rc;
+         f = fe_at(t, f)->next)
+        rc = mark_befores(t, fe_at(t, f)->befores_head, fe_at(t, f)->n_befores, seen, mark);
     free(seen);
     for (uint32_t a = 0; a < t->n_arrays; a++)
         if (!t->arr[a].local) t->arr[a].in_key = 1;
@@ -580,10 +607,18 @@ typedef struct {
     /* a part of an assembled problem: where its vars, arrays and soft
      * priorities go (dvs_tmpl_assemble) */
     const uint32_t *var_map;
-    uint32_t       array_base, prio_base;
+    const uint32_t *array_map;      /* its array a is array_map[a] */
+    uint32_t       prio_base;
     uint32_t      *prios, n_prios;  /* its soft priorities, sorted, distinct */
     const dvs_asm_slots_t *sa;      /* its slot arrays */
     uint8_t       *vdep;            /* per var: the loop level its import's element reads */
+    /* an expansion with solve-before edges: the edges over its variables
+     * (from, to, weight), then a node per whole array named, joining its
+     * elements (dvs_before_stages) */
+    uint32_t      *bg_edges, bg_n, bg_cap;
+    uint32_t       bg_nodes;        /* nodes: the variables, then the joins */
+    uint32_t      *bg_in, *bg_out;  /* per array: its joins, or NO_VAR */
+    uint8_t       *bg_inv;          /* per variable: an edge orders it */
 } xp_t;
 
 static uint8_t dep_of(xp_t *x, dvs_expr_t r) {
@@ -660,7 +695,7 @@ static dvs_expr_t xp_elem(xp_t *x, const ExprElem *n) {
     if (x->mode == XP_ASSEMBLE) {
         dvs_expr_t i = xp(x, n->index);
         return i == EXPR_NULL ? EXPR_NULL
-                              : dvs_builder_expr_elem(x->b, x->array_base + n->array_id, i);
+                              : dvs_builder_expr_elem(x->b, x->array_map[n->array_id], i);
     }
     if (x->mode == XP_LOCAL) {
         /* Element-local: [i] of the local array (var 0) or of a STATE array. */
@@ -696,7 +731,7 @@ static dvs_expr_t xp_reduce(xp_t *x, const ExprReduce *n) {
         dvs_expr_t body = xp(x, n->body);
         return body == EXPR_NULL ? EXPR_NULL
                                  : dvs_builder_expr_reduce(x->b, (dvs_binop_t)n->op,
-                                                           x->array_base + n->array_id,
+                                                           x->array_map[n->array_id],
                                                            n->level, body);
     }
     const ty_t ty = type_of(x->t, n->body);
@@ -871,7 +906,7 @@ static dvs_expr_t xp_node(xp_t *x, dvs_expr_t r) {
     }
     case EXPR_ARRAY_SIZE: {
         uint32_t a = ((const ExprArraySize *)n)->array_id;
-        if (x->mode == XP_ASSEMBLE) return dvs_builder_expr_array_size(b, x->array_base + a);
+        if (x->mode == XP_ASSEMBLE) return dvs_builder_expr_array_size(b, x->array_map[a]);
         if (x->mode == XP_SIZES) return dvs_builder_expr_var(b, t->n_vars + a);
         if (x->mode == XP_EXPAND) {
             if (t->arr[a].local) return dvs_builder_expr_var(b, x->base[a]);
@@ -946,6 +981,10 @@ static void xp_fini(xp_t *x) {
     free(x->map_size);
     free(x->prios);
     free(x->vdep);
+    free(x->bg_edges);
+    free(x->bg_in);
+    free(x->bg_out);
+    free(x->bg_inv);
     if (x->b) dvs_builder_destroy(x->b);
 }
 
@@ -1040,7 +1079,7 @@ static int add_body(xp_t *x, dvs_expr_t c_head, uint32_t n_c, dvs_expr_t s_head,
         uint32_t var = d->var_id;
         if (x->mode == XP_ASSEMBLE) {
             dvs_expr_t ix = in_foreach ? xp(x, d->index) : EXPR_NULL;
-            rc = in_foreach ? ix == EXPR_NULL || add_dist(x, d, x->array_base + var, ix)
+            rc = in_foreach ? ix == EXPR_NULL || add_dist(x, d, x->array_map[var], ix)
                             : add_dist(x, d, x->var_map[var], EXPR_NULL);
             continue;
         }
@@ -1063,6 +1102,224 @@ static int add_body(xp_t *x, dvs_expr_t c_head, uint32_t n_c, dvs_expr_t s_head,
 }
 
 /* ------------------------------------------------------------------ */
+/* Solve-before edges                                                  */
+/* ------------------------------------------------------------------ */
+
+static int bg_edge(xp_t *x, uint32_t from, uint32_t to, uint32_t w) {
+    if (x->bg_n == x->bg_cap) {
+        uint32_t cap = x->bg_cap ? 2 * x->bg_cap : 64;
+        uint32_t *e = realloc(x->bg_edges, (size_t)cap * 3 * sizeof *e);
+        if (!e) return -1;
+        x->bg_edges = e;
+        x->bg_cap = cap;
+    }
+    uint32_t *e = &x->bg_edges[3 * (size_t)x->bg_n++];
+    e[0] = from;
+    e[1] = to;
+    e[2] = w;
+    return 0;
+}
+
+/* The node of end `e` of an edge in this instance, as its lhs or rhs: 1 and
+ * *node; 0 if it is an element out of range (the edge is dropped); -1 on
+ * error. An element whose index does not fold stands for the whole array. */
+static int bg_end(xp_t *x, uint32_t e, int rhs, uint32_t *node) {
+    uint32_t a;
+    if (e & DVS_ARRAY_MEMBER_BIT) {
+        a = e & ~DVS_ARRAY_MEMBER_BIT;
+    } else if (KIND(x->t, e) == EXPR_VAR) {
+        uint32_t v = ((const ExprVar *)NODE(x->t, e))->var_id;
+        if (v >= x->t->n_vars) return -1;
+        x->bg_inv[v] = 1;
+        *node = v;
+        return 1;
+    } else {
+        const ExprElem *n = NODE(x->t, e);
+        uint64_t iv;
+        ty_t ity;
+        a = n->array_id;
+        if (x->t->arr[a].local) return -1;   /* classify() expands it */
+        if (fold(x->t, &x->env, x->sizes, n->index, &iv, &ity) == 0) {
+            int64_t i = ity.sg ? sext(iv, ity.w) : (int64_t)iv;
+            if (i < 0 || (uint64_t)i >= x->sizes[a]) return 0;
+            *node = x->base[a] + (uint32_t)i;
+            x->bg_inv[*node] = 1;
+            return 1;
+        }
+    }
+    if (x->t->arr[a].local) return -1;   /* classify() expands it */
+    uint32_t *j = rhs ? &x->bg_in[a] : &x->bg_out[a];
+    if (*j == NO_VAR) {
+        *j = x->bg_nodes++;
+        for (uint32_t k = 0; k < x->sizes[a]; k++) {
+            const uint32_t v = x->base[a] + k;
+            x->bg_inv[v] = 1;
+            if (rhs ? bg_edge(x, *j, v, 0) : bg_edge(x, v, *j, 0)) return -1;
+        }
+    }
+    *node = *j;
+    return 1;
+}
+
+/* The edges of a list in this instance. */
+static int bg_list(xp_t *x, dvs_expr_t head, uint32_t n) {
+    for (dvs_expr_t r = n ? head : EXPR_NULL; r != EXPR_NULL;) {
+        const BeforeSpec *bs = POOL_PTR(x->t->p, r);
+        uint32_t l, h;
+        int lk = bg_end(x, bs->lhs, 0, &l), hk = lk < 0 ? -1 : bg_end(x, bs->rhs, 1, &h);
+        if (lk < 0 || hk < 0) return -1;
+        if (lk && hk && bg_edge(x, l, h, 1)) return -1;
+        r = bs->next;
+    }
+    return 0;
+}
+
+int dvs_before_stages(uint32_t n_real, uint32_t n_nodes, const uint32_t *edges,
+                      uint32_t n_edges, const uint16_t *lower, const uint8_t *involved,
+                      uint16_t *out) {
+    const uint32_t nn = n_nodes ? n_nodes : 1;
+    uint32_t *st = calloc(nn, sizeof *st), *indeg = calloc(nn, sizeof *indeg);
+    uint32_t *first = calloc((size_t)nn + 1, sizeof *first);
+    uint32_t *adj = malloc((n_edges ? n_edges : 1) * sizeof *adj);
+    uint32_t *queue = malloc(nn * sizeof *queue);
+    int rc = DVS_RANDOMIZE_ERROR;
+    if (!st || !indeg || !first || !adj || !queue) goto out;
+    /* The edges by their `from` node (counting sort). */
+    for (uint32_t k = 0; k < n_edges; k++) {
+        if (edges[3 * k] >= n_nodes || edges[3 * k + 1] >= n_nodes) goto out;
+        first[edges[3 * k] + 1]++;
+        indeg[edges[3 * k + 1]]++;
+    }
+    for (uint32_t v = 0; v < n_nodes; v++) first[v + 1] += first[v];
+    {
+        uint32_t *at = malloc(nn * sizeof *at);
+        if (!at) goto out;
+        memcpy(at, first, nn * sizeof *at);
+        for (uint32_t k = 0; k < n_edges; k++) adj[at[edges[3 * k]]++] = k;
+        free(at);
+    }
+    for (uint32_t v = 0; v < n_real; v++) {
+        st[v] = lower ? lower[v] : 0;
+        if (involved && involved[v] && st[v] < 1) st[v] = 1;
+    }
+    /* Kahn's order: a node left with edges in is on a cycle. */
+    uint32_t nq = 0;
+    for (uint32_t v = 0; v < n_nodes; v++)
+        if (!indeg[v]) queue[nq++] = v;
+    for (uint32_t h = 0; h < nq; h++) {
+        const uint32_t u = queue[h];
+        for (uint32_t i = first[u]; i < first[u + 1]; i++) {
+            const uint32_t *e = &edges[3 * adj[i]];
+            if (st[u] + e[2] > st[e[1]]) st[e[1]] = st[u] + e[2];
+            if (st[e[1]] > 65535u) { rc = DVS_RANDOMIZE_TOO_LARGE; goto out; }
+            if (--indeg[e[1]] == 0) queue[nq++] = e[1];
+        }
+    }
+    if (nq != n_nodes) { rc = DVS_RANDOMIZE_ORDER_CYCLE; goto out; }
+    for (uint32_t v = 0; v < n_real; v++) out[v] = (uint16_t)st[v];
+    rc = DVS_RANDOMIZE_OK;
+out:
+    free(st);
+    free(indeg);
+    free(first);
+    free(adj);
+    free(queue);
+    return rc;
+}
+
+int dvs_problem_apply_befores(dvs_problem_t *p) {
+    if (!p->n_befores) return DVS_RANDOMIZE_OK;
+    const uint32_t n = p->n_vars;
+    uint16_t *lower = calloc(n ? n : 1, sizeof *lower), *st = calloc(n ? n : 1, sizeof *st);
+    uint8_t *inv = calloc(n ? n : 1, 1);
+    uint32_t *edges = malloc((size_t)p->n_befores * 3 * sizeof *edges), ne = 0;
+    int rc = DVS_RANDOMIZE_ERROR;
+    if (!lower || !st || !inv || !edges) goto out;
+    for (dvs_expr_t r = p->vars_head; r != EXPR_NULL;) {
+        const VarSpec *vs = POOL_PTR(p, r);
+        if (vs->var_id < n) lower[vs->var_id] = vs->order;
+        r = vs->next;
+    }
+    for (dvs_expr_t r = p->befores_head; r != EXPR_NULL && ne < p->n_befores; ne++) {
+        const BeforeSpec *bs = POOL_PTR(p, r);
+        const uint32_t ends[2] = {bs->lhs, bs->rhs};
+        for (int k = 0; k < 2; k++) {
+            const ExprVar *v = (ends[k] & DVS_ARRAY_MEMBER_BIT) ? NULL : POOL_PTR(p, ends[k]);
+            if (!v || v->kind != EXPR_VAR || v->var_id >= n) goto out;
+            edges[3 * ne + k] = v->var_id;
+            inv[v->var_id] = 1;
+        }
+        edges[3 * ne + 2] = 1;
+        r = bs->next;
+    }
+    if ((rc = dvs_before_stages(n, n, edges, ne, lower, inv, st)) != DVS_RANDOMIZE_OK) goto out;
+    for (dvs_expr_t r = p->vars_head; r != EXPR_NULL;) {
+        VarSpec *vs = POOL_PTR(p, r);
+        if (vs->var_id < n) vs->order = st[vs->var_id];
+        r = vs->next;
+    }
+out:
+    free(lower);
+    free(st);
+    free(inv);
+    free(edges);
+    return rc;
+}
+
+/* An expansion's stages, from its edges, into the VarSpecs it has built. */
+static int bg_apply(xp_t *x, uint32_t n_vars) {
+    uint16_t *lower = calloc(n_vars ? n_vars : 1, sizeof *lower);
+    uint16_t *st = calloc(n_vars ? n_vars : 1, sizeof *st);
+    int rc = DVS_RANDOMIZE_ERROR;
+    if (lower && st) {
+        for (dvs_expr_t r = x->b->vars_head; r != EXPR_NULL;) {
+            const VarSpec *vs = (const VarSpec *)dvs_builder_ref_ptr(x->b, r);
+            if (vs->var_id < n_vars) lower[vs->var_id] = vs->order;
+            r = vs->next;
+        }
+        rc = dvs_before_stages(n_vars, x->bg_nodes, x->bg_edges, x->bg_n, lower, x->bg_inv, st);
+    }
+    for (dvs_expr_t r = rc == DVS_RANDOMIZE_OK ? x->b->vars_head : EXPR_NULL; r != EXPR_NULL;) {
+        VarSpec *vs = (VarSpec *)dvs_builder_ref_ptr(x->b, r);
+        if (vs->var_id < n_vars) vs->order = st[vs->var_id];
+        r = vs->next;
+    }
+    free(lower);
+    free(st);
+    return rc;
+}
+
+/* Replay a list of edges into an assembled problem (or the problem of the
+ * random sizes, `vars_only`: those between scalars), the ends mapped. */
+static int asm_befores(xp_t *x, dvs_expr_t head, uint32_t n, int vars_only) {
+    const dvs_problem_t *p = x->t->p;
+    dvs_expr_t *l = malloc((n ? n : 1) * sizeof *l);
+    if (!l) return -1;
+    n = list_rev(p, head, n, l);
+    int rc = 0;
+    for (uint32_t i = 0; i < n && !rc; i++) {
+        const BeforeSpec *bs = POOL_PTR(p, l[i]);
+        const uint32_t ends[2] = {bs->lhs, bs->rhs};
+        uint32_t m[2];
+        for (int k = 0; k < 2 && !rc; k++) {
+            if (ends[k] & DVS_ARRAY_MEMBER_BIT) {
+                if (vars_only) { rc = 1; break; }
+                m[k] = DVS_ARRAY_MEMBER_BIT | x->array_map[ends[k] & ~DVS_ARRAY_MEMBER_BIT];
+            } else if (vars_only && KIND(x->t, ends[k]) != EXPR_VAR) {
+                rc = 1;
+            } else if ((m[k] = xp(x, ends[k])) == EXPR_NULL) {
+                rc = -1;
+            }
+        }
+        if (rc > 0) { rc = 0; continue; }   /* not between scalars */
+        if (!rc && dvs_builder_add_before(x->b, m[0], m[1])) rc = -1;
+    }
+    free(l);
+    if (rc && !x->err) x->err = DVS_RANDOMIZE_ERROR;
+    return rc;
+}
+
+/* ------------------------------------------------------------------ */
 /* Expansion                                                           */
 /* ------------------------------------------------------------------ */
 
@@ -1075,6 +1332,10 @@ static int expand_foreach(xp_t *x, dvs_expr_t f) {
         if (add_body(x, fe->constraints_head, fe->n_constraints, fe->softs_head, fe->n_softs,
                      fe->dists_head, fe->n_dists, 1))
             return -1;
+        if (fe->n_befores && bg_list(x, fe->befores_head, fe->n_befores)) {
+            if (!x->err) x->err = DVS_RANDOMIZE_ERROR;
+            return -1;
+        }
         for (dvs_expr_t c = p->foreachs_head; c != EXPR_NULL; c = fe_at(x->t, c)->next)
             if (fe_at(x->t, c)->parent == f && expand_foreach(x, c)) return -1;
     }
@@ -1132,9 +1393,18 @@ static int expand(dvs_tmpl_t *t, const uint32_t *sizes, expansion_t *e) {
      * so that a constraint on sizes alone is still checked. */
     if (next == 0 && dvs_builder_add_var(x.b, next++, 1, 0, 0, 1) == EXPR_NULL) goto out;
     e->n_refs = next;
+    if (t->any_befores) {
+        x.bg_nodes = next;
+        x.bg_inv = calloc(next, 1);
+        x.bg_in = malloc((t->n_arrays ? t->n_arrays : 1) * sizeof *x.bg_in);
+        x.bg_out = malloc((t->n_arrays ? t->n_arrays : 1) * sizeof *x.bg_out);
+        if (!x.bg_inv || !x.bg_in || !x.bg_out) goto out;
+        for (uint32_t a = 0; a < t->n_arrays; a++) x.bg_in[a] = x.bg_out[a] = NO_VAR;
+    }
 
     if (add_body(&x, p->constraints_head, p->n_constraints, p->softs_head, p->n_softs,
-                 p->dists_head, p->n_dists, 0))
+                 p->dists_head, p->n_dists, 0)
+            || (x.bg_inv && bg_list(&x, p->befores_head, p->n_befores)))
         goto fail;
     for (dvs_expr_t f = p->n_foreachs ? p->foreachs_head : EXPR_NULL; f != EXPR_NULL;
          f = fe_at(t, f)->next)
@@ -1166,6 +1436,7 @@ static int expand(dvs_tmpl_t *t, const uint32_t *sizes, expansion_t *e) {
             goto out;
         r = s->next;
     }
+    if (x.bg_inv && (rc = bg_apply(&x, next)) != DVS_RANDOMIZE_OK) goto out;
     e->h = xp_finish(&x);
     rc = e->h ? DVS_RANDOMIZE_OK : DVS_RANDOMIZE_ERROR;
     goto out;
@@ -1270,7 +1541,8 @@ static int assemble_foreach(xp_t *x, dvs_expr_t f) {
         for (uint32_t k = 0, n = x->sa->length(x->sa->ctx, fe->array_id); k < n; k++) {
             env_bind(&x->env, fe->level, (int32_t)k);
             if (add_body(x, fe->constraints_head, fe->n_constraints, fe->softs_head,
-                         fe->n_softs, fe->dists_head, fe->n_dists, 1))
+                         fe->n_softs, fe->dists_head, fe->n_dists, 1)
+                    || asm_befores(x, fe->befores_head, fe->n_befores, 0))
                 return -1;
             for (dvs_expr_t c = x->t->p->foreachs_head; c != EXPR_NULL; c = fe_at(x->t, c)->next)
                 if (fe_at(x->t, c)->parent == f && assemble_foreach(x, c)) return -1;
@@ -1279,9 +1551,10 @@ static int assemble_foreach(xp_t *x, dvs_expr_t f) {
         x->env.changed[fe->level] = ++x->env.tick;
         return 0;
     }
-    if (dvs_builder_foreach_begin(x->b, x->array_base + fe->array_id, fe->level)
+    if (dvs_builder_foreach_begin(x->b, x->array_map[fe->array_id], fe->level)
             || add_body(x, fe->constraints_head, fe->n_constraints, fe->softs_head, fe->n_softs,
-                        fe->dists_head, fe->n_dists, 1))
+                        fe->dists_head, fe->n_dists, 1)
+            || asm_befores(x, fe->befores_head, fe->n_befores, 0))
         return -1;
     for (dvs_expr_t c = x->t->p->foreachs_head; c != EXPR_NULL; c = fe_at(x->t, c)->next)
         if (fe_at(x->t, c)->parent == f && assemble_foreach(x, c)) return -1;
@@ -1289,7 +1562,7 @@ static int assemble_foreach(xp_t *x, dvs_expr_t f) {
 }
 
 int dvs_tmpl_assemble(dvs_builder_t *b, const dvs_problem_t *p, const uint32_t *var_map,
-                      uint32_t array_base, uint32_t prio_base, uint32_t *n_prios,
+                      const uint32_t *array_map, uint32_t prio_base, uint32_t *n_prios,
                       const dvs_asm_slots_t *sa) {
     dvs_tmpl_t *t = dvs_tmpl_new(p);
     xp_t x;
@@ -1300,7 +1573,7 @@ int dvs_tmpl_assemble(dvs_builder_t *b, const dvs_problem_t *p, const uint32_t *
         goto out;
     x.mode = XP_ASSEMBLE;
     x.var_map = var_map;
-    x.array_base = array_base;
+    x.array_map = array_map;
     x.prio_base = prio_base;
     x.sa = sa;
     *n_prios = x.n_prios;
@@ -1317,7 +1590,13 @@ int dvs_tmpl_assemble(dvs_builder_t *b, const dvs_problem_t *p, const uint32_t *
     }
     for (dvs_expr_t r = p->n_arrays ? p->arrays_head : EXPR_NULL; r != EXPR_NULL;) {
         const ArraySpec *a = POOL_PTR(p, r);
-        uint32_t id = array_base + a->array_id;
+        uint32_t id = array_map[a->array_id];
+        /* An import array is declared by the caller: the export's, or a
+         * STATE array of its own */
+        if (a->import_spec != EXPR_NULL) {
+            r = a->next;
+            continue;
+        }
         /* A slot array's elements are no longer read: a plain array, RAND if
          * its size is random */
         const int kind = a->slot == DVS_NO_SLOT ? a->kind
@@ -1332,7 +1611,8 @@ int dvs_tmpl_assemble(dvs_builder_t *b, const dvs_problem_t *p, const uint32_t *
         r = a->next;
     }
     if (add_body(&x, p->constraints_head, p->n_constraints, p->softs_head, p->n_softs,
-                 p->dists_head, p->n_dists, 0))
+                 p->dists_head, p->n_dists, 0)
+            || asm_befores(&x, p->befores_head, p->n_befores, 0))
         goto out;
     for (dvs_expr_t f = p->n_foreachs ? p->foreachs_head : EXPR_NULL; f != EXPR_NULL;
          f = fe_at(t, f)->next)
@@ -1347,7 +1627,7 @@ int dvs_tmpl_assemble(dvs_builder_t *b, const dvs_problem_t *p, const uint32_t *
             if (!m) goto out;
             for (uint32_t i = 0; i < ad->n_vars; i++)
                 m[i] = ids[i] & DVS_ARRAY_MEMBER_BIT
-                           ? DVS_ARRAY_MEMBER_BIT | (array_base + (ids[i] & ~DVS_ARRAY_MEMBER_BIT))
+                           ? DVS_ARRAY_MEMBER_BIT | array_map[ids[i] & ~DVS_ARRAY_MEMBER_BIT]
                            : var_map[ids[i]];
             dvs_expr_t ok = l ? dvs_builder_add_source(b, ad->n_vars, m)
                               : dvs_builder_add_all_different(b, ad->n_vars, m);
@@ -1468,6 +1748,7 @@ static int build_sizes(dvs_tmpl_t *t) {
             goto out;
         r = ad->next;
     }
+    if (asm_befores(&x, p->befores_head, p->n_befores, 1)) goto out;
     if (x.err) goto out;
     t->size_h = xp_finish(&x);
     rc = t->size_h ? 0 : -1;
@@ -1559,6 +1840,10 @@ dvs_tmpl_t *dvs_tmpl_new(const dvs_problem_t *p) {
     }
     for (uint32_t a = 0; a < t->n_arrays; a++)
         if (!t->arr[a].width) goto fail;   /* never declared */
+    t->any_befores = p->n_befores != 0;
+    for (dvs_expr_t f = p->n_foreachs ? p->foreachs_head : EXPR_NULL; f != EXPR_NULL;
+         f = fe_at(t, f)->next)
+        t->any_befores |= fe_at(t, f)->n_befores != 0;
     if (classify(t)) goto fail;
     for (uint32_t i = 0; i < TMPL_LRU; i++) {
         t->lru[i].sizes = calloc(t->n_arrays ? t->n_arrays : 1, sizeof *t->lru[i].sizes);

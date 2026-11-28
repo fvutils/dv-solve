@@ -119,10 +119,12 @@ def test_restore_removes_added_soft_and_dist():
                 assert _vals(ctx) == free
 
 
-def test_too_many_softs_refused():
+def test_more_than_64_softs_added():
+    """The active set is not a 64-bit mask (DVS_HAS_MANY_SOFTS): an add of
+    65 soft constraints is taken, and the one of priority 0 wins."""
     with SolveCtx(_base()) as ctx:
         ap = _base()
         for k in range(65):
             ap.add_soft_constraint(_eq(ap, k % 16), k)
-        assert ctx.add_constraint(ap) == ADD_UNSUPPORTED
-        assert len(set(_vals(ctx))) > 1
+        assert ctx.add_constraint(ap) == 0
+        assert _vals(ctx) == [0] * len(SEEDS)
