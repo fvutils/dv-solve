@@ -40,7 +40,8 @@ image are not in the text:
 - **Dead nodes.** A node no record reaches is not printed.
 
 Also not printed: the header's `next_constraint_id` (the builder leaves it 0)
-and flag bits other than `explicit` (the builder sets no other).
+and flag bits other than `explicit` and `soft-iter` (the builder sets no
+other).
 
 ## Lexical rules
 
@@ -77,7 +78,9 @@ producer may declare a variable after a constraint).
 ```
 problem  := "(dvs" VERSION item* ")"            ; VERSION = 1 (DVS_TEXT_VERSION)
 
-item     := "(flags" "explicit"* ")"            ; DVS_PROBLEM_F_EXPLICIT
+item     := "(flags" flag* ")"                  ; header flags
+flag     := "explicit"                          ; DVS_PROBLEM_F_EXPLICIT
+          | "soft-iter"                         ; DVS_PROBLEM_F_SOFT_ITER
           | "(slots" N ")"                      ; n_slots (a part with slots)
           | "(file" STRING* [LINE] ")"          ; the site's files, its own first; its line
           | var | array
@@ -221,7 +224,7 @@ The parser rebuilds each record with the builder call that made it:
 | `(export x)`, `(import x N path)` | `add_export`, `add_import` |
 | `(export_array a)`, `(import_array a N path)` | `add_array_export`, `add_array_import` |
 | `(foreach a L ...)` | `foreach_begin`, the body, `foreach_end` |
-| `(flags explicit)`, `(slots N)` | `set_explicit`, `set_n_slots` |
+| `(flags explicit soft-iter)`, `(slots N)` | `set_explicit`, `set_soft_iter`, `set_n_slots` |
 
 A variable's kind `import` is not written: `(import x ...)` sets it.
 
@@ -256,9 +259,43 @@ that refuses its arguments. The builder is left reset.
 - Typed operators (`<u` ... `>>l`) parse, but an image cannot hold them
   (`dvs_problem_check_image` refuses an operator above `>>>`).
 
+## Soft constraints in a foreach (`soft-iter`)
+
+With the flag `soft-iter` (`dvs_builder_set_soft_iter()`, image format 8),
+each instance of a soft constraint in a foreach gets a priority of its own
+when the problem is expanded for a call's sizes, in the order the loops
+unrolled list them (IEEE 1800-2023 18.5.13.1: a later iteration is preferred).
+A body, the top level or one iteration of a foreach, holds its soft
+constraints and its nested foreachs in the order of their `(pri N)`, a foreach
+at the place of its least preferred soft constraint; the foreach's iterations
+follow in index order, each holding its body. The `(pri N)` written are the
+producer's, unchanged. A producer that numbers its soft constraints in the
+order it adds them, foreach bodies included, as Verilator does, gets the order
+of the unrolled loops:
+
+```
+(dvs 1 (flags explicit soft-iter)
+  (array a u8)
+  (var x u8)
+  (foreach a 0
+    (soft (== x ([:] (idx 0) 7 0)) (pri 4294967295) @9 "soft x == i;")
+    (soft (== x ([:] (+ (idx 0) 32'sd10) 7 0)) (pri 4294967294) @10 "soft x == i + 10;"))
+  (soft (< x 8'd5) (pri 4294967293) @12 "soft x < 5;"))
+```
+
+Expanded for 2 elements, from the least preferred: `x == 0`, `x == 10`,
+`x == 1`, `x == 11`, `x < 5`. Without the flag each instance has the `(pri N)`
+of its soft constraint, so all of `x == 0` and `x == 1` tie (and are less
+preferred than both of `x == 10` and `x == 11`); the order of a tie is not
+defined.
+
+A parser that does not know the flag refuses the text (`unknown flag`).
+
 ## Version
 
 The text is versioned apart from the image format. The parser drives the
 builder API, so a change to the image layout needs no change to the text, and
 text written by an older printer stays readable as long as the grammar
-version is the same.
+version is the same. A new flag (such as `soft-iter`) is new grammar that
+leaves the version as it is: text without it reads as before, and an older
+parser refuses text with it.

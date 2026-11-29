@@ -154,7 +154,9 @@ makes compiling return {c:macro}`DVS_COMPILE_UNSUPPORTED_WIDTH`.
 ```{c:function} dvs_expr_t dvs_builder_add_soft_constraint(dvs_builder_t *b, dvs_expr_t root, uint32_t priority)
 Ask for `root` to hold where possible. Priority 0 is the most important: when
 soft constraints conflict, those with the highest priority number are dropped
-first. See {doc}`../concepts/soft-constraints`.
+first. See {doc}`../concepts/soft-constraints`. In the body of a foreach, every
+instance has `priority`, unless the problem has the soft-iter flag
+({c:func}`dvs_builder_set_soft_iter`).
 ```
 
 ```{c:function} int dvs_builder_set_var_order(dvs_builder_t *b, uint32_t var_id, uint16_t stage)
@@ -407,9 +409,30 @@ it works at (SMT-LIB bit-vector semantics), so the solver skips
 SystemVerilog width elaboration.
 ```
 
+```{c:function} void dvs_builder_set_soft_iter(dvs_builder_t *b)
+Give each instance of a soft constraint in a foreach a priority of its own, in
+iteration order, as SystemVerilog does (IEEE 1800-2023 18.5.13.1), in the
+problems finalized after this call (header flag `DVS_PROBLEM_F_SOFT_ITER`,
+image format 8; text flag `soft-iter`). When the problem is expanded for the
+sizes of a call, its soft instances are ordered as the loops unrolled list
+them. A body (the top level, or one iteration of a foreach) holds its soft
+constraints and its nested foreachs by their priorities, a foreach at the
+place of its least preferred soft constraint (nested ones included), and on a
+tie the one added first is preferred; a foreach's iterations follow in index
+order, a later one preferred to every earlier one, each holding the instances
+of its body. A producer that numbers its soft constraints in the order it adds
+them, foreach bodies included, so gets the order of the unrolled loops. The
+assembly of parts ({c:func}`dvs_randomize_parts`) orders the instances of a
+foreach over a slot array the same way. Without the flag, every instance of a
+soft constraint has its priority, and the order of a tie is not defined.
+{c:macro}`DVS_HAS_SOFT_ITER` is defined when it exists.
+```
+
 ```{c:macro} DVS_PROBLEM_FORMAT_VERSION
 The version of the problem image format. A runtime solves only images of its
-own version: {c:func}`dvs_handle_new` refuses any other. The image is
+own version: {c:func}`dvs_handle_new` refuses any other. Version 8 added the
+header flag `DVS_PROBLEM_F_SOFT_ITER` ({c:func}`dvs_builder_set_soft_iter`); an
+image with an unknown flag bit is refused. The image is
 little-endian and the same bytes on every host (a 32-bit writer and a 64-bit
 one produce identical images); a big-endian runtime refuses it.
 ```
@@ -1182,6 +1205,11 @@ Defined by a library that takes `solve before` as edges of the problem
 computed when the problem is expanded for the call's sizes; whose stages are
 16 bits (image format 7); and that returns
 {c:enumerator}`DVS_RANDOMIZE_ORDER_CYCLE`.
+```
+
+```{c:macro} DVS_HAS_SOFT_ITER
+Defined by a library that has {c:func}`dvs_builder_set_soft_iter` (image
+format 8, text flag `soft-iter`), in `dvs_writer.h`.
 ```
 
 ```{c:function} dvs_handle_t *dvs_handle_new(const void *buf, size_t size)

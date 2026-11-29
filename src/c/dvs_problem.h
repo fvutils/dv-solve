@@ -584,6 +584,13 @@ struct dvs_problem_s {
  * is skipped for such a problem. Set by the SMT-LIB2 front end. */
 #define DVS_PROBLEM_F_EXPLICIT  0x1u
 
+/** Each instance of a soft constraint in a foreach has a priority of its
+ * own, in iteration order (dvs_builder_set_soft_iter, dvs_tmpl.c). Format 8. */
+#define DVS_PROBLEM_F_SOFT_ITER 0x2u
+
+/** The flag bits an image may have. */
+#define DVS_PROBLEM_F_ALL       (DVS_PROBLEM_F_EXPLICIT | DVS_PROBLEM_F_SOFT_ITER)
+
 /** Typed operators (DVS_BIN_ULT .. DVS_BIN_LSHR, dv_solve.h): the operator
  *  names its signedness; the node is self-determined. */
 static inline int dvs_binop_is_typed(int op) {

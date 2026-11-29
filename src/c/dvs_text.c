@@ -938,7 +938,12 @@ static void _write(wr_t *w) {
 
     sb_puts(o, "(dvs ");
     sb_u64(o, DVS_TEXT_VERSION);
-    if (p->flags & DVS_PROBLEM_F_EXPLICIT) sb_puts(o, " (flags explicit)");
+    if (p->flags & (DVS_PROBLEM_F_EXPLICIT | DVS_PROBLEM_F_SOFT_ITER)) {
+        sb_puts(o, " (flags");
+        if (p->flags & DVS_PROBLEM_F_EXPLICIT) sb_puts(o, " explicit");
+        if (p->flags & DVS_PROBLEM_F_SOFT_ITER) sb_puts(o, " soft-iter");
+        sb_ch(o, ')');
+    }
     if (p->n_slots) { sb_puts(o, " (slots "); sb_u64(o, p->n_slots); sb_ch(o, ')'); }
     const dvs_text_meta_t *m = w->meta;
     if (m && ((m->n_files && m->files) || m->line)) {
@@ -1935,6 +1940,7 @@ static void _pitem(ps_t *P, uint32_t depth) {
         while (_peek(P)->t != T_RP) {
             tok_t f = _next(P);
             if (_is(&f, "explicit")) dvs_builder_set_explicit(b);
+            else if (_is(&f, "soft-iter")) dvs_builder_set_soft_iter(b);
             else PERR(P, &f, "unknown flag");
         }
     } else if (_is(&h, "slots")) {

@@ -613,6 +613,12 @@ class SolveProblemBuilder:
         Verilator-written problem's do."""
         self._lib.dvs_builder_set_explicit(self._b)
 
+    def set_soft_iter(self) -> None:
+        """Give each instance of a soft constraint in a foreach a priority of
+        its own, in iteration order, later iterations preferred
+        (``dvs_builder_set_soft_iter``, IEEE 1800-2023 18.5.13.1)."""
+        self._lib.dvs_builder_set_soft_iter(self._b)
+
     def expr_sv_cast(self, operand: int, from_bits: int, to_bits: int,
                      sign_extend: bool = False, dst_signed: bool = False) -> int:
         """The conversion of an EXPLICIT problem (``dvs_builder_expr_sv_cast``):

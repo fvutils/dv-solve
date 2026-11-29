@@ -81,7 +81,7 @@ static void check_layout(void) {
     CHECK(memcmp(p, "DVSP", 4) == 0, "magic is the bytes DVSP at offset 0");
     uint32_t ver;
     memcpy(&ver, (uint8_t *)p + 4, 4);
-    CHECK(ver == DVS_PROBLEM_FORMAT_VERSION && ver == 7, "format version 7 at offset 4");
+    CHECK(ver == DVS_PROBLEM_FORMAT_VERSION && ver == 8, "format version 8 at offset 4");
     CHECK(dvs_problem_check_image(p, sz, NULL, 0) == 0, "every node kind passes the check");
     int aligned = p->dists_head % 8 == 0
         && (uintptr_t)dist_spec_entries(p, p->dists_head) % 8 == 0;
@@ -122,6 +122,15 @@ static void check_damage(void) {
     dvs_handle_free(dvs_handle_new(raw + 4, sz));
     q->format_version = 1;
     refused(q, sz, "format version 1");
+    FRESH();
+    q->format_version = 7;
+    refused(q, sz, "format version 7 (8 added DVS_PROBLEM_F_SOFT_ITER)");
+    FRESH();
+    q->flags |= 0x4u;
+    refused(q, sz, "an unknown header flag");
+    FRESH();
+    q->flags |= DVS_PROBLEM_F_SOFT_ITER;
+    CHECK(dvs_problem_check_image(q, sz, NULL, 0) == 0, "the soft-iter flag passes the check");
     FRESH();
     q->magic = 0x44565350u;   /* "PSVD": a big-endian writer's magic */
     refused(q, sz, "big-endian magic");

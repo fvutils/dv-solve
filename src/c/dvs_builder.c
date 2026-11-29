@@ -598,6 +598,10 @@ void dvs_builder_set_explicit(dvs_builder_t *b) {
     b->flags |= DVS_PROBLEM_F_EXPLICIT;
 }
 
+void dvs_builder_set_soft_iter(dvs_builder_t *b) {
+    b->flags |= DVS_PROBLEM_F_SOFT_ITER;
+}
+
 uint32_t dvs_problem_format_version(void) {
     return DVS_PROBLEM_FORMAT_VERSION;
 }

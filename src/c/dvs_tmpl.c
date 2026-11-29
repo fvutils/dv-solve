@@ -619,6 +619,17 @@ typedef struct {
     uint32_t       bg_nodes;        /* nodes: the variables, then the joins */
     uint32_t      *bg_in, *bg_out;  /* per array: its joins, or NO_VAR */
     uint8_t       *bg_inv;          /* per variable: an edge orders it */
+    /* DVS_PROBLEM_F_SOFT_ITER (rank_init): each soft instance's rank, 0 the
+     * least preferred, is rank_base plus its offset in its body */
+    int            ranked;
+    uint32_t       n_fe;
+    dvs_expr_t    *fe;              /* the foreachs, in list order */
+    uint64_t      *fe_off;          /* per foreach: its offset in its body */
+    uint64_t      *fe_body;         /* per foreach: the ranks of one iteration */
+    uint32_t      *fe_soft;         /* per foreach, then the top level: its first soft_off */
+    uint64_t      *soft_off;        /* per soft of a body, oldest first: its offset */
+    uint64_t       rank_base;       /* the ranks before the body being added */
+    uint64_t       n_ranks;
 } xp_t;
 
 static uint8_t dep_of(xp_t *x, dvs_expr_t r) {
@@ -968,6 +979,7 @@ static int xp_init(xp_t *x, dvs_tmpl_t *t, dvs_builder_t *b) {
     if (!x->memo || !x->memo_tick || !x->dep_done || !x->dep || !x->b) return -1;
     for (uint32_t i = 0; i < n; i++) x->memo[i] = EXPR_NULL;
     if (t->p->flags & DVS_PROBLEM_F_EXPLICIT) dvs_builder_set_explicit(x->b);
+    if (t->p->flags & DVS_PROBLEM_F_SOFT_ITER) dvs_builder_set_soft_iter(x->b);
     return 0;
 }
 
@@ -985,6 +997,11 @@ static void xp_fini(xp_t *x) {
     free(x->bg_in);
     free(x->bg_out);
     free(x->bg_inv);
+    free(x->fe);
+    free(x->fe_off);
+    free(x->fe_body);
+    free(x->fe_soft);
+    free(x->soft_off);
     if (x->b) dvs_builder_destroy(x->b);
 }
 
@@ -1018,6 +1035,147 @@ static uint32_t list_rev(const dvs_problem_t *p, dvs_expr_t head, uint32_t count
     return n;
 }
 
+/* ------------------------------------------------------------------ */
+/* Soft instances in iteration order (DVS_PROBLEM_F_SOFT_ITER)          */
+/* ------------------------------------------------------------------ */
+
+/* With the flag, each instance of a soft constraint gets a priority of its
+ * own: its rank, 0 the least preferred, laid out as the loops unrolled.
+ * A body (the top level, or one iteration of a foreach) holds its soft
+ * constraints and the foreachs nested in it, in the order of their
+ * priorities, the least preferred (largest value) first; a foreach is at the
+ * place of its least preferred soft constraint, nested ones included; on a
+ * tie, the one added first is preferred. A foreach takes the ranks of its
+ * iterations in index order, one iteration those of its body. So a later
+ * iteration is preferred to an earlier one (IEEE 1800-2023 18.5.13.1). An
+ * expansion lays out the foreachs it instantiates with the call's sizes; an
+ * assembly, those over slot arrays with their lengths, any other as one
+ * iteration (the assembled problem has the flag, and its expansion lays that
+ * one out). */
+
+typedef struct {
+    uint32_t   prio;  /* its priority; of a foreach, its least preferred soft's */
+    dvs_expr_t at;    /* its spec */
+    uint32_t   fe;    /* a foreach: its index; else NO_VAR */
+    uint32_t   i;     /* a soft: its place in the body, oldest first */
+    uint64_t   span;  /* the ranks it takes */
+} rank_unit_t;
+
+static int rank_unit_cmp(const void *a, const void *b) {
+    const rank_unit_t *u = a, *v = b;
+    if (u->prio != v->prio) return u->prio > v->prio ? -1 : 1;
+    return (u->at < v->at) - (u->at > v->at);   /* the one added last first */
+}
+
+static uint32_t fe_index(const xp_t *x, dvs_expr_t f) {
+    for (uint32_t k = 0; k < x->n_fe; k++)
+        if (x->fe[k] == f) return k;
+    return NO_VAR;
+}
+
+/* Whether the layout takes foreach `f`, and how many iterations of it. */
+static int rank_takes(const xp_t *x, dvs_expr_t f, uint64_t *count) {
+    const ForeachSpec *fe = fe_at(x->t, f);
+    if (x->mode == XP_EXPAND) {
+        if (fe->parent == EXPR_NULL && x->t->arr[fe->array_id].local) return 0;
+        *count = x->sizes[fe->array_id];
+        return 1;
+    }
+    *count = x->t->arr[fe->array_id].slot != DVS_NO_SLOT
+                 ? x->sa->length(x->sa->ctx, fe->array_id) : 1;
+    return 1;
+}
+
+/* Lay out the body of foreach `f` (EXPR_NULL: the top level): the offsets
+ * of its soft constraints and nested foreachs; *span gets the ranks one
+ * iteration takes, *prio its least preferred priority (*has: any). */
+static int rank_body(xp_t *x, dvs_expr_t f, uint32_t depth, uint64_t *span, uint32_t *prio,
+                     int *has) {
+    const dvs_problem_t *p = x->t->p;
+    const ForeachSpec *fe = f != EXPR_NULL ? fe_at(x->t, f) : NULL;
+    const uint32_t ix = f != EXPR_NULL ? fe_index(x, f) : x->n_fe;
+    if (ix == NO_VAR || depth > DVS_MAX_LOOP_LEVELS) return -1;
+    const uint32_t n_s = fe ? fe->n_softs : p->n_softs;
+    uint32_t n = n_s;
+    for (dvs_expr_t c = p->n_foreachs ? p->foreachs_head : EXPR_NULL; c != EXPR_NULL;
+         c = fe_at(x->t, c)->next)
+        n += fe_at(x->t, c)->parent == f;
+    rank_unit_t *u = malloc((n ? n : 1) * sizeof *u);
+    dvs_expr_t *l = malloc((n_s ? n_s : 1) * sizeof *l);
+    int rc = -1;
+    if (!u || !l) goto out;
+    uint32_t m = list_rev(p, fe ? fe->softs_head : p->softs_head, n_s, l);
+    for (uint32_t i = 0; i < m; i++)
+        u[i] = (rank_unit_t){((const SoftSpec *)POOL_PTR(p, l[i]))->priority, l[i], NO_VAR, i, 1};
+    for (dvs_expr_t c = p->n_foreachs ? p->foreachs_head : EXPR_NULL; c != EXPR_NULL;
+         c = fe_at(x->t, c)->next) {
+        uint64_t count, body;
+        uint32_t cp;
+        int ch = 0;
+        if (fe_at(x->t, c)->parent != f || !rank_takes(x, c, &count)) continue;
+        const uint32_t k = fe_index(x, c);
+        if (k == NO_VAR || rank_body(x, c, depth + 1, &body, &cp, &ch)) goto out;
+        x->fe_off[k] = 0;
+        x->fe_body[k] = body;
+        if (!ch) continue;   /* no soft constraint: no ranks */
+        if (body > UINT32_MAX || count * body > UINT32_MAX) goto out;
+        u[m++] = (rank_unit_t){cp, c, k, 0, count * body};
+    }
+    qsort(u, m, sizeof *u, rank_unit_cmp);
+    uint64_t off = 0;
+    for (uint32_t i = 0; i < m; i++) {
+        if (u[i].fe == NO_VAR) x->soft_off[x->fe_soft[ix] + u[i].i] = off;
+        else x->fe_off[u[i].fe] = off;
+        off += u[i].span;
+        if (off > UINT32_MAX) goto out;
+    }
+    *span = off;
+    *has = m != 0;
+    *prio = m ? u[0].prio : 0;
+    rc = 0;
+out:
+    free(u);
+    free(l);
+    return rc;
+}
+
+/* Lay out the soft instances of the problem (x->mode, sizes and slots set). */
+static int rank_init(xp_t *x) {
+    const dvs_problem_t *p = x->t->p;
+    x->n_fe = p->n_foreachs;
+    uint32_t n_fe = x->n_fe ? x->n_fe : 1;
+    x->fe = malloc(n_fe * sizeof *x->fe);
+    x->fe_off = calloc(n_fe, sizeof *x->fe_off);
+    x->fe_body = calloc(n_fe, sizeof *x->fe_body);
+    x->fe_soft = malloc((x->n_fe + 1) * sizeof *x->fe_soft);
+    if (!x->fe || !x->fe_off || !x->fe_body || !x->fe_soft) return -1;
+    uint32_t k = 0, n = 0;
+    for (dvs_expr_t f = p->n_foreachs ? p->foreachs_head : EXPR_NULL;
+         f != EXPR_NULL && k < x->n_fe; f = fe_at(x->t, f)->next) {
+        x->fe[k] = f;
+        x->fe_soft[k++] = n;
+        n += fe_at(x->t, f)->n_softs;
+    }
+    x->n_fe = k;
+    x->fe_soft[k] = n;
+    n += p->n_softs;
+    if (!(x->soft_off = calloc(n ? n : 1, sizeof *x->soft_off))) return -1;
+    uint32_t prio;
+    int has;
+    if (rank_body(x, EXPR_NULL, 0, &x->n_ranks, &prio, &has)) return -1;
+    x->ranked = 1;
+    x->rank_base = 0;
+    return 0;
+}
+
+/* The offsets of the soft constraints of the body of foreach `f`
+ * (EXPR_NULL: the top level), or NULL: their own priorities. */
+static const uint64_t *rank_offs(const xp_t *x, dvs_expr_t f) {
+    if (!x->ranked) return NULL;
+    uint32_t ix = f != EXPR_NULL ? fe_index(x, f) : x->n_fe;
+    return ix == NO_VAR ? NULL : x->soft_off + x->fe_soft[ix];
+}
+
 /* Add `d` on `var` (element `ix` in a foreach body when not EXPR_NULL); one
  * read per call with its guard and entries rebuilt. */
 static int add_dist(xp_t *x, const DistSpec *d, uint32_t var, dvs_expr_t ix) {
@@ -1044,9 +1202,11 @@ static int add_dist(xp_t *x, const DistSpec *d, uint32_t var, dvs_expr_t ix) {
     return rc;
 }
 
-/* Add the constraints, soft constraints and distributions of a body. */
+/* Add the constraints, soft constraints and distributions of a body; with
+ * `soff` (rank_offs), each soft constraint's priority is its rank's. */
 static int add_body(xp_t *x, dvs_expr_t c_head, uint32_t n_c, dvs_expr_t s_head,
-                    uint32_t n_s, dvs_expr_t d_head, uint32_t n_d, int in_foreach) {
+                    uint32_t n_s, dvs_expr_t d_head, uint32_t n_d, int in_foreach,
+                    const uint64_t *soff) {
     const dvs_problem_t *p = x->t->p;
     uint32_t most = n_c > n_s ? n_c : n_s;
     if (n_d > most) most = n_d;
@@ -1063,7 +1223,10 @@ static int add_body(xp_t *x, dvs_expr_t c_head, uint32_t n_c, dvs_expr_t s_head,
         const SoftSpec *s = POOL_PTR(p, l[i]);
         dvs_expr_t e = xp(x, s->root);
         uint32_t prio = s->priority;
-        if (x->mode == XP_ASSEMBLE) {
+        if (soff) {   /* the most preferred rank is priority 0 (+ prio_base) */
+            prio = (uint32_t)(x->n_ranks - 1 - (x->rank_base + soff[i]));
+            if (x->mode == XP_ASSEMBLE) prio += x->prio_base;
+        } else if (x->mode == XP_ASSEMBLE) {
             uint32_t lo = 0, hi = x->n_prios;   /* its rank among the part's */
             while (x->prios[lo] != prio) {
                 uint32_t mid = lo + (hi - lo) / 2;
@@ -1327,10 +1490,13 @@ static int expand_foreach(xp_t *x, dvs_expr_t f) {
     const ForeachSpec *fe = fe_at(x->t, f);
     const dvs_problem_t *p = x->t->p;
     if ((x->env.bound >> fe->level) & 1) { x->err = DVS_RANDOMIZE_ERROR; return -1; }
+    const uint64_t *soff = rank_offs(x, f), base = x->rank_base;
+    const uint32_t ix = soff ? fe_index(x, f) : 0;
     for (uint32_t k = 0; k < x->sizes[fe->array_id]; k++) {
         env_bind(&x->env, fe->level, (int32_t)k);
+        if (soff) x->rank_base = base + x->fe_off[ix] + (uint64_t)k * x->fe_body[ix];
         if (add_body(x, fe->constraints_head, fe->n_constraints, fe->softs_head, fe->n_softs,
-                     fe->dists_head, fe->n_dists, 1))
+                     fe->dists_head, fe->n_dists, 1, soff))
             return -1;
         if (fe->n_befores && bg_list(x, fe->befores_head, fe->n_befores)) {
             if (!x->err) x->err = DVS_RANDOMIZE_ERROR;
@@ -1339,6 +1505,7 @@ static int expand_foreach(xp_t *x, dvs_expr_t f) {
         for (dvs_expr_t c = p->foreachs_head; c != EXPR_NULL; c = fe_at(x->t, c)->next)
             if (fe_at(x->t, c)->parent == f && expand_foreach(x, c)) return -1;
     }
+    x->rank_base = base;
     x->env.bound &= ~(1u << fe->level);
     x->env.changed[fe->level] = ++x->env.tick;
     return 0;
@@ -1402,8 +1569,9 @@ static int expand(dvs_tmpl_t *t, const uint32_t *sizes, expansion_t *e) {
         for (uint32_t a = 0; a < t->n_arrays; a++) x.bg_in[a] = x.bg_out[a] = NO_VAR;
     }
 
+    if ((p->flags & DVS_PROBLEM_F_SOFT_ITER) && rank_init(&x)) goto out;
     if (add_body(&x, p->constraints_head, p->n_constraints, p->softs_head, p->n_softs,
-                 p->dists_head, p->n_dists, 0)
+                 p->dists_head, p->n_dists, 0, rank_offs(&x, EXPR_NULL))
             || (x.bg_inv && bg_list(&x, p->befores_head, p->n_befores)))
         goto fail;
     for (dvs_expr_t f = p->n_foreachs ? p->foreachs_head : EXPR_NULL; f != EXPR_NULL;
@@ -1478,7 +1646,7 @@ static int build_local(dvs_tmpl_t *t, uint32_t a) {
          * memo holds nodes of the previous one, which read the same vars. */
         x.local_level = fe->level;
         if (add_body(&x, fe->constraints_head, fe->n_constraints, fe->softs_head,
-                     fe->n_softs, fe->dists_head, fe->n_dists, 1))
+                     fe->n_softs, fe->dists_head, fe->n_dists, 1, NULL))
             goto out;
     }
     if (x.err) goto out;
@@ -1536,28 +1704,34 @@ static int collect_prios(xp_t *x) {
  * array, instantiated once per element. */
 static int assemble_foreach(xp_t *x, dvs_expr_t f) {
     const ForeachSpec *fe = fe_at(x->t, f);
+    const uint64_t *soff = rank_offs(x, f), base = x->rank_base;
+    const uint32_t ix = soff ? fe_index(x, f) : 0;
     if (x->t->arr[fe->array_id].slot != DVS_NO_SLOT) {
         if ((x->env.bound >> fe->level) & 1) return -1;
         for (uint32_t k = 0, n = x->sa->length(x->sa->ctx, fe->array_id); k < n; k++) {
             env_bind(&x->env, fe->level, (int32_t)k);
+            if (soff) x->rank_base = base + x->fe_off[ix] + (uint64_t)k * x->fe_body[ix];
             if (add_body(x, fe->constraints_head, fe->n_constraints, fe->softs_head,
-                         fe->n_softs, fe->dists_head, fe->n_dists, 1)
+                         fe->n_softs, fe->dists_head, fe->n_dists, 1, soff)
                     || asm_befores(x, fe->befores_head, fe->n_befores, 0))
                 return -1;
             for (dvs_expr_t c = x->t->p->foreachs_head; c != EXPR_NULL; c = fe_at(x->t, c)->next)
                 if (fe_at(x->t, c)->parent == f && assemble_foreach(x, c)) return -1;
         }
+        x->rank_base = base;
         x->env.bound &= ~(1u << fe->level);
         x->env.changed[fe->level] = ++x->env.tick;
         return 0;
     }
+    if (soff) x->rank_base = base + x->fe_off[ix];   /* one iteration, kept a foreach */
     if (dvs_builder_foreach_begin(x->b, x->array_map[fe->array_id], fe->level)
             || add_body(x, fe->constraints_head, fe->n_constraints, fe->softs_head, fe->n_softs,
-                        fe->dists_head, fe->n_dists, 1)
+                        fe->dists_head, fe->n_dists, 1, soff)
             || asm_befores(x, fe->befores_head, fe->n_befores, 0))
         return -1;
     for (dvs_expr_t c = x->t->p->foreachs_head; c != EXPR_NULL; c = fe_at(x->t, c)->next)
         if (fe_at(x->t, c)->parent == f && assemble_foreach(x, c)) return -1;
+    x->rank_base = base;
     return dvs_builder_foreach_end(x->b);
 }
 
@@ -1568,15 +1742,21 @@ int dvs_tmpl_assemble(dvs_builder_t *b, const dvs_problem_t *p, const uint32_t *
     xp_t x;
     memset(&x, 0, sizeof x);
     int rc = -1;
-    if (!t || xp_init(&x, t, b) || collect_prios(&x)
-            || !(x.vdep = calloc(t->n_vars ? t->n_vars : 1, 1)))
+    if (!t || xp_init(&x, t, b) || !(x.vdep = calloc(t->n_vars ? t->n_vars : 1, 1)))
         goto out;
     x.mode = XP_ASSEMBLE;
     x.var_map = var_map;
     x.array_map = array_map;
     x.prio_base = prio_base;
     x.sa = sa;
-    *n_prios = x.n_prios;
+    if (p->flags & DVS_PROBLEM_F_SOFT_ITER) {
+        /* each soft instance a priority: its rank, after prio_base */
+        if (rank_init(&x) || x.n_ranks > UINT32_MAX - prio_base) goto out;
+        *n_prios = (uint32_t)x.n_ranks;
+    } else {
+        if (collect_prios(&x)) goto out;
+        *n_prios = x.n_prios;
+    }
     /* The loop level of each import through a DVS_PATH_LOOP element */
     for (dvs_expr_t r = p->n_imports ? p->imports_head : EXPR_NULL; r != EXPR_NULL;) {
         const ImportSpec *im = POOL_PTR(p, r);
@@ -1611,7 +1791,7 @@ int dvs_tmpl_assemble(dvs_builder_t *b, const dvs_problem_t *p, const uint32_t *
         r = a->next;
     }
     if (add_body(&x, p->constraints_head, p->n_constraints, p->softs_head, p->n_softs,
-                 p->dists_head, p->n_dists, 0)
+                 p->dists_head, p->n_dists, 0, rank_offs(&x, EXPR_NULL))
             || asm_befores(&x, p->befores_head, p->n_befores, 0))
         goto out;
     for (dvs_expr_t f = p->n_foreachs ? p->foreachs_head : EXPR_NULL; f != EXPR_NULL;

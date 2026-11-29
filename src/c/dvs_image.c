@@ -327,6 +327,8 @@ int dvs_problem_check_image(const void *img, size_t size, char *why, size_t whyl
     if (p->format_version != DVS_PROBLEM_FORMAT_VERSION)
         return _fail(why, whylen, "image format version %u, this library reads %u",
                      p->format_version, DVS_PROBLEM_FORMAT_VERSION);
+    if (p->flags & ~DVS_PROBLEM_F_ALL)
+        return _fail(why, whylen, "unknown header flags 0x%x", p->flags & ~DVS_PROBLEM_F_ALL);
     /* The runtime may allocate up to `capacity` in a copy of `size` bytes. */
     if (p->pool.overflow || p->pool.used > p->pool.capacity
             || p->pool.capacity > size - pool_at - sizeof(dvs_pool_t))

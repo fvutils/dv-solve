@@ -23,8 +23,9 @@ extern "C" {
 #endif
 
 /** The version of the problem image format. A runtime solves only images of
- *  its own version: dvs_handle_new() refuses any other. */
-#define DVS_PROBLEM_FORMAT_VERSION 7u
+ *  its own version: dvs_handle_new() refuses any other. 8 added the header
+ *  flag DVS_PROBLEM_F_SOFT_ITER (dvs_builder_set_soft_iter()). */
+#define DVS_PROBLEM_FORMAT_VERSION 8u
 
 /** DVS_PROBLEM_FORMAT_VERSION of the linked library. */
 DVS_API uint32_t dvs_problem_format_version(void);
@@ -588,6 +589,27 @@ DVS_API void dvs_builder_free_problem(dvs_builder_t *b, dvs_problem_t *p, size_t
  * elaboration. Applies to the problems finalized after the call.
  */
 DVS_API void dvs_builder_set_explicit(dvs_builder_t *b);
+
+/** dvs_builder_set_soft_iter() and DVS_PROBLEM_F_SOFT_ITER (image format 8,
+ *  text flag `soft-iter`). */
+#define DVS_HAS_SOFT_ITER 1
+
+/**
+ * Give each instance of a soft constraint in a foreach a priority of its own,
+ * in iteration order, as SystemVerilog does (IEEE 1800-2023 18.5.13.1). When a
+ * problem is expanded for the sizes of a call, its soft instances are ordered
+ * as the loops unrolled would list them: in a body (the top level, or one
+ * iteration of a foreach), its soft constraints and the foreachs nested in it
+ * by their priorities, a foreach at the place of its least preferred soft
+ * constraint (nested ones included), ties to the one added first; a foreach's
+ * iterations in index order, a later one preferred to every earlier one, each
+ * holding its body's instances. A producer that numbers its soft constraints in
+ * the order it adds them, foreach bodies included, so gets the order of the
+ * loops unrolled. Without the flag every instance of a soft constraint has its
+ * priority, and on a tie the earlier instance (a lower index) is preferred.
+ * Applies to the problems finalized after the call.
+ */
+DVS_API void dvs_builder_set_soft_iter(dvs_builder_t *b);
 
 /**
  * Check a finalized problem against what the runtime solves, so that a

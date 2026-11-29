@@ -2,7 +2,8 @@
  * element-local arrays solved one element at a time, for any size; the rest
  * instantiated per size and kept; index folding, out-of-range reads, random
  * indices, reductions, unique, dist and soft in a foreach, STATE arrays;
- * nothing written on a failure. Problems are EXPLICIT, as Verilator builds
+ * nothing written on a failure; soft constraints of foreachs in iteration
+ * order (DVS_PROBLEM_F_SOFT_ITER). Problems are EXPLICIT, as Verilator builds
  * them. */
 #include <stdio.h>
 #include <stdint.h>
@@ -589,6 +590,157 @@ static void check_compile_refuses(void) {
     dvs_builder_destroy(B);
 }
 
+/* ------------------------------------------------------------------ */
+/* Soft constraints in a foreach, in iteration order (soft-iter)        */
+/* ------------------------------------------------------------------ */
+
+/* Priorities as Verilator numbers them: the first added is the least
+ * preferred. */
+static uint32_t next_pri;
+static void soft(dvs_expr_t e) { dvs_builder_add_soft_constraint(B, e, next_pri--); }
+
+/* The value of a constant expression of the expansion (+ and * of constants). */
+static int const_value(const dvs_problem_t *p, dvs_expr_t r, int64_t *v) {
+    const uint32_t kind = *(const uint32_t *)POOL_PTR(p, r);
+    if (kind == EXPR_CONST) { *v = ((const ExprConst *)POOL_PTR(p, r))->value; return 0; }
+    if (kind != EXPR_BINARY) return -1;
+    const ExprBinary *b = POOL_PTR(p, r);
+    int64_t l, rr;
+    if (const_value(p, b->lhs, &l) || const_value(p, b->rhs, &rr)) return -1;
+    if (b->op == DVS_BIN_ADD) *v = l + rr;
+    else if (b->op == DVS_BIN_MUL) *v = l * rr;
+    else return -1;
+    return 0;
+}
+
+/* The constants of the expansion's soft constraints `x == C`, most preferred
+ * first, into out (at most cap); their count, or -1 (also on equal
+ * priorities). */
+static int soft_order(dvs_handle_t *h, int64_t *out, int cap) {
+    dvs_handle_t *e = dvs_tmpl_last_expansion(dvs_handle_tmpl(h));
+    if (!e) return -1;
+    const dvs_problem_t *p = dvs_handle_problem(e);
+    int n = 0;
+    uint32_t pri[64];
+    for (dvs_expr_t r = p->n_softs ? p->softs_head : EXPR_NULL; r != EXPR_NULL;) {
+        const SoftSpec *sp = POOL_PTR(p, r);
+        const ExprBinary *eq = POOL_PTR(p, sp->root);
+        if (n == cap || n == 64 || eq->kind != EXPR_BINARY || eq->op != DVS_BIN_EQ
+                || const_value(p, eq->rhs, &out[n]))
+            return -1;
+        pri[n++] = sp->priority;
+        r = sp->next;
+    }
+    for (int i = 1; i < n; i++)   /* by priority, ascending */
+        for (int j = i; j > 0 && pri[j] < pri[j - 1]; j--) {
+            uint32_t t = pri[j]; pri[j] = pri[j - 1]; pri[j - 1] = t;
+            int64_t u = out[j]; out[j] = out[j - 1]; out[j - 1] = u;
+        }
+    for (int i = 1; i < n; i++)
+        if (pri[i] == pri[i - 1]) return -1;
+    return n;
+}
+
+/* x == 250 (soft); foreach (a[i]) { soft x == 100 + i; foreach (b[j]) soft x
+ * == 10 * i + j; soft x == 200 + i; } soft x == 251: the expansion's soft
+ * instances, most preferred first, are those of the loops unrolled. */
+static void check_soft_iter_order(void) {
+    begin();
+    dvs_builder_set_soft_iter(B);
+    next_pri = 0xFFFFFFFFu;
+    dvs_builder_add_var(B, 0, 32, 1, INT32_MIN, INT32_MAX);
+    dvs_builder_add_array(B, 0, 8, 0, DVS_VAR_RAND);
+    dvs_builder_add_array(B, 1, 8, 0, DVS_VAR_RAND);
+    dvs_expr_t x = dvs_builder_expr_var(B, 0);
+    soft(bin(DVS_BIN_EQ, x, c32(250)));
+    dvs_builder_foreach_begin(B, 0, 0);
+    soft(bin(DVS_BIN_EQ, x, bin(DVS_BIN_ADD, idx(0), c32(100))));
+    dvs_builder_foreach_begin(B, 1, 1);
+    soft(bin(DVS_BIN_EQ, x, bin(DVS_BIN_ADD, bin(DVS_BIN_MUL, idx(0), c32(10)), idx(1))));
+    dvs_builder_foreach_end(B);
+    soft(bin(DVS_BIN_EQ, x, bin(DVS_BIN_ADD, idx(0), c32(200))));
+    dvs_builder_foreach_end(B);
+    soft(bin(DVS_BIN_EQ, x, c32(251)));
+    dvs_handle_t *h = finish();
+    CHECK(h != NULL, "soft-iter order: handle");
+    if (!h) return;
+    CHECK(dvs_handle_problem(h)->flags & DVS_PROBLEM_F_SOFT_ITER, "soft-iter order: flag set");
+    uint8_t a[3], b[2];
+    uint32_t n[2] = {3, 2};
+    int32_t xv = 0;
+    dvs_ref_t refs[1] = {{&xv, 32, 1, DVS_REF_SCALAR, 0}};
+    CHECK(randomize(h, refs, (uint8_t *[]){a, b}, n, 2, 1) == DVS_RANDOMIZE_OK,
+          "soft-iter order: solves");
+    CHECK(xv == 251, "soft-iter order: the last soft constraint wins");
+    int64_t got[32];
+    int ng = soft_order(h, got, 32);
+    /* unrolled, least preferred first */
+    int64_t want[32];
+    int nw = 0;
+    want[nw++] = 250;
+    for (int i = 0; i < 3; i++) {
+        want[nw++] = 100 + i;
+        for (int j = 0; j < 2; j++) want[nw++] = 10 * i + j;
+        want[nw++] = 200 + i;
+    }
+    want[nw++] = 251;
+    int ok = ng == nw;
+    for (int k = 0; ok && k < nw; k++) ok = got[k] == want[nw - 1 - k];
+    if (!ok)
+        for (int k = 0; k < ng; k++) fprintf(stderr, "  %d: %lld\n", k, (long long)got[k]);
+    CHECK(ok, "soft-iter order: instances as unrolled, later iterations preferred");
+    /* Another size: laid out again */
+    n[0] = 1;
+    n[1] = 3;
+    randomize(h, refs, (uint8_t *[]){a, b}, n, 2, 2);
+    ng = soft_order(h, got, 32);
+    static const int64_t want2[] = {251, 200, 2, 1, 0, 100, 250};
+    ok = ng == 7;
+    for (int k = 0; ok && k < 7; k++) ok = got[k] == want2[k];
+    CHECK(ok, "soft-iter order: sizes 1 and 3");
+    dvs_handle_free(h);
+}
+
+/* foreach (a[i]) { soft x == i; soft y == i; } with y != 1 and
+ * y == 0 -> x != 1, over 2 elements. Unrolled, soft x == 1 (iteration 1) is
+ * preferred to soft y == 0 (iteration 0): x == 1, y not 0 or 1. Without the
+ * flag every instance of a soft constraint has its priority, the earlier
+ * instance preferred: y == 0, then x == 0. */
+static void check_soft_iter_conflict(int flag) {
+    begin();
+    if (flag) dvs_builder_set_soft_iter(B);
+    next_pri = 0xFFFFFFFFu;
+    dvs_builder_add_var(B, 0, 32, 1, INT32_MIN, INT32_MAX);
+    dvs_builder_add_var(B, 1, 32, 1, INT32_MIN, INT32_MAX);
+    dvs_builder_add_array(B, 0, 8, 0, DVS_VAR_RAND);
+    dvs_expr_t x = dvs_builder_expr_var(B, 0), y = dvs_builder_expr_var(B, 1);
+    dvs_builder_add_constraint(B, bin(DVS_BIN_NEQ, y, c32(1)));
+    dvs_builder_add_constraint(B, bin(DVS_BIN_OR, bin(DVS_BIN_NEQ, y, c32(0)),
+                                      bin(DVS_BIN_NEQ, x, c32(1))));
+    dvs_builder_foreach_begin(B, 0, 0);
+    soft(bin(DVS_BIN_EQ, x, idx(0)));
+    soft(bin(DVS_BIN_EQ, y, idx(0)));
+    dvs_builder_foreach_end(B);
+    dvs_handle_t *h = finish();
+    CHECK(h != NULL, "soft-iter conflict: handle");
+    if (!h) return;
+    int ok = 1;
+    for (uint64_t seed = 1; seed <= 8; seed++) {
+        uint8_t a[2];
+        uint32_t n = 2;
+        int32_t v[2] = {0, 0};
+        dvs_ref_t refs[2] = {{&v[0], 32, 1, DVS_REF_SCALAR, 0}, {&v[1], 32, 1, DVS_REF_SCALAR, 0}};
+        if (randomize(h, refs, (uint8_t *[]){a}, &n, 1, seed) != DVS_RANDOMIZE_OK) ok = 0;
+        if (flag ? v[0] != 1 || v[1] == 0 || v[1] == 1 : v[0] != 0 || v[1] != 0) {
+            fprintf(stderr, "  seed %llu: x %d y %d\n", (unsigned long long)seed, v[0], v[1]);
+            ok = 0;
+        }
+    }
+    CHECK(ok, flag ? "soft-iter conflict: iteration 1's x == 1 wins over iteration 0's y == 0"
+                   : "soft-iter conflict: without the flag, the earlier instances win");
+    dvs_handle_free(h);
+}
+
 int main(void) {
     check_local();
     check_sorted();
@@ -604,6 +756,9 @@ int main(void) {
     check_nested();
     check_sizes();
     check_compile_refuses();
+    check_soft_iter_order();
+    check_soft_iter_conflict(0);
+    check_soft_iter_conflict(1);
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "OK", failures,
            failures == 1 ? "" : "s");
     return failures != 0;

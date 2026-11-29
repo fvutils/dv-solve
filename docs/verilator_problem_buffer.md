@@ -263,6 +263,15 @@ Implemented 2026-11-07 (format version 4; `src/c/dvs_parts.c`,
   so the stages are computed over the assembled problem when it is expanded,
   not mixed from parts numbered on their own. Stages (`VarSpec.order`,
   `ArraySpec.order`) are 16 bits.
+- **Soft constraints in a foreach in iteration order** (format version 8;
+  `DVS_PROBLEM_F_SOFT_ITER`, `dvs_builder_set_soft_iter`, `DVS_HAS_SOFT_ITER`).
+  With the header flag, the expansion gives each soft instance a priority of its
+  own: the instances in the order the loops unrolled list them, a later
+  iteration preferred (IEEE 1800-2023 18.5.13.1), the producer's priorities
+  placing the soft constraints and foreachs of each body. Assembly lays out a
+  foreach over a slot array the same way, with its length, and keeps the flag on
+  the assembled problem, whose expansion lays out the other foreachs. Without
+  the flag, every instance has its soft constraint's priority.
 - **Array exports and imports** (format version 7; dynamic arrays and queues of
   scalars; `DVS_HAS_ARRAY_IMPORTS` in `dvs_writer.h`). A constraint on another
   object's dynamic array reads an *import array*, bound to an *array export* of

@@ -248,6 +248,7 @@ static void test_scalars(int show) {
 static void test_arrays(int show) {
     dvs_builder_t *b = dvs_builder_create(0, NULL);
     dvs_builder_set_explicit(b);
+    dvs_builder_set_soft_iter(b);
     dvs_builder_set_n_slots(b, 2);
     dvs_builder_add_var(b, 0, 32, 1, INT32_MIN, INT32_MAX);
     dvs_builder_add_var(b, 1, 8, 0, 0, 255);
@@ -307,6 +308,9 @@ static void test_arrays(int show) {
     CHECK(p != NULL);
     const char *an[5] = { "q", "st", "hs", "ex", "im" };
     dvs_text_meta_t m = { .array_names = an, .n_array_names = 5 };
+    char *t = print(p, size, &m);
+    CHECK(t && !strncmp(t, "(dvs 1 (flags explicit soft-iter) (slots 2)\n", 44));
+    free(t);
     dvs_text_meta_t *m2 = roundtrip("arrays", p, size, &m, 1, show);
     CHECK(m2 && m2->n_array_names == 5 && !strcmp(m2->array_names[2], "hs"));
     dvs_text_meta_free(m2);
@@ -371,6 +375,7 @@ static void test_parse(void) {
         { "(dvs 1 (var x u8) (hard (== x 8'q1)))", "1:31: bad literal base" },
         { "(dvs 1 (var x u8) (hard (== x 1) @2:4))", "1:34: file 2 is not in" },
         { "(dvs 1 (array a u8) (hard (== a 1)))", "1:31: 'a' is an array" },
+        { "(dvs 1 (flags explicit soft-iterx))", "1:24: unknown flag" },
     };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
         why[0] = 0;

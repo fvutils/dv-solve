@@ -302,6 +302,9 @@ int main(int argc, char **argv) {
         size_t got = fread(buf, 1, (size_t)sz, f);
         fclose(f);
         if (got != (size_t)sz) { n_fail++; free(buf); continue; }
+        /* A format-7 image (the corpus was captured then) is a format-8 one:
+         * 8 only added the header flag DVS_PROBLEM_F_SOFT_ITER. */
+        if (sz >= 8 && ((uint32_t *)buf)[1] == 7) ((uint32_t *)buf)[1] = DVS_PROBLEM_FORMAT_VERSION;
         const dvs_problem_t *p = (const dvs_problem_t *)buf;
         size_t size = (size_t)sz;
         int fail = 0;

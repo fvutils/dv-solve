@@ -903,6 +903,52 @@ static void check_array_imports(void) {
     dvs_handle_free(C10);
 }
 
+/* A foreach over a slot array with soft x == i + 1, and with a nested
+ * foreach over an array b of two, soft x == 10 * (i + 1) + j, and x > 25,
+ * when `nested`: with DVS_PROBLEM_F_SOFT_ITER, a later element's instance is
+ * preferred (x == 3, or 31 nested). (Without the flag the instances tie, and
+ * the order of a tie is not defined.) */
+static void check_slot_soft_iter(int nested) {
+    dvs_handle_t *L = leaf(100);
+    begin(1);
+    dvs_builder_set_soft_iter(B);
+    dvs_builder_add_slot_array(B, 0, 0);
+    dvs_builder_add_array(B, 1, 8, 0, DVS_VAR_RAND);
+    var8(0, DVS_VAR_RAND);
+    if (nested) hard(bin(DVS_BIN_GT, var(0), c8(25)));
+    dvs_builder_foreach_begin(B, 0, 0);
+    dvs_expr_t li = dvs_builder_expr_extract(B, dvs_builder_expr_loop_index(B, 0), 7, 0);
+    soft(bin(DVS_BIN_EQ, var(0), bin(DVS_BIN_ADD, li, c8(1))), 9);
+    if (nested) {
+        dvs_builder_foreach_begin(B, 1, 1);
+        dvs_expr_t lj = dvs_builder_expr_extract(B, dvs_builder_expr_loop_index(B, 1), 7, 0);
+        soft(bin(DVS_BIN_EQ, var(0),
+                 bin(DVS_BIN_ADD, bin(DVS_BIN_MUL, bin(DVS_BIN_ADD, li, c8(1)), c8(10)), lj)),
+             8);
+        dvs_builder_foreach_end(B);
+    }
+    dvs_builder_foreach_end(B);
+    dvs_handle_t *R = finish();
+    uint8_t x = 0, v = 0, b[2];
+    dvs_ref_t refs[] = {r8(&x)}, lrefs[] = {r8(&v)};
+    dvs_part_t l = {L, lrefs, NULL, NULL};
+    dvs_slot_t se[3] = {slot(DVS_SLOT_ACTIVE, &l), slot(DVS_SLOT_ACTIVE, &l),
+                        slot(DVS_SLOT_ACTIVE, &l)};
+    dvs_array_ref_t sarr[] = {{NULL, 3, 0}, {b, 2, 0}};
+    dvs_slot_t ss[] = {slots_of(3, se)};
+    dvs_part_t root = {R, refs, sarr, ss};
+    int ok = R && L;
+    for (uint64_t seed = 1; ok && seed <= 4; seed++) {
+        ok = dvs_randomize_parts(&root, seed) == DVS_RANDOMIZE_OK
+             && x == (nested ? 31 : 3);
+        if (!ok) fprintf(stderr, "  seed %llu: x %u\n", (unsigned long long)seed, x);
+    }
+    CHECK(ok, nested ? "slot soft-iter: nested foreach, the last element's instances win"
+                     : "slot soft-iter: the last element's soft wins");
+    dvs_handle_free(R);
+    dvs_handle_free(L);
+}
+
 int main(void) {
     check_tree();
     check_cycle();
@@ -913,6 +959,8 @@ int main(void) {
     check_plain_and_image();
     check_slot_arrays();
     check_array_imports();
+    check_slot_soft_iter(0);
+    check_slot_soft_iter(1);
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "OK", failures,
            failures == 1 ? "" : "s");
     return failures != 0;
