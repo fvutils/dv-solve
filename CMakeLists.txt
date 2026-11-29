@@ -657,6 +657,11 @@ target_link_libraries(test_text PRIVATE dv_solve)
 target_include_directories(test_text PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
 add_test(NAME test_text COMMAND test_text)
 
+add_executable(test_signed_slice tests/c/test_signed_slice.c)
+target_link_libraries(test_signed_slice PRIVATE dv_solve)
+target_include_directories(test_signed_slice PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
+add_test(NAME test_signed_slice COMMAND test_signed_slice)
+
 # The text form over a corpus of captured images (*.bin): set DVS_TEXT_CORPUS
 # to the directory to make it a test.
 add_executable(test_text_corpus tests/c/test_text_corpus.c)

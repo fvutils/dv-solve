@@ -3452,21 +3452,36 @@ static PropResult _fire_bit_slice_64(Propagator *self, dvs_ctx_t *ctx) {
      * pattern is then its value. lo = 0 is the unsigned view of a, as
      * `size() == n` compiles: without it a 32-bit size was drawn over
      * [0, 2^31) and each conflict excluded one value. The explainer cites
-     * the other side's bounds (and a >= 0 for a signed a). */
+     * the other side's bounds (and a >= 0 for a signed a).
+     *
+     * A negative a is its pattern too, less 2^w: monotone over either sign.
+     * So the bounds pass forward while a keeps to one sign, and backward
+     * while r keeps to one value of its top bit, a's sign bit, whatever a's
+     * bounds. Without that, `int'(x) <= 50` over a signed x, as a signed
+     * sum read unsigned compiles (`q.sum() with (item + item.index) <= 50`
+     * over `int q[]`), drew x over its whole range until a bisection or
+     * the timeout found [0, 50]. */
     {
         const Variable *av = &ctx->vars[aid];
-        const int a_ok = (av->flags & VAR_SIGNED) ? alo >= 0 && av->width < 64
-                                                  : (uint64_t)alo <= (uint64_t)ahi;
-        if (a_ok && av->width == (uint32_t)bself->hi_bit + 1 && av->width <= 64
-                && !(ctx->vars[rid].flags & VAR_SIGNED) && rid != aid) {
+        const int sg = (av->flags & VAR_SIGNED) != 0;
+        if ((!sg || av->width < 64) && av->width == (uint32_t)bself->hi_bit + 1
+                && av->width <= 64 && !(ctx->vars[rid].flags & VAR_SIGNED) && rid != aid) {
             uint32_t lo = bself->lo_bit;
-            if ((r = ctx_tighten_lb64(ctx, rid, (int64_t)((uint64_t)alo >> lo))) != PROP_OK) return r;
-            if ((r = ctx_tighten_ub64(ctx, rid, (int64_t)((uint64_t)ahi >> lo))) != PROP_OK) return r;
+            const uint64_t m = sg ? ((uint64_t)1 << av->width) - 1 : ~(uint64_t)0;
+            const int a_ok = sg ? alo >= 0 || ahi < 0 : (uint64_t)alo <= (uint64_t)ahi;
+            if (a_ok) {
+                if ((r = ctx_tighten_lb64(ctx, rid, (int64_t)(((uint64_t)alo & m) >> lo))) != PROP_OK) return r;
+                if ((r = ctx_tighten_ub64(ctx, rid, (int64_t)(((uint64_t)ahi & m) >> lo))) != PROP_OK) return r;
+            }
             uint64_t rl = (uint64_t)var_lo64(ctx, &ctx->vars[rid]);
             uint64_t rh = (uint64_t)var_hi64(ctx, &ctx->vars[rid]);
-            if (rl <= rh) {
-                if ((r = ctx_tighten_lb64(ctx, aid, (int64_t)(rl << lo))) != PROP_OK) return r;
-                uint64_t ah = (rh << lo) | (((uint64_t)1 << lo) - 1);
+            uint64_t al = rl << lo, ah = (rh << lo) | (((uint64_t)1 << lo) - 1);
+            /* A signed a: the patterns of one sign, as values */
+            const uint64_t half = sg ? (uint64_t)1 << (av->width - 1) : 0;
+            const int one_sign = !sg || ah < half || al >= half;
+            if (sg && al >= half) { al -= 2 * half; ah -= 2 * half; }
+            if (rl <= rh && (sg ? one_sign : a_ok)) {
+                if ((r = ctx_tighten_lb64(ctx, aid, (int64_t)al)) != PROP_OK) return r;
                 if ((r = ctx_tighten_ub64(ctx, aid, (int64_t)ah)) != PROP_OK) return r;
                 alo = var_lo64(ctx, av);
                 ahi = var_hi64(ctx, av);

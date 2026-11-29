@@ -574,9 +574,18 @@ int explain_bit_slice(Propagator *self, dvs_ctx_t *ctx,
     uint32_t src = (var_id == rid) ? aid : rid;
     out->lits[out->n_lits++] = _mk_lb(src, var_lo64(ctx, &ctx->vars[src]));
     out->lits[out->n_lits++] = _mk_ub(src, var_hi64(ctx, &ctx->vars[src]));
-    /* A signed a narrowed from r: the monotone rule holds while a >= 0. */
-    if (var_id == aid && (ctx->vars[aid].flags & VAR_SIGNED))
-        out->lits[out->n_lits++] = _mk_lb(aid, 0);
+    /* A signed a narrowed from r: the monotone rule holds while a >= 0, or
+     * while r's bounds keep a's sign bit, r's top bit, to one value. */
+    if (var_id == aid && (ctx->vars[aid].flags & VAR_SIGNED)) {
+        const BitSlice_64_t *bs = (const BitSlice_64_t *)self;   /* as BitSlice_32_t */
+        const uint32_t w = ctx->vars[aid].width;
+        const uint64_t rl = (uint64_t)var_lo64(ctx, &ctx->vars[rid]);
+        const uint64_t rh = (uint64_t)var_hi64(ctx, &ctx->vars[rid]);
+        const uint32_t top = (uint32_t)(bs->hi_bit - bs->lo_bit);
+        const int one_sign = bs->hi_bit + 1u == w && w < 64 && rl <= rh
+                             && (rl >> top) == (rh >> top);
+        if (!one_sign) out->lits[out->n_lits++] = _mk_lb(aid, 0);
+    }
     (void)is_lb; (void)new_bound;
     return 0;
 }
