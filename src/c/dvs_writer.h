@@ -616,6 +616,112 @@ DVS_API void dvs_builder_set_explicit(dvs_builder_t *b);
  */
 DVS_API int dvs_problem_validate(const dvs_problem_t *p, char *why, size_t whylen);
 
+/* ------------------------------------------------------------------ */
+/* The text form of a problem (docs/text_form.md)                      */
+/*                                                                     */
+/* A problem image printed as S-expressions, and parsed back into an   */
+/* image through the builder. A compiler can embed the text in the     */
+/* code it generates instead of the image's bytes; the runtime parses  */
+/* it once. The text also carries what the image does not hold: the    */
+/* names of the variables and arrays, a file table, and a location and */
+/* source string per constraint.                                       */
+/*                                                                     */
+/* For an image p that passes dvs_problem_validate():                  */
+/* print(parse(print(p))) == print(p), and the parsed image passes it  */
+/* too. The parsed image holds the same records and expressions,       */
+/* sharing included; it is byte for byte p when p was built in the     */
+/* order the text lists it and has no node that nothing reaches        */
+/* (docs/text_form.md).                                                */
+/* ------------------------------------------------------------------ */
+
+/** The version of the text grammar: the N of the leading "(dvs N". */
+#define DVS_TEXT_VERSION 1u
+
+/** What the text says about one hard or soft constraint. */
+typedef struct {
+    dvs_expr_t  spec;          /* the constraint, as dvs_builder_add_constraint()
+                                * or dvs_builder_add_soft_constraint() returned
+                                * it (its offset in the image)                 */
+    uint32_t    constraint_id; /* parsed: the image's constraint id; printing
+                                * reads it from the image, not from here       */
+    uint8_t     soft;          /* parsed: 1 for a soft constraint; printing
+                                * ignores it                                   */
+    uint8_t     _pad[3];
+    uint32_t    file;          /* its file, an index into dvs_text_meta_t.files:
+                                * 0 is the site's own                          */
+    uint32_t    line;          /* its line; 0: no location                     */
+    const char *source;        /* its source text; NULL: none                  */
+} dvs_text_cons_t;
+
+/** What the text holds besides the image. Any member may be empty (count
+ *  0, pointer NULL). */
+typedef struct {
+    const char *const     *var_names;   /* by variable id; a NULL or empty name,
+                                         * or an id past n_var_names, prints as
+                                         * v<id>                                */
+    uint32_t               n_var_names;
+    uint32_t               n_array_names;
+    const char *const     *array_names; /* by array id; a missing one is a<id>  */
+    const char *const     *files;       /* the site's files, its own first      */
+    uint32_t               n_files;
+    uint32_t               line;        /* the site's line; 0: none             */
+    const dvs_text_cons_t *cons;        /* printing: any order, looked up by
+                                         * spec. Parsed: in text order, which
+                                         * is the order they were added        */
+    uint32_t               n_cons;
+    uint32_t               _pad;
+} dvs_text_meta_t;
+
+/**
+ * Print problem `p` (`size` bytes, as dvs_builder_finalize() returned it; it
+ * need not be aligned) as text, with the names, files and locations of
+ * `meta` (NULL: none).
+ *
+ * A name is printed as given when it is a simple SystemVerilog identifier;
+ * any other (an escaped identifier, a hierarchical name) is printed between
+ * bars, |a.b[0]|. A name that repeats an earlier variable's or array's is
+ * printed with a suffix that makes it unique.
+ *
+ * @param buf, cap  Where to write the text and a terminating NUL, at most
+ *                  `cap` bytes. With `cap` 0 (`buf` may then be NULL)
+ *                  nothing is written. The text is whole when *len < cap.
+ * @param len       If not NULL, receives the length of the whole text (not
+ *                  counting the NUL), whatever `cap` is: call with `cap` 0
+ *                  to size the buffer.
+ * @param why       If not NULL, receives the reason for a failure.
+ * @return 0, or -1 if the image is not well formed (the checks of
+ *         dvs_problem_validate() that make it safe to read), a location
+ *         names a file past meta->n_files, or memory runs out.
+ */
+DVS_API int dvs_problem_write_text(const dvs_problem_t *p, size_t size,
+                                   const dvs_text_meta_t *meta, char *buf, size_t cap,
+                                   size_t *len, char *why, size_t whylen);
+
+/**
+ * Parse the text form into a problem, built with builder `b`: the builder is
+ * reset first. The problem is not validated: call dvs_problem_validate().
+ *
+ * @param text, len  The text; it need not be NUL-terminated.
+ * @param size       If not NULL, receives the problem's size in bytes.
+ * @param meta       If not NULL, receives the names, files and locations of
+ *                   the text in one allocation, which dvs_text_meta_free()
+ *                   frees (it does not depend on the builder or the problem):
+ *                   var_names by variable id, array_names by array id, and
+ *                   cons for every hard and soft constraint, in text order.
+ *                   Set to NULL on failure.
+ * @param why        If not NULL, receives the reason for a failure, as
+ *                   "LINE:COL: message".
+ * @return  The problem, freed with dvs_builder_free_problem(b, p, size); or
+ *          NULL if the text does not parse, the builder refuses part of it,
+ *          or memory runs out.
+ */
+DVS_API dvs_problem_t *dvs_problem_parse_text(dvs_builder_t *b, const char *text, size_t len,
+                                              size_t *size, dvs_text_meta_t **meta,
+                                              char *why, size_t whylen);
+
+/** Free metadata returned by dvs_problem_parse_text(). NULL is a no-op. */
+DVS_API void dvs_text_meta_free(dvs_text_meta_t *meta);
+
 #ifdef __cplusplus
 }
 #endif

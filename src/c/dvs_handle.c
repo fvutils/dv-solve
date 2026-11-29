@@ -316,6 +316,15 @@ uint32_t dvs_handle_n_vars(const dvs_handle_t *h) {
     return h ? h->n_vars : 0;
 }
 
+int dvs_handle_var(const dvs_handle_t *h, uint32_t var_id, uint32_t *width,
+                   uint8_t *is_signed, uint8_t *kind) {
+    if (!h || var_id >= h->n_vars || !h->declared[var_id]) return -1;
+    if (width) *width = h->width[var_id];
+    if (is_signed) *is_signed = h->sgn[var_id];
+    if (kind) *kind = h->kind[var_id];
+    return 0;
+}
+
 int dvs_handle_set_engine(dvs_handle_t *h, int engine) {
     if (!h || h->ctx || h->called) return -1;
     if (engine != DVS_ENGINE_AUTO && engine != DVS_ENGINE_CDCL

@@ -85,6 +85,11 @@ BOUNDED = {
     ("dvs_narrow", "seg_of"): "depth cap NW_MAX_DEPTH",
     ("dvs_narrow", "selfseg"): "depth cap NW_MAX_DEPTH",
     ("dvs_image", "rw"): "depth cap NW_MAX_DEPTH (dvs_narrow.c)",
+    # The text form (dvs_text.c): in the writer too, which has no stack guard
+    ("dvs_text", "_wexpr"): "depth cap DVS_SV_MAX_DEPTH (what validate allows)",
+    ("dvs_text", "_pexpr"): "depth cap DVS_SV_MAX_DEPTH (what validate allows)",
+    ("dvs_text", "_wbody"): "depth cap DVS_MAX_LOOP_LEVELS + 1",
+    ("dvs_text", "_pitem"): "depth cap DVS_MAX_LOOP_LEVELS",
     ("dvs_image", "truth"): "depth cap NW_MAX_DEPTH (dvs_narrow.c)",
     ("dvs_image", "seg_of"): "depth cap NW_MAX_DEPTH (dvs_narrow.c)",
     ("dvs_image", "selfseg"): "depth cap NW_MAX_DEPTH (dvs_narrow.c)",

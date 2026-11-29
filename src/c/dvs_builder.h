@@ -218,6 +218,12 @@ dvs_expr_t dvs_builder_add_source(dvs_builder_t *b,
                            uint32_t n_vars, const uint32_t *var_ids);
 
 
+/** Set the constraint id of `spec`, a ConstraintSpec (`soft` 0) or SoftSpec
+ *  (`soft` 1) this builder added: the id dvs_builder_add_constraint() leaves
+ *  0. The text parser (dvs_text.c) restores it with this. */
+void dvs_builder_set_constraint_id(dvs_builder_t *b, dvs_expr_t spec, int soft,
+                                   uint32_t id);
+
 /* ------------------------------------------------------------------ */
 /* Query                                                               */
 /* ------------------------------------------------------------------ */

@@ -267,6 +267,7 @@ set(DVS_SOURCES
     src/c/dvs_image.c
     src/c/dvs_parts.c
     src/c/dvs_tmpl.c
+    src/c/dvs_text.c
 )
 
 # The CaDiCaL backend translation unit (pure C over the ccadical.h C API) is
@@ -404,7 +405,8 @@ function(dvs_api_symbols out)
 endfunction()
 
 # The writer builds problem images. It needs only libc: no solver, no threads.
-add_library(dv_solve_writer STATIC src/c/dvs_builder.c src/c/dvs_image.c)
+add_library(dv_solve_writer STATIC src/c/dvs_builder.c src/c/dvs_image.c
+    src/c/dvs_text.c)
 set_target_properties(dv_solve_writer PROPERTIES
     C_VISIBILITY_PRESET hidden EXPORT_NAME writer)
 target_compile_definitions(dv_solve_writer PUBLIC DVS_STATIC)
@@ -431,10 +433,19 @@ if(NOT MSVC AND NOT APPLE)
     dvs_api_symbols(dv_solve_writer.syms dvs_writer.h)
     set(_dvs_localize ${CMAKE_COMMAND} -DNM=${CMAKE_NM} -DOBJCOPY=${CMAKE_OBJCOPY})
     set(_dvs_localize_script ${CMAKE_CURRENT_SOURCE_DIR}/cmake/dvs_localize.cmake)
+    # Its objects call each other (the text parser calls the builder), so they
+    # are merged into one relocatable object first, as the runtime's are, and
+    # the archive is remade from that.
+    set(_dvs_writer_merged ${CMAKE_CURRENT_BINARY_DIR}/dv_solve_writer_merged.o)
     add_custom_command(TARGET dv_solve_writer POST_BUILD
-        COMMAND ${_dvs_localize} -DIN=$<TARGET_FILE:dv_solve_writer>
+        COMMAND ${CMAKE_LINKER} -r --whole-archive $<TARGET_FILE:dv_solve_writer>
+                --no-whole-archive -o ${_dvs_writer_merged}
+        COMMAND ${_dvs_localize} -DIN=${_dvs_writer_merged}
                 -DKEEP_FILE=${CMAKE_CURRENT_BINARY_DIR}/dv_solve_writer.syms
                 -P ${_dvs_localize_script}
+        COMMAND ${CMAKE_COMMAND} -E remove $<TARGET_FILE:dv_solve_writer>
+        COMMAND ${CMAKE_AR} qc $<TARGET_FILE:dv_solve_writer> ${_dvs_writer_merged}
+        COMMAND ${CMAKE_RANLIB} $<TARGET_FILE:dv_solve_writer>
         VERBATIM)
 
     add_library(dv_solve_rt_objs OBJECT ${DVS_SOURCES})
@@ -640,6 +651,21 @@ add_executable(test_image tests/c/test_image.c)
 target_link_libraries(test_image PRIVATE dv_solve)
 target_include_directories(test_image PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
 add_test(NAME test_image COMMAND test_image)
+
+add_executable(test_text tests/c/test_text.c)
+target_link_libraries(test_text PRIVATE dv_solve)
+target_include_directories(test_text PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
+add_test(NAME test_text COMMAND test_text)
+
+# The text form over a corpus of captured images (*.bin): set DVS_TEXT_CORPUS
+# to the directory to make it a test.
+add_executable(test_text_corpus tests/c/test_text_corpus.c)
+target_link_libraries(test_text_corpus PRIVATE dv_solve)
+target_include_directories(test_text_corpus PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
+set(DVS_TEXT_CORPUS "" CACHE PATH "Directory of problem images for test_text_corpus")
+if(DVS_TEXT_CORPUS)
+    add_test(NAME test_text_corpus COMMAND test_text_corpus ${DVS_TEXT_CORPUS} --solve 200)
+endif()
 
 # Installs into the build tree and builds tests/pkgconfig against it with only
 # the pkg-config flags, as an embedding program would (static runtime included).

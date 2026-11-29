@@ -456,6 +456,121 @@ still fail where the solve's own stack is smaller than that nesting needs.
 {c:macro}`DVS_PROBLEM_FORMAT_VERSION` of the linked library.
 ```
 
+### Text form
+
+A problem can be printed as text and parsed back into a problem image. The
+text is S-expressions (the grammar is in `docs/text_form.md`), and carries what
+the image does not hold: the names of the variables and arrays, a file table,
+and a location and source string per constraint. A compiler can embed the text
+in the code it generates instead of the image's bytes, and the runtime parses
+it once. Both the writer library and the runtime have the printer and the
+parser.
+
+For a problem `p` that passes {c:func}`dvs_problem_validate`, printing the
+parse of `p`'s text gives the same text, and the parsed problem passes it too. The parsed problem holds the same records and expressions, sharing
+included, but its pool need not be in the same order, and it leaves out nodes
+no record reaches: it is byte for byte `p` when `p` was built in the order its
+text lists it, with no such nodes.
+
+```{c:macro} DVS_TEXT_VERSION
+The version of the text grammar, the `N` of the leading `(dvs N`.
+```
+
+````{c:struct} dvs_text_cons_t
+What the text says about one hard or soft constraint.
+
+```{c:member} dvs_expr_t spec
+The constraint, as {c:func}`dvs_builder_add_constraint` or
+{c:func}`dvs_builder_add_soft_constraint` returned it.
+```
+
+```{c:member} uint32_t constraint_id
+Parsed: the constraint's id in the image. Printing reads it from the image.
+```
+
+```{c:member} uint8_t soft
+Parsed: 1 for a soft constraint. Printing ignores it.
+```
+
+```{c:member} uint32_t file
+Its file, an index into `files` of {c:struct}`dvs_text_meta_t`; 0 is the
+site's own.
+```
+
+```{c:member} uint32_t line
+Its line; 0 for no location.
+```
+
+```{c:member} const char *source
+Its source text, or `NULL`.
+```
+````
+
+````{c:struct} dvs_text_meta_t
+The names, files and locations of a text. Any member may be empty (a count of
+0 and a `NULL` pointer).
+
+```{c:member} const char *const *var_names
+Names by variable id, `n_var_names` of them. A `NULL` or empty name, or an id
+past the table, prints as `v<id>`.
+```
+
+```{c:member} const char *const *array_names
+Names by array id, `n_array_names` of them; a missing one prints as `a<id>`.
+```
+
+```{c:member} const char *const *files
+The site's files, `n_files` of them, its own first.
+```
+
+```{c:member} uint32_t line
+The site's line; 0 for none.
+```
+
+```{c:member} const dvs_text_cons_t *cons
+`n_cons` constraints. Printing looks them up by `spec`, in any order; a parse
+lists every hard and soft constraint, in the order of the text, which is the
+order they were added.
+```
+````
+
+```{c:function} int dvs_problem_write_text(const dvs_problem_t *p, size_t size, const dvs_text_meta_t *meta, char *buf, size_t cap, size_t *len, char *why, size_t whylen)
+Print problem `p`, of `size` bytes, as text, with the names, files and
+locations of `meta` (`NULL`: none). `p` need not be aligned. A name that is a
+simple SystemVerilog identifier is printed as given; any other, an escaped
+identifier included, between bars (`|a.b[0]|`). A name that repeats an
+earlier one gets a suffix that makes it unique.
+
+:param buf: Where to write the text and a terminating NUL, at most `cap`
+  bytes; nothing is written when `cap` is 0. The text is whole when
+  `*len < cap`.
+:param len: If not `NULL`, receives the length of the whole text, whatever
+  `cap` is: call with `cap` 0 to size the buffer.
+:param why: If not `NULL`, receives the reason for a failure.
+:returns: 0, or -1 if the image is not well formed, a location names a file
+  past `meta->n_files`, or memory runs out.
+```
+
+```{c:function} dvs_problem_t *dvs_problem_parse_text(dvs_builder_t *b, const char *text, size_t len, size_t *size, dvs_text_meta_t **meta, char *why, size_t whylen)
+Parse the text into a problem, built with builder `b`, which is reset first.
+The problem is not validated: call {c:func}`dvs_problem_validate`.
+
+:param text: The text, `len` bytes; it need not be NUL-terminated.
+:param size: If not `NULL`, receives the problem's size in bytes.
+:param meta: If not `NULL`, receives the text's names (by id), files and
+  constraints in one allocation, which {c:func}`dvs_text_meta_free` frees. It
+  does not depend on the builder or the problem. `NULL` on failure.
+:param why: If not `NULL`, receives the reason for a failure, as
+  `LINE:COL: message`.
+:returns: The problem, freed with {c:func}`dvs_builder_free_problem`, or
+  `NULL` if the text does not parse, the builder refuses part of it, or memory
+  runs out.
+```
+
+```{c:function} void dvs_text_meta_free(dvs_text_meta_t *meta)
+Free metadata returned by {c:func}`dvs_problem_parse_text`. `NULL` is a no-op.
+```
+
 ### Parts
 
 A part is the problem of one class in a `randomize()` over several objects
@@ -1088,6 +1203,14 @@ Release a handle and its compiled context. `NULL` is ignored.
 ```{c:function} uint32_t dvs_handle_n_vars(const dvs_handle_t *h)
 The number of entries {c:func}`dvs_randomize` reads from `refs`: one past the
 highest variable id the problem declares.
+```
+
+```{c:function} int dvs_handle_var(const dvs_handle_t *h, uint32_t var_id, uint32_t *width, uint8_t *is_signed, uint8_t *kind)
+Variable `var_id` of the problem as declared: its width, signedness and kind
+(`dvs_var_kind_t`). A program that has the problem only as text
+({c:func}`dvs_problem_parse_text`) learns from it how to lay out the refs.
+Any output may be `NULL`. Returns 0, or -1 if `h` is `NULL` or the problem
+declares no variable `var_id`. `DVS_HAS_HANDLE_VAR` is defined when it exists.
 ```
 
 ```{c:function} int dvs_handle_set_engine(dvs_handle_t *h, int engine)

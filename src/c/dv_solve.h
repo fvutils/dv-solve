@@ -482,6 +482,21 @@ DVS_API void dvs_handle_free(dvs_handle_t *h);
  *  by dvs_randomize_arrays() alone. */
 DVS_API uint32_t dvs_handle_n_vars(const dvs_handle_t *h);
 
+/** dv_solve.h has dvs_handle_var(). */
+#define DVS_HAS_HANDLE_VAR 1
+
+/**
+ * Variable `var_id` of the problem of `h`, as it was declared: its width,
+ * signedness and kind (dvs_var_kind_t, dvs_writer.h). A program that has the
+ * problem only as text (dvs_problem_parse_text) learns from it how to lay
+ * out the refs. Any output may be NULL.
+ *
+ * @return  0; -1 if `h` is NULL or the problem declares no variable
+ *          `var_id` (the outputs are then not written).
+ */
+DVS_API int dvs_handle_var(const dvs_handle_t *h, uint32_t var_id, uint32_t *width,
+                           uint8_t *is_signed, uint8_t *kind);
+
 /**
  * Choose the engine before the first dvs_randomize(): the handle's context
  * gets it (dvs_solver_set_engine, which describes AUTO, the default). A

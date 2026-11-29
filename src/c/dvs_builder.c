@@ -1052,6 +1052,14 @@ dvs_expr_t dvs_builder_add_constraint(dvs_builder_t *b, dvs_expr_t root) {
     return ref;
 }
 
+void dvs_builder_set_constraint_id(dvs_builder_t *b, dvs_expr_t spec, int soft,
+                                   uint32_t id) {
+    void *s = dvs_builder_ref_ptr(b, spec);
+    if (!s) return;
+    if (soft) ((SoftSpec *)s)->constraint_id = id;
+    else ((ConstraintSpec *)s)->constraint_id = id;
+}
+
 dvs_expr_t dvs_builder_add_source(dvs_builder_t *b,
                            uint32_t n_vars, const uint32_t *var_ids) {
     uint32_t total = (uint32_t)sizeof(SourceSpec) +
