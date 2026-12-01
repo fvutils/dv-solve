@@ -378,6 +378,14 @@ The SMT front end's Verilator-mode logic falls into three kinds:
 
 ## Stages
 
+Status, 2026-11-29: V3 is done in the Verilator Labs fork (`--solver-dvs`,
+`V3SolverDvs*.cpp` and `include/verilated_solver_dvs.cpp` on the `dvs-integ`
+branch), as a compiled-in path rather than an emitter behind the pipe: there is
+no fallback to the pipe, and constructs the emitter does not cover are
+compile-time `Unsupported` errors. The problems are emitted in the text form
+(`dvs_problem_parse_text`). The SMT-LIB2 pipe stays the path for upstream
+Verilator.
+
 - **V2 (benchmark first, no Verilator change):** extend the session capture with:
   - the site id;
   - which declared names are state;

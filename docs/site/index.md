@@ -17,7 +17,7 @@ rather than guessing.
 |---|---|---|
 | Building constraint problems from Python | the Python API (`dv_solve`) | {doc}`getting-started/quickstart-python` |
 | Running SMT-LIB2 files, or plugging a solver into a tool that speaks SMT-LIB2 | the `dv-solve-smt2` executable | {doc}`getting-started/quickstart-smt2` |
-| Randomizing SystemVerilog classes in Verilator | `dv-solve-smt2` as Verilator's constraint solver | {doc}`getting-started/quickstart-verilator` |
+| Randomizing SystemVerilog classes in Verilator | dv-solve compiled into Verilator Labs (`--solver-dvs`), or `dv-solve-smt2` as any Verilator's constraint solver | {doc}`guides/verilator`, {doc}`getting-started/quickstart-verilator` |
 | Randomizing from SystemVerilog through DPI, on any simulator | the `dvs_dpi_pkg` SystemVerilog package and `libdv_solve_dpi` | {doc}`guides/systemverilog-dpi` |
 | Embedding the solver in a C or C++ program | the C library, `libdv_solve` | {doc}`reference/c-api` |
 

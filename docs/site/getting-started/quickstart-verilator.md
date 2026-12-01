@@ -5,6 +5,11 @@ SystemVerilog `randomize()` call by running an external SMT solver, named by
 the `VERILATOR_SOLVER` environment variable (z3 by default, or Bitwuzla in
 some binary builds). `dv-solve-smt2` can take its place.
 
+This quick start uses that SMT-LIB2 pipe, which works with any Verilator 5.x.
+[Verilator Labs](https://github.com/edapack/verilator-labs-bin) builds dv-solve
+into Verilator instead (`--solver-dvs`, the default there on Linux), with no
+solver process; see {doc}`../guides/verilator`.
+
 You need Verilator 5.054 or later and dv-solve 0.5.0 or later.
 `pip install 'dv-solve>=0.5.0'` puts `dv-solve-smt2` on `PATH` (see
 {doc}`install`).

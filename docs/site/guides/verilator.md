@@ -1,10 +1,26 @@
 # Using dv-solve with Verilator
 
-Verilator 5.x hands every `randomize()` call to an external SMT-LIB2 solver
-process. This guide covers how to make that solver dv-solve, what to pass at
-run time, how to confirm dv-solve is the one answering, and how to capture a
-testcase when something goes wrong. For a first run, see
-{doc}`../getting-started/quickstart-verilator`.
+There are two ways to use dv-solve with Verilator. They are different code
+paths, so say which one you used when you report a problem or a measurement.
+
+- **Compiled in (Verilator Labs, `--solver-dvs`).** The
+  [Verilator Labs](https://github.com/edapack/verilator-labs-bin) build
+  translates each class's constraints to dv-solve problems at verilation time
+  and links dv-solve's runtime into the model. `randomize()` calls dv-solve
+  in-process: there is no solver process, no SMT-LIB2 and no
+  `VERILATOR_SOLVER`. In Labs builds that ship dv-solve (Linux) it is the
+  default back-end; `--solver-smt` switches a build back to the SMT path.
+  `+verilator+solver+file+<file>` logs each solve. See the Labs release notes
+  for what is supported.
+- **Over the SMT-LIB2 pipe (any Verilator 5.x, this page).** Upstream
+  Verilator hands every `randomize()` call to an external SMT-LIB2 solver
+  process, and `dv-solve-smt2` can be that process. Nothing in Verilator is
+  rebuilt.
+
+The rest of this page covers the SMT-LIB2 pipe: how to make the solver
+dv-solve, what to pass at run time, how to confirm dv-solve is the one
+answering, and how to capture a testcase when something goes wrong. For a
+first run, see {doc}`../getting-started/quickstart-verilator`.
 
 In short, with Verilator 5.054 or later and dv-solve 0.5.0 or later:
 
