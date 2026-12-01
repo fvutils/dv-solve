@@ -162,6 +162,18 @@ def _wire_argtypes(lib: ctypes.CDLL) -> None:
 
     lib.dvs_solver_add_constraint.restype  = c.c_int
     lib.dvs_solver_add_constraint.argtypes = [c.c_void_p, c.c_void_p]
+    lib.dvs_solver_add_constraint_guarded.restype  = c.c_int
+    lib.dvs_solver_add_constraint_guarded.argtypes = [c.c_void_p, c.c_void_p, c.c_uint32]
+    lib.dvs_solver_enumerate.restype  = c.c_int
+    lib.dvs_solver_enumerate.argtypes = [
+        c.c_void_p, c.c_uint32, c.POINTER(c.c_uint32), c.c_uint32,
+        c.POINTER(c.c_int64), c.c_uint64, c.c_uint32]
+    lib.dvs_solver_add_reach.restype  = c.c_int
+    lib.dvs_solver_add_reach.argtypes = [
+        c.c_void_p, c.c_uint32, c.c_uint32,
+        c.POINTER(c.c_uint32), c.POINTER(c.c_uint32),
+        c.c_uint32, c.POINTER(c.c_int64),
+        c.c_uint32, c.POINTER(c.c_uint32), c.POINTER(c.c_int64), c.POINTER(c.c_uint32)]
 
     lib.dvs_solver_exclude_value.restype  = c.c_int
     lib.dvs_solver_exclude_value.argtypes = [c.c_void_p, c.c_uint32, c.c_int64]

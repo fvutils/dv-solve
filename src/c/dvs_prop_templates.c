@@ -5477,6 +5477,7 @@ typedef struct {
 const char *prop_fire_name(PropResult (*fire)(Propagator *, dvs_ctx_t *)) {
     #define FN_NAME(F) if (fire == F) return #F
     FN_NAME(_fire_bounds_le_32);
+    if (fire == dvs_reach_fire) return "reach";
     FN_NAME(_fire_bounds_lt_32);
     FN_NAME(_fire_bounds_eq_32);
     FN_NAME(_fire_bounds_ne_32);

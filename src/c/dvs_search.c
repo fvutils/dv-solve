@@ -379,9 +379,23 @@ static uint32_t _open_stage(const dvs_ctx_t *ctx) {
  * definition (`x & mask`) the search finds that out only by enumerating the
  * input (pyvsc F5: ~1 s and millions of conflicts on two 8-bit fields). A
  * variable in a solve order keeps its place: the user asked for it. */
+/* A member of a group whose presence is not yet 1 (dvs_solver_add_
+ * constraint_guarded): it means nothing until the group is present, and it
+ * is fixed when the group is absent, so it is never a decision before its
+ * presence is. The presence variable is undecided meanwhile, so the search
+ * always has it to decide. */
+static inline int _grp_waits(const dvs_ctx_t *ctx, uint32_t i) {
+    if (!ctx->grp_of || i >= ctx->grp_n) return 0;
+    uint32_t g = ctx->grp_of[i];
+    if (g == EXPR_NULL) return 0;
+    const Variable *gv = &ctx->vars[g];
+    return var_lo64(ctx, gv) != 1;
+}
+
 static inline int _is_defined(const dvs_ctx_t *ctx, uint32_t i) {
-    return ctx->box_skip && i < ctx->box_skip_n && ctx->box_skip[i]
-           && _order_key(ctx, i) == DVS_ORDER_LAST;
+    return (ctx->box_skip && i < ctx->box_skip_n && ctx->box_skip[i]
+            && _order_key(ctx, i) == DVS_ORDER_LAST)
+        || _grp_waits(ctx, i);
 }
 
 /* Decision tiers from the multiply links (ctx->dec_tier); higher is decided
@@ -491,6 +505,7 @@ static uint32_t _select_unassigned(dvs_ctx_t *ctx) {
             int64_t lo = var_lo64(ctx, v);
             int64_t hi = var_hi64(ctx, v);
             if (lo == hi) continue;  /* singleton -- already assigned */
+            if (_grp_waits(ctx, i)) continue;
             uint64_t dom = _dom_size(ctx, i, lo, hi);
             if ((v->flags & VAR_AUX) || _is_defined(ctx, i)) {
                 /* Aux is a low-priority decision: prefer real vars first. */
@@ -514,6 +529,7 @@ static uint32_t _select_unassigned(dvs_ctx_t *ctx) {
             int64_t lo = var_lo64(ctx, v);
             int64_t hi = var_hi64(ctx, v);
             if (lo == hi) continue;
+            if (_grp_waits(ctx, i)) continue;
             uint64_t dom = _dom_size(ctx, i, lo, hi);
             if ((v->flags & VAR_AUX) || _is_defined(ctx, i)) {
                 if (best_aux == EXPR_NULL || dom < best_aux_dom) { best_aux_dom = dom; best_aux = i; }
@@ -2389,6 +2405,10 @@ static int64_t _pick_value(dvs_ctx_t *ctx, uint32_t var_id,
     int64_t lo = var_lo64(ctx, &ctx->vars[var_id]);
     int64_t hi = var_hi64(ctx, &ctx->vars[var_id]);
 
+    /* A group nothing requires ends absent: its presence is tried 0 first. */
+    if (ctx->grp_pres && var_id < ctx->grp_n && ctx->grp_pres[var_id] && lo == 0)
+        return 0;
+
     /* Phase saving: try the last saved value if still in domain. Sign-aware
      * so an unsigned upper-half saved value is range-checked correctly (a
      * signed compare could return an out-of-domain value).
@@ -2915,6 +2935,9 @@ static int _box_sample(dvs_ctx_t *ctx, uint32_t base, int last_stage, uint32_t t
  * `tries`: draws to make before giving up. */
 static int _box_sample_inner(dvs_ctx_t *ctx, uint32_t base, int last_stage,
                              uint32_t tries) {
+    /* A draw of every variable at once would give a group's members values
+     * before its presence is decided (_grp_waits). */
+    if (ctx->grp_of) return 0;
     int mode = _box_mode();
     if (mode == 0) return 0;
     if (mode == 1 && ctx->box_state == BOX_OFF) return 0;

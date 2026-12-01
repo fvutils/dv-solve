@@ -297,6 +297,9 @@ PropResult ctx_tighten_ub64(dvs_ctx_t *ctx, uint32_t var_id, int64_t new_ub);
  */
 PropResult dvs_solver_propagate(dvs_ctx_t *ctx);
 
+/* dvs_reach.c: the reach propagator's fire (for prop_fire_name). */
+PropResult dvs_reach_fire(Propagator *self, dvs_ctx_t *ctx);
+
 /**
  * Run propagation only (no search).  Returns PROP_OK or PROP_CONFLICT.
  * Useful for fast feasibility checks.

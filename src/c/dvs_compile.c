@@ -5703,7 +5703,8 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
 /* dvs_solver_add_constraint — incremental constraint addition            */
 /* ------------------------------------------------------------------ */
 
-static int _solver_add_constraint_body(dvs_ctx_t *ctx, dvs_problem_t *aux_sp);
+static int _solver_add_constraint_body(dvs_ctx_t *ctx, dvs_problem_t *aux_sp,
+                                       uint32_t guard);
 
 /* Type of a variable the incremental problem references but does not declare. */
 static int _ctx_var_type(void *ud, uint32_t vid, uint32_t *w, uint8_t *sgn) {
@@ -5714,13 +5715,14 @@ static int _ctx_var_type(void *ud, uint32_t vid, uint32_t *w, uint8_t *sgn) {
     return 0;
 }
 
-static int _solver_add_constraint(dvs_ctx_t *ctx, dvs_problem_t *aux_sp) {
+static int _solver_add_constraint(dvs_ctx_t *ctx, dvs_problem_t *aux_sp,
+                                  uint32_t guard) {
     int err = 0;
     dvs_problem_t *esp = dvs_sv_elaborate(aux_sp, _ctx_var_type, ctx, &err);
     if (!err && esp == aux_sp) esp = dvs_sv_lower_typed(aux_sp, _ctx_var_type, ctx, &err);
     if (err) return _elab_error_code(err);
     dvs_problem_t *msp = dvs_sv_rewrite_masks(esp, _ctx_var_type, ctx);
-    int rc = _nomem_check(ctx, _solver_add_constraint_body(ctx, msp));
+    int rc = _nomem_check(ctx, _solver_add_constraint_body(ctx, msp, guard));
     dvs_sv_release(esp, msp);
     dvs_sv_release(aux_sp, esp);
     return rc;
@@ -5734,9 +5736,78 @@ int dvs_solver_add_constraint(dvs_ctx_t *ctx, dvs_problem_t *aux_sp) {
     if (ctx) ctx->problem_fp = 0;
     if (ctx) ctx->wmemo_epoch++;
     dvs_search_discard(ctx);
-    int rc = _solver_add_constraint(ctx, aux_sp);
-    if (ctx && ctx->oracle) dvs_oracle_on_add(ctx, aux_sp, rc);
+    int rc = _solver_add_constraint(ctx, aux_sp, EXPR_NULL);
+    if (ctx && ctx->oracle) dvs_oracle_on_add(ctx, aux_sp, rc, EXPR_NULL);
     return rc;
+}
+
+int dvs_solver_add_constraint_guarded(dvs_ctx_t *ctx, dvs_problem_t *aux_sp,
+                                      uint32_t guard) {
+    if (dvs_engine_need_cdcl(ctx) != 0) return -1;
+    if (!ctx || guard == EXPR_NULL || guard >= ctx->n_vars) return DVS_COMPILE_BAD_VAR;
+    guard = _resolve(ctx, guard);
+    {
+        const Variable *g = &ctx->vars[guard];
+        if (g->width == 0 || var_lo64(ctx, g) < 0 || var_hi64(ctx, g) > 1)
+            return DVS_COMPILE_BAD_VAR;
+    }
+    ctx->problem_fp = 0;
+    ctx->wmemo_epoch++;
+    dvs_search_discard(ctx);
+    int rc = _solver_add_constraint(ctx, aux_sp, guard);
+    if (ctx->oracle) dvs_oracle_on_add(ctx, aux_sp, rc, guard);
+    return rc;
+}
+
+/* Make the group arrays cover `n` variables; new entries belong to no group. */
+static int _grp_reserve(dvs_ctx_t *ctx, uint32_t n) {
+    if (n <= ctx->grp_n) return 0;
+    uint32_t cap = ctx->grp_n ? ctx->grp_n : 64u;
+    while (cap < n) cap *= 2u;
+    uint32_t *of = (uint32_t *)dvs_ctx_resize(ctx, ctx->grp_of,
+                                              (size_t)ctx->grp_n * sizeof *of,
+                                              (size_t)cap * sizeof *of);
+    if (!of) return -1;
+    ctx->grp_of = of;
+    uint8_t *pr = (uint8_t *)dvs_ctx_resize(ctx, ctx->grp_pres, ctx->grp_n, cap);
+    if (!pr) return -1;
+    ctx->grp_pres = pr;
+    for (uint32_t i = ctx->grp_n; i < cap; i++) { of[i] = EXPR_NULL; pr[i] = 0; }
+    ctx->grp_n = cap;
+    return 0;
+}
+
+/* Variables from `base` on are new: none belongs to a group, whatever an
+ * add a restore undid left at the same ids. */
+static void _grp_forget_from(dvs_ctx_t *ctx, uint32_t base) {
+    for (uint32_t i = base; i < ctx->grp_n; i++) {
+        ctx->grp_of[i] = EXPR_NULL;
+        ctx->grp_pres[i] = 0;
+    }
+}
+
+void dvs_grp_trim(dvs_ctx_t *ctx) {
+    if (ctx && ctx->grp_of) _grp_forget_from(ctx, ctx->n_vars);
+}
+
+/* The members of `guard`'s group, ids [base, end): each is fixed to its
+ * lower bound while the group is absent, `!guard -> v <= lo`. */
+static int _grp_add_members(dvs_ctx_t *ctx, uint32_t guard, uint32_t base,
+                            uint32_t end) {
+    if (_grp_reserve(ctx, end > guard + 1u ? end : guard + 1u) != 0) return -1;
+    ctx->grp_pres[guard] = 1;
+    if (base >= end) return 0;
+    uint32_t absent = _invert_guard(ctx, guard);
+    if (absent == EXPR_NULL) return -1;
+    for (uint32_t i = base; i < end; i++) {
+        const Variable *v = &ctx->vars[i];
+        ctx->grp_of[i] = guard;
+        uint32_t r = VAR_IS_TIER0(v->flags)
+            ? prop_add_implication_32(ctx, absent, i, var_lo32(v), 1, 0)
+            : prop_add_implication_64(ctx, absent, i, var_lo64(ctx, v), 1, 0);
+        if (r == EXPR_NULL) return -1;
+    }
+    return 0;
 }
 
 /* Record the variables an incremental add created, as they stand after its
@@ -6036,9 +6107,17 @@ static int _add_names_known(const dvs_ctx_t *ctx, dvs_problem_t *sp, uint32_t ba
     return w.oom ? -1 : w.bad ? DVS_COMPILE_BAD_VAR : 0;
 }
 
-static int _solver_add_constraint_body(dvs_ctx_t *ctx, dvs_problem_t *aux_sp) {
+static int _solver_add_constraint_body(dvs_ctx_t *ctx, dvs_problem_t *aux_sp,
+                                       uint32_t guard) {
     TrailEntry *add_trail_top = ctx->trail_top;
     int n_uncompiled = 0;
+
+    /* A guarded add gates hard constraints only: a soft constraint is gated
+     * by its own assumption, and a distribution or an all-different has no
+     * gated form. */
+    if (guard != EXPR_NULL && (aux_sp->softs_head != EXPR_NULL
+            || aux_sp->dists_head != EXPR_NULL || aux_sp->allDiff_head != EXPR_NULL))
+        return DVS_COMPILE_ADD_UNSUPPORTED;
 
     /* ---- What an add cannot take, refused before anything changes ----
      * A distribution with expressions is
@@ -6140,11 +6219,21 @@ static int _solver_add_constraint_body(dvs_ctx_t *ctx, dvs_problem_t *aux_sp) {
         vref = vs->next;
     }
 
+    /* ---- Groups ----
+     * The variables this add declares belong to the guard's group, or to
+     * none. Before any constraint is compiled, so the members' absent values
+     * are in force when the constraints first propagate. */
+    if (ctx->grp_of) _grp_forget_from(ctx, init_base_n_vars);
+    if (guard != EXPR_NULL
+            && _grp_add_members(ctx, guard, init_base_n_vars, ctx->n_vars) != 0)
+        return -1;
+
     /* ---- Compile new constraints ---- */
     dvs_expr_t cref = aux_sp->constraints_head;
     while (cref != EXPR_NULL) {
         ConstraintSpec *cs = (ConstraintSpec *)dvs_pool_ptr(&aux_sp->pool, cref);
-        int r = _compile_constraint(ctx, aux_sp, cs->root);
+        int r = guard == EXPR_NULL ? _compile_constraint(ctx, aux_sp, cs->root)
+                                   : _compile_gated_constraint(ctx, aux_sp, cs->root, guard);
         if (r < 0) return -2;  /* UNSAT at compile time */
         if (r == 0) { n_uncompiled++; _log_uncompiled(ctx, aux_sp, cs->root); }
         cref = cs->next;
@@ -6361,5 +6450,6 @@ int dvs_solver_add_array_vars(dvs_ctx_t *ctx,
         if (ctx->watcher_heads) ctx->watcher_heads[i] = EXPR_NULL;
     }
     if (end > ctx->n_vars) ctx->n_vars = end;
+    if (ctx->grp_of) _grp_forget_from(ctx, elem_var_base);
     return _snapshot_added_vars(ctx, elem_var_base);
 }

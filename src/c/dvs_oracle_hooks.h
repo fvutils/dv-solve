@@ -19,7 +19,8 @@ void dvs_oracle_on_solve(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts,
 void dvs_oracle_on_reset(dvs_ctx_t *ctx);
 void dvs_oracle_on_pin(dvs_ctx_t *ctx, uint32_t var_id, int64_t value, int rc);
 void dvs_oracle_on_exclude(dvs_ctx_t *ctx, uint32_t var_id, int64_t value, int rc);
-void dvs_oracle_on_add(dvs_ctx_t *ctx, const dvs_problem_t *p, int rc);
+void dvs_oracle_on_add(dvs_ctx_t *ctx, const dvs_problem_t *p, int rc,
+                       uint32_t guard);
 void dvs_oracle_on_checkpoint(dvs_ctx_t *ctx, int cp);
 void dvs_oracle_on_restore(dvs_ctx_t *ctx, uint32_t cp);
 void dvs_oracle_on_destroy(dvs_ctx_t *ctx);

@@ -1112,6 +1112,60 @@ contradiction is left to the solve, which relaxes them.
   {c:macro}`DVS_COMPILE_ADD_UNSUPPORTED` for what an add cannot take.
 ```
 
+```{c:function} int dvs_solver_add_constraint_guarded(dvs_ctx_t *ctx, dvs_problem_t *p, uint32_t guard)
+{c:func}`dvs_solver_add_constraint`, with every constraint of `p` gated by
+`guard`, a variable the context has whose domain lies in [0, 1]. The
+constraints hold when `guard` is 1 and none of them when it is 0. A
+constraint that cannot hold makes `guard` 0, not the problem unsatisfiable.
+
+The variables `p` declares form a *group* whose presence is `guard`. A member
+becomes a search decision only once `guard` is 1. When `guard` is 0, every
+member is fixed to its lower bound and is never searched. When the search
+decides a presence variable, it tries 0 first, so a group nothing requires
+ends absent. Constrain a member only through guarded adds of its group: an
+unguarded constraint over a member still holds when the group is absent.
+A {c:func}`dvs_solver_restore` to a checkpoint taken before the add removes
+the group with the constraints.
+
+:returns: As {c:func}`dvs_solver_add_constraint`;
+  {c:macro}`DVS_COMPILE_ADD_UNSUPPORTED` also when `p` has soft
+  constraints, distributions or all-different constraints, and
+  {c:macro}`DVS_COMPILE_BAD_VAR` when `guard` is not a variable of the
+  context with a domain in [0, 1].
+```
+
+```{c:function} int dvs_solver_add_reach(dvs_ctx_t *ctx, uint32_t n_layers, uint32_t n_fields, const uint32_t *layer_vars, const uint32_t *label_vars, uint32_t n_states, const int64_t *states, uint32_t n_edges, const uint32_t *edge_from, const int64_t *edge_label, const uint32_t *edge_to)
+Constrain a chain of layers to a path in an explicit graph. Layer k is
+`n_fields` variables (`layer_vars`, layer after layer); step k, between
+layers k−1 and k, has a label variable (`label_vars`, `n_layers` − 1 of
+them). The graph is `n_states` states of `n_fields` values each (`states`,
+state after state) and `n_edges` edges, edge e going from state
+`edge_from[e]` to `edge_to[e]` under label `edge_label[e]`. The constraint
+holds when every layer's variables are the values of some state and every
+step is an edge whose label is the step's label variable. A step that may
+stay put needs an edge from a state to itself.
+
+The propagator keeps, for each layer, the states reachable from the first
+layer that also reach the last, and narrows each variable to the range of
+what remains. A chain too short to reach its target therefore fails in
+propagation, not search. Variables must exist and be at most 63 bits wide.
+It is added as {c:func}`dvs_solver_add_constraint` adds, and a
+{c:func}`dvs_solver_restore` to a checkpoint taken before it removes it.
+
+:returns: 0; −2 if it conflicts at once; −1 for a bad argument or no memory.
+```
+
+```{c:function} int dvs_solver_enumerate(dvs_ctx_t *ctx, uint32_t n_proj, const uint32_t *proj, uint32_t max_sols, int64_t *out, uint64_t seed, uint32_t max_restarts)
+List every distinct value of the variables `proj` (1 to 16 of them) over
+the context's solutions, as the context stands, pins included. Rows of
+`n_proj` values go to `out`, at most `max_sols` of them. Each solve is a
+clause-learning search of `seed` under `max_restarts`, and each row found is
+forbidden before the next solve. The context is left as it was found.
+
+:returns: The number of rows; −1 for a bad argument or no memory; −2 if a
+  solve gave up; −3 if there are more than `max_sols`.
+```
+
 ```{c:function} uint32_t dvs_solver_n_vars(const dvs_ctx_t *ctx)
 The number of variables in the context: those its problems declared and
 those the compile made for itself. A problem for

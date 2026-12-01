@@ -345,6 +345,13 @@ typedef struct dvs_ctx_s {
     uint8_t           *dec_tier;      /* [dec_tier_n] decision tier from the
                                        * multiply links; NULL: all equal  */
     uint32_t           dec_tier_n;
+    /* Groups (dvs_solver_add_constraint_guarded). grp_of[v] is the presence
+     * variable of the group v belongs to, or EXPR_NULL; grp_pres[v] is 1 for
+     * a presence variable. A member is a decision only once its presence is
+     * 1, and is fixed to its lower bound when it is 0. NULL: no groups. */
+    uint32_t          *grp_of;
+    uint8_t           *grp_pres;
+    uint32_t           grp_n;
     /* Static known bits [sk_n]: bit i of var v is sk_val[v]'s bit i wherever
      * sk_mask[v] has it set, in every solution (a top-level constraint of the
      * initial compile says so: _static_known_bits). Need no explanation. */
@@ -622,6 +629,8 @@ static inline void dvs_ctx_free(dvs_ctx_t *ctx, void *p, size_t sz) {
 /** Make level_marks and decisions hold at least `n` levels. A fixed-pool
  *  context cannot grow them. 0, or -1 (unchanged). */
 int dvs_ctx_reserve_levels(dvs_ctx_t *ctx, uint32_t n);
+/** Forget group membership of ids at or past n_vars (after a restore). */
+void dvs_grp_trim(dvs_ctx_t *ctx);
 /** Free the guard index (guard_ix); it is rebuilt on next use. */
 void dvs_guard_ix_free(dvs_ctx_t *ctx);
 
