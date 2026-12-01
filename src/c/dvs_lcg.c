@@ -670,6 +670,7 @@ void dvs_step_check_explanation(dvs_ctx_t *ctx, const char *who,
 /* Set a bound (or a known-bits record) directly, as trail_backtrack does. */
 static void _set_bound(dvs_ctx_t *ctx, uint32_t var_id, uint8_t kind, int64_t val) {
     Variable *v = &ctx->vars[var_id];
+    ctx->mrv_valid = 0;            /* not through the trail: the heap is stale */
     if (kind == TRAIL_BITS) { ctx->kb[var_id] = (KbRec *)(intptr_t)val; return; }
     if (VAR_IS_TIER0(v->flags)) {
         if (kind == TRAIL_LB) v->lo = (int32_t)val; else v->hi = (int32_t)val;

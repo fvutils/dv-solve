@@ -4,6 +4,7 @@
 #include <string.h>
 #include <assert.h>
 #include <time.h>
+#include <stdio.h>
 #include "dvs_search.h"
 #include "dvs_thread.h"
 #include "dvs_ctx.h"
@@ -439,7 +440,129 @@ static inline uint32_t _tier(const dvs_ctx_t *ctx, uint32_t i) {
     return (ctx->dec_tier && i < ctx->dec_tier_n) ? ctx->dec_tier[i] : 1u;
 }
 
+/* ---- The MRV heap ---------------------------------------------------
+ * In fast mode, with no solve order, groups or learnt ordering, the scan
+ * below picks the undecided variable by (real before aux/defined, highest
+ * tier, smallest domain, lowest index). The heap keeps that order, so a
+ * decision costs O(log N) instead of a scan of every variable (pssc
+ * cut-points.md §8 step 6d). A domain only narrows between backtracks, so
+ * a narrowed variable sifts up; a backtrack drops the heap.
+ * DVS_MRV_HEAP=0 scans as before; =2 scans too and counts disagreements
+ * (reported at exit). */
+#define MRV_NONE 0xFFFFFFFFu
+static int _mrv_mode = -1;   /* 0 off, 1 on, 2 check against the scan */
+static uint64_t mrv_mismatch = 0, mrv_checks = 0;
+static inline int _mrv_class(const dvs_ctx_t *ctx, uint32_t i) {
+    return ((ctx->vars[i].flags & VAR_AUX) || _is_defined(ctx, i)) ? 1 : 0;
+}
+/* a before b? (class, -tier [class 0 only], dom, id): the scan's fast-mode
+ * order. */
+static inline int _mrv_less(const dvs_ctx_t *ctx, uint32_t a, uint32_t b) {
+    int ca = _mrv_class(ctx, a), cb = _mrv_class(ctx, b);
+    if (ca != cb) return ca < cb;
+    if (!ca) { uint32_t ta = _tier(ctx, a), tb = _tier(ctx, b); if (ta != tb) return ta > tb; }
+    const Variable *va = &ctx->vars[a], *vb = &ctx->vars[b];
+    uint64_t da = _dom_size(ctx, a, var_lo64(ctx, va), var_hi64(ctx, va));
+    uint64_t db = _dom_size(ctx, b, var_lo64(ctx, vb), var_hi64(ctx, vb));
+    if (da != db) return da < db;
+    return a < b;
+}
+static void _mrv_up(dvs_ctx_t *ctx, uint32_t k) {
+    uint32_t *h = ctx->mrv_heap, x = h[k];
+    while (k > 0) {
+        uint32_t p = (k - 1) >> 1;
+        if (!_mrv_less(ctx, x, h[p])) break;
+        h[k] = h[p]; ctx->mrv_pos[h[k]] = k; k = p;
+    }
+    h[k] = x; ctx->mrv_pos[x] = k;
+}
+static void _mrv_down(dvs_ctx_t *ctx, uint32_t k) {
+    uint32_t *h = ctx->mrv_heap, n = ctx->mrv_n, x = h[k];
+    for (;;) {
+        uint32_t c = 2 * k + 1;
+        if (c >= n) break;
+        if (c + 1 < n && _mrv_less(ctx, h[c + 1], h[c])) c++;
+        if (!_mrv_less(ctx, h[c], x)) break;
+        h[k] = h[c]; ctx->mrv_pos[h[k]] = k; k = c;
+    }
+    h[k] = x; ctx->mrv_pos[x] = k;
+}
+static void _mrv_pop_top(dvs_ctx_t *ctx) {
+    uint32_t x = ctx->mrv_heap[0];
+    ctx->mrv_pos[x] = MRV_NONE;
+    if (--ctx->mrv_n) { ctx->mrv_heap[0] = ctx->mrv_heap[ctx->mrv_n]; _mrv_down(ctx, 0); }
+}
+/* A bound of i narrowed (trail_record_lb/ub): its key only decreases. */
+void dvs_mrv_touch(dvs_ctx_t *ctx, uint32_t i) {
+    if (i < ctx->mrv_cap && ctx->mrv_pos[i] != MRV_NONE) _mrv_up(ctx, ctx->mrv_pos[i]);
+}
+static int _mrv_usable(const dvs_ctx_t *ctx) {
+    if (_mrv_mode < 0) { const char *e = getenv("DVS_MRV_HEAP"); _mrv_mode = e ? atoi(e) : 1; }
+    if (!_mrv_mode || ctx->n_vars <= 64 || ctx->var_order || ctx->fair_pick) return 0;
+    if (ctx->grp_of) return 0;
+    /* the learnt (VSIDS) order, once a conflict has been analysed */
+    if (ctx->lcg) {
+        const LCGCtx *L = (const LCGCtx *)ctx->lcg;
+        if (L->enabled && L->n_analyses > 0) return 0;
+    }
+    return 1;
+}
+static int _mrv_build(dvs_ctx_t *ctx) {
+    if (ctx->mrv_cap < ctx->n_vars) {
+        dvs_ctx_free(ctx, ctx->mrv_heap, (size_t)ctx->mrv_cap * sizeof(uint32_t));
+        dvs_ctx_free(ctx, ctx->mrv_pos, (size_t)ctx->mrv_cap * sizeof(uint32_t));
+        ctx->mrv_cap = 0;
+        ctx->mrv_heap = (uint32_t *)DVS_ALLOC(ctx->alloc, (size_t)ctx->n_vars * sizeof(uint32_t));
+        ctx->mrv_pos  = (uint32_t *)DVS_ALLOC(ctx->alloc, (size_t)ctx->n_vars * sizeof(uint32_t));
+        if (!ctx->mrv_heap || !ctx->mrv_pos) {
+            dvs_ctx_free(ctx, ctx->mrv_heap, (size_t)ctx->n_vars * sizeof(uint32_t));
+            dvs_ctx_free(ctx, ctx->mrv_pos, (size_t)ctx->n_vars * sizeof(uint32_t));
+            ctx->mrv_heap = ctx->mrv_pos = NULL;
+            return 0;
+        }
+        ctx->mrv_cap = ctx->n_vars;
+    }
+    ctx->mrv_n = 0;
+    for (uint32_t i = 0; i < ctx->mrv_cap; i++) ctx->mrv_pos[i] = MRV_NONE;
+    for (uint32_t i = 0; i < ctx->n_vars; i++) {
+        const Variable *v = &ctx->vars[i];
+        if (var_lo64(ctx, v) == var_hi64(ctx, v)) continue;
+        ctx->mrv_pos[i] = ctx->mrv_n; ctx->mrv_heap[ctx->mrv_n++] = i;
+    }
+    for (uint32_t k = ctx->mrv_n / 2; k-- > 0;) _mrv_down(ctx, k);
+    ctx->mrv_valid = 1;
+    return 1;
+}
+static uint32_t _mrv_select(dvs_ctx_t *ctx) {
+    while (ctx->mrv_n) {
+        uint32_t x = ctx->mrv_heap[0];
+        const Variable *v = &ctx->vars[x];
+        if (var_lo64(ctx, v) == var_hi64(ctx, v)) { _mrv_pop_top(ctx); continue; }
+        return x;
+    }
+    return EXPR_NULL;
+}
+static uint32_t _select_unassigned_scan(dvs_ctx_t *ctx);
 static uint32_t _select_unassigned(dvs_ctx_t *ctx) {
+    if (!_mrv_usable(ctx) || (!ctx->mrv_valid && !_mrv_build(ctx))) {
+        ctx->mrv_valid = 0;
+        return _select_unassigned_scan(ctx);
+    }
+    uint32_t h = _mrv_select(ctx);
+    if (_mrv_mode == 2) {
+        uint32_t s = _select_unassigned_scan(ctx);
+        mrv_checks++;
+        if (s != h && mrv_mismatch++ < 5)
+            fprintf(stderr, "MRV mismatch heap=%u scan=%u\n", h, s);
+    }
+    return h;
+}
+__attribute__((destructor)) static void _mrv_report(void) {
+    if (_mrv_mode == 2) fprintf(stderr, "MRV validate: %llu checks, %llu mismatches\n",
+                                (unsigned long long)mrv_checks, (unsigned long long)mrv_mismatch);
+}
+
+static uint32_t _select_unassigned_scan(dvs_ctx_t *ctx) {
     /* With a solve order, only the open stage's variables are candidates. */
     const uint32_t stage = ctx->var_order ? _open_stage(ctx) : 0;
     /* VSIDS path: when LCG is active and we have non-zero activity
@@ -3755,6 +3878,7 @@ int dvs_search_lcg_open(dvs_ctx_t *ctx) {
 
 static dvs_result_t _solver_solve_core(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts) {
     ctx->bail_reason = DVS_BAIL_NONE;
+    ctx->mrv_valid = 0;
     /* Seed or preserve RNG. Sequential seeds must be avalanched first. Under
      * DV_PHASE_INIT=none a seed-0 solve's first decisions draw from the RNG,
      * so it restarts from one fixed state on every solve: a state carried
@@ -4341,6 +4465,7 @@ static void _pin_inactive_assumptions(dvs_ctx_t *ctx) {
                 if (var_hi64(ctx, v) != 0) trail_record_ub(ctx, av, 0);
             } else {
                 v->lo = 0; v->hi = 0;
+                ctx->mrv_valid = 0;
             }
             if (av < 64)
                 ctx->unassigned_mask &= ~(1ULL << av);

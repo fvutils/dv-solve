@@ -200,6 +200,11 @@ static dvs_ctx_t *_ctx_init(dvs_ctx_t *ctx, void *pool_buf, size_t pool_size,
     ctx->divisors.alloc = ctx->alloc;
     ctx->dec_tier        = NULL;
     ctx->dec_tier_n      = 0;
+    ctx->mrv_heap        = NULL;
+    ctx->mrv_pos         = NULL;
+    ctx->mrv_n           = 0;
+    ctx->mrv_cap         = 0;
+    ctx->mrv_valid       = 0;
     ctx->grp_of          = NULL;
     ctx->grp_pres        = NULL;
     ctx->grp_n           = 0;
@@ -525,6 +530,10 @@ void dvs_solver_destroy(dvs_ctx_t *ctx) {
     dvs_divisors_free(&ctx->divisors);
     dvs_ctx_free(ctx, ctx->dec_tier, ctx->dec_tier_n);
     ctx->dec_tier = NULL; ctx->dec_tier_n = 0;
+    dvs_ctx_free(ctx, ctx->mrv_heap, (size_t)ctx->mrv_cap * sizeof(uint32_t));
+    dvs_ctx_free(ctx, ctx->mrv_pos, (size_t)ctx->mrv_cap * sizeof(uint32_t));
+    ctx->mrv_heap = NULL; ctx->mrv_pos = NULL; ctx->mrv_n = ctx->mrv_cap = 0;
+    ctx->mrv_valid = 0;
     dvs_ctx_free(ctx, ctx->grp_of, (size_t)ctx->grp_n * sizeof(uint32_t));
     dvs_ctx_free(ctx, ctx->grp_pres, ctx->grp_n);
     ctx->grp_of = NULL; ctx->grp_pres = NULL; ctx->grp_n = 0;
