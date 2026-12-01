@@ -2773,6 +2773,7 @@ const char *dvs_solver_bail_reason_str(const dvs_ctx_t *ctx) {
     case DVS_BAIL_PROPAGATION:   return "propagation ran past the deadline or trail cap";
     case DVS_BAIL_THRASH:        return "work cap after an earlier solve of this problem gave up";
     case DVS_BAIL_WORK:          return "work budget for this solve";
+    case DVS_BAIL_TRAIL:         return "search trail past its memory cap";
     default:                     return "no reason recorded";
     }
 }
@@ -4479,6 +4480,7 @@ static dvs_result_t _solver_solve(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts) 
     ctx->thrash_hit = 0;
     ctx->thrash_limit = 0;
     ctx->work_hit = 0;
+    ctx->trail_hit = 0;
     ctx->work_limit = work_budget ? dvs_ctx_work(ctx) + work_budget : 0;
     if (default_budget && ctx->thrashed) {
         uint64_t cap = ctx->ok_fires_max * DVS_THRASH_MULT;
@@ -4504,6 +4506,11 @@ static dvs_result_t _solver_solve(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts) 
         r = DVS_SOLVE_TIMEOUT;
         ctx->bail_reason = DVS_BAIL_WORK;
     }
+    if (ctx->trail_hit) {
+        ctx->trail_hit = 0;
+        r = DVS_SOLVE_TIMEOUT;
+        ctx->bail_reason = DVS_BAIL_TRAIL;
+    }
     if (r == DVS_SOLVE_OK || r == DVS_SOLVE_UNSAT) {
         uint64_t used = ctx->prop_fires - f0;
         if (used > ctx->ok_fires_max) {
@@ -4511,7 +4518,8 @@ static dvs_result_t _solver_solve(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts) 
             if (ctx->thrashed) _thrash_store(ctx);
         }
     } else if (r == DVS_SOLVE_TIMEOUT && default_budget && !ctx->thrashed
-               && ctx->bail_reason != DVS_BAIL_MAX_DEPTH) {
+               && ctx->bail_reason != DVS_BAIL_MAX_DEPTH
+               && ctx->bail_reason != DVS_BAIL_TRAIL) {
         ctx->thrashed = 1;
         _thrash_store(ctx);
     }

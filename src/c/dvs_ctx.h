@@ -226,6 +226,9 @@ typedef struct dvs_ctx_s {
     uint64_t           prop_fires;    /* propagator firings, ever: the work count */
     uint64_t           prop_call_fires; /* prop_fires when the running
                                        * dvs_solver_propagate began       */
+    uint8_t            trail_hit;     /* this solve's trail passed
+                                       * DVS_TRAIL_TOTAL_CAP (see
+                                       * DVS_BAIL_TRAIL)                  */
     uint64_t           diffcycle_at;  /* its firings at which it next queues
                                        * the cycle check                   */
     uint32_t           diffcycle_ref; /* the cycle check (dvs_diffcycle.h),

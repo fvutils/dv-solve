@@ -525,7 +525,10 @@ enum {
                                    * (dvs_randomize_arrays); or over
                                    * 4096 objects or 65536 slot-array
                                    * elements (dvs_randomize_parts); or
-                                   * over 65535 solve-order stages     */
+                                   * over 65535 solve-order stages; or a
+                                   * search whose trail of bound changes
+                                   * passed its memory cap (1 GiB: e.g.
+                                   * a[i] > a[i-1] over ~8190 elements) */
     DVS_RANDOMIZE_NULL = -3,      /* a constraint reads a variable through
                                    * a null handle, and no guard of STATE
                                    * values rules the read out

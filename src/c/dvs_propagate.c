@@ -273,12 +273,37 @@ PropResult ctx_tighten_ub64(dvs_ctx_t *ctx, uint32_t var_id, int64_t new_ub) {
 /* Propagation loop                                                    */
 /* ------------------------------------------------------------------ */
 
-/* Trail entries beyond which a propagation is abandoned rather than allowed to
- * exhaust memory (32 bytes each: 256 MiB). See prop_aborted in dvs_ctx.h. */
-#define DVS_PROP_TRAIL_CAP (1ull << 23)
+/* Trail caps. A propagation is abandoned rather than allowed to exhaust
+ * memory (32 bytes a trail entry). See prop_aborted in dvs_ctx.h.
+ *
+ * DVS_PROP_TRAIL_CAP: the entries one decision level may add (its
+ * propagation, whoever runs it: dvs_solver_propagate or a probe), plus
+ * n_vars * n_vars / 2. A crawl (B61) adds an entry a round over a few
+ * variables. A propagation that settles can still add n*n/2: over a chain
+ * a[i] > a[i-1] of n elements, the queue carries each upper bound one
+ * element down a pass, so the root propagation lowers a[k]'s bound n-k
+ * times.
+ *
+ * DVS_TRAIL_TOTAL_CAP: the whole trail, a memory limit (1 GiB). Passing it
+ * is DVS_BAIL_TRAIL, which dvs_randomize() reports as
+ * DVS_RANDOMIZE_TOO_LARGE: that chain at ~8190 elements.
+ *
+ * There was one cap, 2^23 on the whole trail, so the chain's root
+ * propagation (n*n/2 entries) passed it at n = 4096, and from n = 4080 with
+ * the search's own entries: randomize() gave up with no reason. */
+#define DVS_PROP_TRAIL_CAP  (1ull << 23)
+#define DVS_TRAIL_TOTAL_CAP (1ull << 25)
 
 static int _prop_over_budget(dvs_ctx_t *ctx) {
-    if (ctx->trail_count > DVS_PROP_TRAIL_CAP) return 1;
+    if (ctx->trail_count > DVS_TRAIL_TOTAL_CAP) {
+        ctx->trail_hit = 1;       /* see _solver_solve */
+        return 1;
+    }
+    const uint64_t level0 = ctx->decision_level && ctx->level_marks
+        ? ctx->level_marks[ctx->decision_level - 1].trail_count : 0;
+    if (ctx->trail_count > level0
+            && ctx->trail_count - level0
+               > DVS_PROP_TRAIL_CAP + (uint64_t)ctx->n_vars * ctx->n_vars / 2u) return 1;
     if (ctx->thrash_limit && ctx->prop_fires > ctx->thrash_limit) {
         ctx->thrash_hit = 1;      /* see _solver_solve */
         return 1;

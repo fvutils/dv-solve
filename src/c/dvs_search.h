@@ -51,6 +51,9 @@ typedef struct {
                                     * that set (ctx->thrash_limit)           */
 #define DVS_BAIL_WORK          7   /* the caller's work budget for this solve
                                     * (ctx->work_budget) ran out             */
+#define DVS_BAIL_TRAIL         8   /* the search's trail passed its memory cap
+                                    * (DVS_TRAIL_TOTAL_CAP, dvs_propagate.c):
+                                    * too large to search, not a crawl       */
 
 const char *dvs_solver_bail_reason_str(const dvs_ctx_t *ctx);
 

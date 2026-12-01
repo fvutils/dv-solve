@@ -507,6 +507,9 @@ static int solve_once(dvs_handle_t *h, const dvs_ref_t *refs, uint64_t seed) {
     o.canonical = (uint8_t)h->canonical;
     dvs_result_t res = dvs_solver_solve(h->ctx, &o);
     if (res == DVS_SOLVE_UNSAT) return DVS_RANDOMIZE_UNSAT;
+    /* The search's trail outgrew its memory cap: too large, not an error. */
+    if (res == DVS_SOLVE_TIMEOUT && h->ctx->bail_reason == DVS_BAIL_TRAIL)
+        return DVS_RANDOMIZE_TOO_LARGE;
     if (res != DVS_SOLVE_OK) return DVS_RANDOMIZE_ERROR;
     /* Compile took every constraint (compile_rc), so a model the propagators
      * accept satisfies the problem: re-checking it only finds solver bugs.

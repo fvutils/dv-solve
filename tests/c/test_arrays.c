@@ -3,7 +3,8 @@
  * instantiated per size and kept; index folding, out-of-range reads, random
  * indices, reductions, unique, dist and soft in a foreach, STATE arrays;
  * nothing written on a failure; soft constraints of foreachs in iteration
- * order (DVS_PROBLEM_F_SOFT_ITER). Problems are EXPLICIT, as Verilator builds
+ * order (DVS_PROBLEM_F_SOFT_ITER); a long chain past the old trail cap.
+ * Problems are EXPLICIT, as Verilator builds
  * them. */
 #include <stdio.h>
 #include <stdint.h>
@@ -91,6 +92,56 @@ static void check_local(void) {
     CHECK(dvs_tmpl_array_is_local(dvs_handle_tmpl(h), 0), "local: classified local");
     CHECK(dvs_tmpl_n_expansions(dvs_handle_tmpl(h)) == 1,
           "local: one expansion serves every size");
+    dvs_handle_free(h);
+}
+
+/* foreach (a[i]) if (i > 0) a[i] > a[i-1] over 32-bit elements, long. The
+ * root propagation of the chain moves a[k]'s upper bound n-k times, n*n/2
+ * trail entries; a 2^23 cap on the whole trail made it give up, with
+ * DVS_RANDOMIZE_ERROR, from n = 4080 (Verilator: "could not solve", no
+ * reason). Now 4096 solves; past the trail's memory cap (1 GiB, ~8190
+ * elements) the answer is DVS_RANDOMIZE_TOO_LARGE, with nothing written. */
+static void check_chain_long(void) {
+    begin();
+    dvs_builder_add_array(B, 0, 32, 0, DVS_VAR_RAND);
+    /* Verilator's problem has a STATE bit: pinning it propagates the root. */
+    dvs_builder_add_var(B, 0, 1, 0, 0, 1);
+    dvs_builder_set_var_kind(B, 0, DVS_VAR_STATE);
+    dvs_builder_foreach_begin(B, 0, 0);
+    dvs_builder_add_constraint(B, bin(DVS_BIN_OR,
+        bin(DVS_BIN_LTE, idx(0), c32(0)),
+        bin(DVS_BIN_GT, elem(0, idx(0)), elem(0, bin(DVS_BIN_SUB, idx(0), c32(1))))));
+    dvs_builder_foreach_end(B);
+    dvs_handle_t *h = finish();
+    CHECK(h != NULL, "chain long: handle");
+    if (!h) return;
+    uint8_t st = 0;
+    dvs_ref_t st_ref = {&st, 1, 0, DVS_REF_SCALAR, 0};
+    static const uint32_t sizes[] = {4096, 4096, 4100};
+    int ok = 1;
+    for (uint32_t s = 0; s < sizeof sizes / sizeof sizes[0]; s++) {
+        uint32_t n = sizes[s];
+        uint32_t *d = calloc(n, sizeof *d);
+        int rc = randomize(h, &st_ref, (uint8_t *[]){(uint8_t *)d}, &n, 1, 11 + s);
+        if (rc != DVS_RANDOMIZE_OK) {
+            fprintf(stderr, "chain long: n=%u rc=%d\n", n, rc);
+            ok = 0;
+        }
+        for (uint32_t k = 1; k < n && ok; k++)
+            if (d[k] <= d[k - 1]) ok = 0;
+        free(d);
+    }
+    CHECK(ok, "chain long: strictly increasing at 4096 (twice) and 4100");
+    uint32_t n = 8192;
+    uint32_t *d = malloc(n * sizeof *d);
+    memset(d, 0xA5, n * sizeof *d);
+    int rc = randomize(h, &st_ref, (uint8_t *[]){(uint8_t *)d}, &n, 1, 21);
+    if (rc != DVS_RANDOMIZE_TOO_LARGE) fprintf(stderr, "chain long: n=8192 rc=%d\n", rc);
+    CHECK(rc == DVS_RANDOMIZE_TOO_LARGE, "chain long: 8192 past the trail cap is TOO_LARGE");
+    int kept = 1;
+    for (uint32_t k = 0; k < n; k++) kept &= d[k] == 0xA5A5A5A5u;
+    CHECK(kept, "chain long: nothing written on TOO_LARGE");
+    free(d);
     dvs_handle_free(h);
 }
 
@@ -744,6 +795,7 @@ static void check_soft_iter_conflict(int flag) {
 int main(void) {
     check_local();
     check_sorted();
+    check_chain_long();
     check_sum();
     check_random_index();
     check_state_array();
