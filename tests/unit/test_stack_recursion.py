@@ -104,6 +104,7 @@ BOUNDED = {
     ("dvs_tmpl", "xp"): "dvs_stack_low",
     ("dvs_tmpl", "expand_foreach"): "depth cap DVS_MAX_LOOP_LEVELS: a nested foreach binds a level of its own",
     ("dvs_tmpl", "assemble_foreach"): "depth cap DVS_MAX_LOOP_LEVELS: a nested foreach binds a level of its own",
+    ("dvs_tmpl", "rank_body"): "depth cap DVS_MAX_LOOP_LEVELS: one level per nested foreach",
     ("dvs_compile", "_compile_constraint"): "dvs_stack_low",
     ("dvs_compile", "_value_to_var"): "dvs_stack_low",
     ("dvs_compile", "_collect_eq_aliases"): "dvs_stack_low",
