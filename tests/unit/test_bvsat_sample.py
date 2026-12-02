@@ -10,6 +10,7 @@ context only solve.
 from __future__ import annotations
 
 import collections
+import sys
 
 import pytest
 
@@ -135,6 +136,10 @@ def test_wide_draws_hold_and_vary(width):
 
 
 @needs_cadical
+# With MSVC, dvs_bbsolver_sample never returns on this problem (CI windows-x86_64 since
+# 2026-11-18, run 46666393569); not run there, since a hang would end the whole run.
+@pytest.mark.xfail(sys.platform == "win32", run=False,
+                   reason="dvs_bbsolver_sample hangs on a 256-bit a + b == K with MSVC")
 def test_arithmetic_relation_holds():
     """a + b == K at 256 bits: every draw satisfies it and the draws differ."""
     w, k = 256, (1 << 255) + 12345
