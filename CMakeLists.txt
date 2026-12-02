@@ -946,8 +946,9 @@ if(DVS_WITH_CADICAL)
     set_target_properties(dvs_capture_replay PROPERTIES LINKER_LANGUAGE CXX)
 endif()
 # test_parts captured, replayed and an extract of it replayed
-# (tests/c/test_capture_parts.sh).
-if(UNIX)
+# (tests/c/test_capture_parts.sh). test_parts is a tool: a wheel build
+# (DV_SOLVE_BUILD_TOOLS=OFF) has none, and naming it there fails the configure.
+if(UNIX AND TARGET test_parts)
     add_test(NAME test_capture_parts COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/c/test_capture_parts.sh
              $<TARGET_FILE:test_parts> $<TARGET_FILE:dvs_capture_replay>)
 endif()
