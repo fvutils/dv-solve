@@ -695,8 +695,10 @@ def test_c_api_matches_header(tmp_path: Path) -> None:
                        f"default: 0), \"{struct}.{mname} is not {mtype}\");")
     f = tmp_path / "chk.c"
     f.write_text("\n".join(src) + "\n")
+    # DVS_STATIC: DVS_API empty, so the declarations compare equal on Windows too
+    # (redeclaring a dllimport function without it is an error there)
     r = subprocess.run([cc, "-std=c11", "-Wall", "-Werror", "-pedantic", "-fsyntax-only",
-                        "-I", str(_REPO / "src" / "c"), str(f)],
+                        "-DDVS_STATIC", "-I", str(_REPO / "src" / "c"), str(f)],
                        capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stderr
 

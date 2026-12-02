@@ -7,6 +7,8 @@ must not overwrite each other.
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 from tests.perf import tools
 
 
@@ -63,7 +65,7 @@ def test_latest_fetches_the_newest_release(tmp_path):
     got = tools.latest(tmp_path, "sim", get=_feed(tmp_path))
     v = got["verilator-sc"]
     assert v["src"] == "latest" and v["version"] == "5.060"
-    assert v["path"].endswith("verilator-bin@5.060/verilator/bin/verilator")
+    assert Path(v["path"]).as_posix().endswith("verilator-bin@5.060/verilator/bin/verilator")
 
 
 def test_latest_falls_back_to_the_pin(tmp_path):
