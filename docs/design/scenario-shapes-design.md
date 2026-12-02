@@ -151,6 +151,19 @@ failed-assumption core today (`growing-problems-design.md` §3). Adding one
 it, the only sound fallback is to grow every open demand, which is W^d
 again.
 
+**As built (G1c/G1d, 2026-12-01): a grow literal, not a core.** Each
+demand that can grow has a grow literal `g`, and the demand is
+`sum(b) + g == 1`. `g` is decided before every other variable and tried 0
+first (`dvs_solver_mark_first`), so a solution sets it only where the
+bindings offered so far cannot serve the demand. The demands whose `g` is
+1 are a correction set: grow exactly those. Growing turns `g` into
+`sum(new b) == g`, one instance of each template that may serve, and each
+demand grows once, since another instance of a template offers nothing the
+first does not. Unsat with every unspent `g` free is unsat at any size.
+This needs no assumption levels in the search, which a core over pinned
+literals would. `dv_solve/arrange.py`; measured in
+`growing-problems-plan.md`.
+
 **Stage B (only if measured to be needed):** grow inside the search, at the
 conflict, as §4.5 of the growing-problems design describes.
 
@@ -233,6 +246,224 @@ runs today):
 A stream instance starts in parallel with its partner (`_start_partner`),
 not before it.
 
+### 5.2a As built (G4b, 2026-12-02)
+
+Behind `PSSToScenarioPass(shapes=True)`, or `ZSP_SHAPES=1`; off by
+default. ir-core `action_tree._shape_nodes`, be-bc
+`interp/shape_infer.py`, pssc `tests/unit/integration/test_shape_infer.py`,
+`bench/infer_buffer/run.py`.
+
+- **No dynamic nodes.** Step 3 above is replaced by something cheaper.
+  Each consumer's unbound buffer input gets ONE hidden node per viable shape
+  that may take part, at any depth (the port's candidates, then those of
+  each shape's inputs; a shape with a stream port was left out until G4c, §5.2c). The
+  node runs every instance of its shape in the arrangement, one after
+  another. Instances never overlap: each runs to completion before the
+  consumer is solved again. So the tree grows by consumers × shapes, not
+  by depth. A consumer whose instance its solve chooses keeps the
+  planner's hidden nodes.
+- **The arrangement** (`ShapeInfer._arrange`) runs when no completed object
+  fits, where `_infer_next` probed. It is a fresh context of the consumer's
+  cone with its constraints in force; the pins become constraints
+  (`Arrangement.fix`), since `reset` drops pins. Each shape node is a
+  template: the shape's constraints, without soft and dist ones (the
+  instance's own solve honours them), and each non-rand field it reads at
+  its constant initial value. The consumer's rand input leaves are the
+  root demand. Each instance's input is offered the completed objects of
+  its pool (`Arrangement.offer`). Ports pair leaves by name below the
+  reference.
+- **Running it.** The instances are queued producers first. Each runs as
+  an inferred child (`_run_inferred`), with its constraints in force
+  (`infer_on`) and with pins on only the matched leaves that the consuming
+  side's constraints read. Every other value is chosen again by its own
+  solve. The arrangement's solution shows that one exists, and a value
+  that bc places at the solve, such as an address claim kept apart by the
+  ledger, is not fixed by the arrangement. An arrangement is made once per
+  traversal. An object that still does not fit after its producers have
+  run is an error.
+- **Locks (§5.3).** A shape node whose claims cannot be granted at the
+  time of the solve is left out of the arrangement. This is its cone solved
+  alone, with the holds pinned.
+- **Variety (LRM 18.2).** A binding literal is a guard and is tried 0
+  first, so the order in which a demand's candidates are offered decides
+  among equals. That order is drawn from the seed. With a fixed order,
+  every seed gave the same chain. With a seeded order, growth wanders
+  through small steps, so chains are longer and use more instances. The
+  limit is 1,024 instances.
+- **Measured.** The corpus inference cases and the whole bc compliance set
+  give the same verdicts with the switch on and off: 1,478 pass both ways,
+  with 374 arrangements, all solved. `bench/infer_buffer/run.py` at
+  W = 8, d = 20 runs in 19-351 ms over 6 seeds, with 26-104 actions. The
+  hidden tree already fails at W = 2, d = 3. On a failure, the message
+  names the candidates and says whether none can serve at any depth or the
+  limit was passed.
+- **Not done.** Early `pre_solve` (§5.4): a non-rand field with no constant
+  initial value is left free in the template. The failure explanation names
+  no constraints. The planner's cores span hidden nodes, and an
+  arrangement has none yet. Images: shapes are in memory only, and writing
+  an image of a tree with shape nodes is refused. The pssc tests that
+  inspect the hidden tree, or run from an image, fail with the switch on
+  (listed in `growing-problems-plan.md`).
+
+### 5.2b Growth: shortest chains first (2026-12-02)
+
+Owner ruling on §9 question 8: prefer shorter chains, generally. A
+region may later carry an inference limit of its own.
+
+- **Level growth** (`dv_solve/arrange.py`, `growth="levels"`, the
+  default). The scenario's demands are level 0. An instance at level L+1
+  serves a demand at level L, and its inputs are demands at level L+1.
+  When a demand at the deepest level grows, the whole next level is added:
+  one instance of each template that a demand there may extend, offered
+  to every one of them. An instance serves at most one demand. A demand
+  above the deepest level that still needs more (two demands of a level
+  want one template) gets instances of its own, once. So a round adds a
+  level, not a path, and every chain up to the depth built is in the
+  problem.
+- **A round** asks three questions in turn (`_solve_levels`). (1) Is there
+  a solution in the levels built, every grow literal pinned 0? This step
+  has a budget of `short_restarts` (1) restarts. (2) Does the next level
+  help? The grow literals above the deepest level are pinned 0, and those
+  at the deepest level are tried 0 first but not decided first
+  (`dvs_solver_set_mark`, `DVS_MARK_ZERO`), so a path that ends in one is
+  no conflict. (3) Only when (2) is unsat: which demands need instances
+  of their own? Every grow literal is free there, so unsat means unsat at
+  any size. When a level is added, the old grow literal of each demand is
+  defined by the new bindings and a new one. It goes back to an ordinary
+  variable (`DVS_MARK_NONE`), or, decided 0 first, it would keep the new
+  level out.
+- **Past `max_levels` (4)** the answer is `SOLVE_DEEPER`. The caller then
+  grows by path (`growth="path"`, G1d's growth) in a context of its own.
+  A level costs a solve or two over every instance so far, and continued
+  in place, path growth loses its preference for closing a chain and
+  wanders up to the limit.
+- **What "shortest" means here.** Where structure decides the depth (which
+  shapes can produce what), step 1 finds the shortest chain: the oracle
+  test holds it to the exact minimum on 150 random template sets with no
+  level cap. Where values decide it, step 1 may miss it within its budget.
+  On `bench/infer_buffer` the shortest chain past depth 2 is a single
+  exact sequence of values, and step 1 found it only at small depths. A
+  bigger budget did not help (1 to 64 restarts gave the same chains). The
+  reason: an instance's constraints hold only once its presence is
+  decided, so before that its leaves are unbounded, and nothing bounds a
+  demand by what its suppliers can give. A propagator over a demand's
+  suppliers (the hull of their bounds, which I built and removed) had
+  nothing to work with for the same reason. Bounds conditional on
+  presence would fix it. That is a larger dv-solve change, not made.
+- **Measured** (`bench/infer_buffer/run.py`, 6 seeds). W = 4, d = 3: S T4 T4
+  on every seed (before: up to 5 transforms). W = 4, d = 7 and W = 8,
+  d = 8: 9-26 and 10-40 actions, as before, since the chain is past 4
+  levels. W = 8, d = 20: as G4b in actions (26-104), in 37-384 ms
+  (G4b: 19-351 ms); `bench/infer_buffer/results.log`. dv-solve
+  `bench/arrange_tree.py` (fixed candidate order): the shortest chain
+  on every case, 20 instances at W = 8, d = 20 in 36-39 ms.
+
+### 5.2c As built (G4c, 2026-12-02)
+
+Streams through shapes, behind the same switch. ir-core
+`action_tree._shape_nodes`, `shapes.py` (`_filter`); be-bc
+`shape_infer.py` (`_arrange_in`, `stream_step`); pssc
+`test_shape_infer.py`.
+
+- **A shape with a stream port takes part.** Its stream port is one more
+  demand, partnered by another shape exactly once. The static filter now
+  also needs each stream port to have a viable partner of another shape:
+  a greatest fixpoint over the buffer filter's least one, since two
+  partners may need each other.
+- **Two roles, two templates.** In its chain role a shape serves a buffer
+  input, and every input of its own is a demand, its stream included. In
+  its partner role it serves a stream with its stream port, which is then
+  no demand. Stage A takes shapes with at most one stream port, so a
+  stream group is a pair. A partner is never of the same shape, since
+  one hidden node runs one instance at a time and a pair runs together.
+- **Running a pair.** The partner's producers run first, as any
+  instance's. The owner then runs with its stream's leaves pinned and
+  starts the partner once it is solved (`_start_partner`, as
+  `stream_infer` partners start today). The partner's stream leaves are
+  pinned to the same values. The pair solve apart and exchange one
+  object (13.2).
+- **A stream nothing in the activity partners** (an explicit traversal's)
+  gets shape nodes too (`tree.stream_shapes`), and its solve arranges
+  them, replacing `stream_infer`'s probe. This lifts the limit to an
+  action traversed once (`_stream_pairing`): with shapes on, an action
+  traversed at several places, none of them in a parallel or schedule
+  block, is partnered at each traversal. Paired streams of such an action
+  are still refused.
+- **The limits lifted.** An inferred action whose stream needs a partner
+  (was refused at lowering) and a stream of an action traversed more than
+  once (was refused). Each was a calibrated test, refused with shapes off,
+  until G4d retired the hidden tree (§5.2d).
+- **Not done.** Shapes with more than one stream port. Partners of
+  different shapes than their owner only (no same-type pair). The
+  component of a partner started by an inferred owner is computed as
+  `_inferred_child` does for any inferred node, which assumes one
+  component instance; a model with several is untested.
+
+### 5.2d As built (G4d, 2026-12-02)
+
+Shapes are the only way a buffer producer or a stream partner is
+inferred; the switch is gone. Owner ruling on scope: buffers and streams
+now, state chains stay on the hidden writer nodes (§5.5, §9 question 3),
+and images refuse shapes until G7 (done since, §5.2e).
+
+- **Retired.** The hidden buffer and stream-partner nodes
+  (`ScBufferPick.infer`, `ScActionNode.stream_infer`), bc's
+  `_stream_pick`, the buffer path of `_infer_next`, and the hidden tree's
+  "why" for a buffer input (`_why_producers`). `PSSToScenarioPass(shapes=)`
+  and `ZSP_SHAPES` are removed. A state input keeps its writer nodes, so
+  `InferPlanner` (state candidates and the INFER flow problems),
+  `_infer_next`'s state path and `_chain_probe` stay. A state writer's own
+  buffer inputs are fed through shapes. The image's stream-partner group
+  stays in the format, empty.
+- **Several candidate instances.** A consumer whose input has a pool per
+  candidate component instance gets shape nodes per instance. When its
+  instance is a choice of its cone, the arrangement tries one instance at a
+  time, in an order drawn from the seed, with the choice fixed to it, and
+  each shape node carries an INFER constraint tying the consumer's choice
+  to its instance (as the hidden nodes did, M9b1c).
+- **Component attributes in a shape.** A type constraint reading
+  `comp.f` was the cone's only, so a shape left it out and an arrangement
+  could choose a producer value its own solve then refused. The type's
+  problem now keeps such constraints aside (`comp_constraints`, in memory),
+  and the shape table makes each `comp.f` a variable past the object's
+  slots (`ScShape.comp_reads`), which bc pins to the attribute's value in
+  the shape's instance when it builds the template. A list attribute
+  leaves the constraint out, as before.
+- **Refused, located.** A port only actions with more than one stream
+  reference may serve (Stage A: a stream group is a pair).
+- **Not done.** As §5.2a-c: early `pre_solve`, the arrangement's "why"
+  (a failure names the candidates, no conflict), images (G7, done:
+  §5.2e), shapes with more than one stream port, same-type pairs.
+
+### 5.2e As built (G7, 2026-12-02)
+
+An image carries what an arrangement reads, and pyvm infers from an image
+as it does in memory: the same chain from the same seed (bench
+`bench/infer_buffer`, `--image`).
+
+- **The shape section.** `zbc_act.shape0` (the record's old pad word)
+  indexes a block of the ACT section's u32 lists: the streams partnered
+  through shapes (`stream_shapes`), the shapes a run reads (each shape
+  node's and each consumer's own: ports, leaves, candidates; not their
+  constraints), each shape node's template, and its consumers' cones'
+  read sets (an image keeps no constraint to compute `con_vars` from).
+  A template is a dv-solve problem blob in the ACT blob area, built at
+  write time where the constraints are (bc `shape_infer.shape_template`).
+  The reader rebuilds `tree.shapes` (`ImageShapes`, `of` only),
+  `shape_nodes`, `stream_shapes` and `shape_templates`; an image read and
+  written back is the same bytes. The inert shape nodes of G4d are gone.
+- **Component attributes.** A template no longer bakes in `comp.f`'s
+  value, which exists only once the component tree is constructed: the
+  attribute stays a template variable, and the arrangement fixes it per
+  instance, guarded by the instance's presence (dv-solve
+  `Arrangement.template(fixed=)`). The in-memory path does the same, so
+  one template serves both.
+- **rt-eng.** Guard only (owner direction: the C engine may lag). It
+  refuses at load an image whose shape section counts a stream partner
+  (`act_infers_streams`, "action inference ... not supported"); an
+  inferred buffer producer still fails at the solve that needs one, as
+  before ("may need an inferred action").
+
 ### 5.3 Order and resources
 
 - A buffer binding orders the producer before the consumer. Within one
@@ -244,6 +475,66 @@ not before it.
   bc does today. Parallel footprints keep treating inferred lockers as
   optional (`_optional_locker`). The disjunctive and cumulative propagators
   of G5 later let a scenario shape plan around locks.
+
+### 5.3a As built (G5, 2026-12-02)
+
+**What failed.** A branch of a `parallel` whose consumer's only
+producers lock an instance that the branch's footprint leaves it none
+of. Examples: `parallel { hold; read; }` with one `rs_s` instance, and
+`read`'s only producer locking it; or two `read`s sharing one instance.
+The candidates were filtered out (`_grantable`), the demand had nothing
+to serve it, and dv-solve's private `_Unsat` escaped from
+`Arrangement.demand`. The LRM allows these models: an inferred action
+"could be inferred at any point in the schedule prior to the start of"
+its consumer (3.1 p. 57, Figure 1), and resources "may limit which
+actions actually get inferred" (p. 63), never whether a scenario exists.
+
+**Owner ruling (2026-12-02):** hoisting first, decomposed. Write the
+C global propagators only if a bench shows the decomposition is slow.
+
+**As built:**
+
+- dv-solve: a demand that nothing can serve is recorded
+  (`Arrangement.unsat`), and `solve` returns `SOLVE_UNSAT` for it
+  (`test_arrange.py`). bc then reports it as any failed arrangement:
+  located, with its candidates.
+- be-bc (`Activation.par_infer`, called at the parallel's
+  `SCOPE_ENTER`): this reuses the atomic block's mechanism (M9a7). It
+  runs after the footprints are dealt. It asks each traversal in a
+  branch that no completed object feeds, and whose shape candidates lock
+  a pool the branches share (`_hoist_cands`), whether its arrangement
+  can be made in its branch. That is a dry arrangement, so the existing
+  footprint and grant filter decide it. If the arrangement can be made,
+  it stays in the branch, as before (a parallel that ran before G5 keeps
+  its trace). If not, it is arranged with the parallel's footprints set
+  aside (`_hoisting`), and its instances run before the parallel, one at
+  a time. The block is entered again after each, so the footprints are
+  dealt again, and a claim the hoisted action made is not concurrent
+  with the branches (`entered_at` has moved past it). A hoisted node
+  (`Activation.hoisted`) is held to no footprint of that parallel or of
+  a block in it (`_fp_mask`). An action earlier in the block counts as
+  feeding a traversal only if it is not concurrent with it (`_unfed(par=)`).
+- Placement is per consumer's chain: all of it before the parallel, or
+  all of it in the branch. So "a hoisted instance's producers are
+  hoisted" holds by construction, and no precedence constraint is needed.
+  Locks are not arrangement variables: the grant filter
+  (`_grantable`), with or without the parallel's footprints, still
+  decides which candidates take part. That is all the decomposition
+  needs here. A placement bit per instance in the arrangement (hoist
+  only the locking producer, run the rest in the branch) is the next
+  refinement. It needs the claims' instance variables in the
+  templates, which shapes do not carry yet.
+- Tests (pssc `test_shape_infer.py`): a producer the branch cannot lock
+  for; a chain whose source locks; two branches sharing one instance
+  (one producer before the parallel, both reads take its object); and
+  producers that can lock in their branches staying there. Each runs
+  from the model and from its image (the hoisting is run time only),
+  and each fails with the pending fault `par-hoist` on.
+- Not done: `schedule` blocks (bc builds footprints for `parallel` only);
+  hoisting past an enclosing block (only to just before the parallel);
+  a random choice between the two placements when both are possible (the
+  LRM allows either; bc keeps the branch); the C engine, which refuses
+  activations.
 
 ### 5.4 Values set by exec blocks (LRM 13.4.12, 13.4.13, 11.3.1.1)
 
@@ -396,21 +687,27 @@ cones, and the open questions of §9 worked through: pssc
 | Step | What |
 |---|---|
 | G1a | dv-solve: guarded `add_constraint`; absent groups are not decisions. **Done** 2026-12-01: `dvs_solver_add_constraint_guarded`, `SolveCtx.add_constraint(guard=)`, `tests/unit/test_add_guarded.py`; findings in §6.2 |
-| G1b | dv-solve: templates and `instantiate` (C, Python, image-serializable form) |
-| G1c | dv-solve: failed-assumption core over pinned literals |
-| G1d | dv-solve: demands, `offer`/`extend`/`share`, Stage A growth; harness |
-| G4a | ir-core: `ScShape` table and the static filter, built beside the hidden tree |
-| G4b | bc: buffer inference through shapes, behind a switch: early `pre_solve` for types where it governs bind legality, the re-check after `post_solve` (§5.4); corpus equivalence and the new bench |
-| G4c | bc: streams through shapes; lift the stream limits |
-| G4d | Retire the hidden tree, `_infer_next`, `_chain_probe` and `_stream_pick` |
-| G7 | rt-eng: shapes from the image |
+| G1b | dv-solve: templates and `instantiate` (C, Python, image-serializable form). **Done** 2026-12-01: `dvs_instance.c`; the template is a problem image, so it serializes as one |
+| G1c | dv-solve: what to grow. **Done** 2026-12-01 as grow literals (§4.3, "As built"), not a failed-assumption core |
+| G1d | dv-solve: demands, `offer`/`extend`/`share`, Stage A growth; harness. **Done** 2026-12-01: `dv_solve/arrange.py`, `tests/unit/test_arrange.py`; sharing off by default (§9, question 1) |
+| G4a | ir-core: `ScShape` table and the static filter, built beside the hidden tree. **Done** 2026-12-01: ir-core `xf/pss_lower/shapes.py` (`tree.shapes`, per export: explicit candidates depend on its activity); pssc `test_shape_table.py` holds the filter to the planner on every corpus inference case, with no depth cap. Not yet in a shape: a compound's sub-actions, the component choice, enclosing-scope constraints, resource ports, the residual's satisfiability (bc's, at registration) |
+| G4b | bc: buffer inference through shapes, behind a switch: early `pre_solve` for types where it governs bind legality, the re-check after `post_solve` (§5.4); corpus equivalence and the new bench. **Done (Stage A) 2026-12-02**, as built in §5.2a; early `pre_solve`, the shapes "why", and images are not done (§5.2a) |
+| G4c | bc: streams through shapes; lift the stream limits. **Done (Stage A) 2026-12-02**, as built in §5.2c; with it, growth by level, shortest first (§5.2b, §9 question 8) |
+| G4d | Retire the hidden tree, `_infer_next`, `_chain_probe` and `_stream_pick`. **Done 2026-12-02** for buffers and streams (§5.2d); state chains keep their writer nodes, `_infer_next`'s state path and `_chain_probe` (owner ruling) |
+| G5 | Inferred producers before a `parallel` when their locks cannot be had in the branch. **Done 2026-12-02** as hoisting (owner ruling: decomposed; C propagators only if measured slow), as built in §5.3a |
+| G7 | Shapes from the image. **Done 2026-12-02** for pyvm, as built in §5.2e; rt-eng refuses what it cannot run (a stream partner at load, a buffer producer at its solve) |
 
 ## 9. Open questions
 
 1. **Sharing.** Should a demand be offered an instance that already serves
    another demand (LRM Figure 5)? It costs one binding literal per (demand,
    compatible instance) and widens the variety. Proposal: yes, within one
-   cone.
+   cone. **Measured (G1d):** offering every earlier instance, with order
+   variables to keep it acyclic, is correct but times out at W = 8, d = 10
+   (12 ms at d = 20 without it): the search tries bindings among
+   interchangeable instances that only the order variables refute. Sharing
+   needs an encoding without that symmetry, such as offering only
+   committed objects and explicit outputs (which need no order variables).
 2. **Arrangement scope.** One scenario shape per consumer solve, or per cone
    (all of a cone's demands at its first solve)? Per cone lets two consumers
    share a producer and see each other's choices. Proposal: per cone, with
@@ -433,3 +730,11 @@ cones, and the open questions of §9 worked through: pssc
 7. **Propagator id width.** Widen `prop_id` beyond 16 bits, or hold every
    piece under 65,535 propagators by the cut points alone? The second keeps
    the engine as it is. The first is a safety margin for large cones.
+8. **Growth bias.** With a seeded candidate order, growth reaches long
+   chains of small steps (104 actions where 26 would do at W = 8,
+   d = 20). The LRM does not ask for short chains, but a test writer may
+   expect them, and each round adds W + 1 instances per open demand.
+   Should growth prefer fewer instances: grow breadth-first by round, or
+   weight the grow literals? **Answered (owner, 2026-12-02):** prefer
+   shorter chains, generally; a region may later carry an inference
+   limit. Built as level growth (§5.2b).

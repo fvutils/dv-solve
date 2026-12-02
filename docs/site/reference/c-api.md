@@ -1134,6 +1134,63 @@ the group with the constraints.
   context with a domain in [0, 1].
 ```
 
+```{c:function} int dvs_solver_mark_first(dvs_ctx_t *ctx, uint32_t var)
+Decide the 0/1 variable `var` before every unmarked variable, and try 0
+first, as a group's presence is. Among marked variables the usual order
+holds. A {c:func}`dvs_solver_restore` to a checkpoint taken before `var`
+was declared drops the mark. It is for a literal that relaxes a
+constraint, such as the grow literal of a demand (`dv_solve.arrange`): such
+a literal is 1 in a solution only when the decisions before it cannot make
+it 0.
+
+:returns: 0; {c:macro}`DVS_COMPILE_BAD_VAR` if `var` is not a variable of
+  the context whose domain lies in [0, 1]; or {c:macro}`DVS_COMPILE_NOMEM`.
+```
+
+```{c:function} int dvs_solver_set_mark(dvs_ctx_t *ctx, uint32_t var, int mark)
+Set how the 0/1 variable `var`, which is no group's presence, is decided:
+`DVS_MARK_NONE` (as any other variable), `DVS_MARK_ZERO` (tried 0 first,
+in the usual order) or `DVS_MARK_FIRST` (as
+{c:func}`dvs_solver_mark_first`). It is for grow literals whose role
+changes between solves (`dv_solve.arrange`, level growth): one that other
+constraints come to define goes back to NONE, and one that relaxes a
+demand at the deepest level is ZERO.
+
+:returns: 0; {c:macro}`DVS_COMPILE_BAD_VAR` if `var` is not a 0/1 variable
+  of the context or `mark` is none of the three; or
+  {c:macro}`DVS_COMPILE_NOMEM`.
+```
+
+```{c:function} int dvs_solver_add_template(dvs_ctx_t *ctx, const dvs_problem_t *p)
+Keep problem `p` as a *template*: constraints over its own variables
+0..n−1, which {c:func}`dvs_solver_instantiate` copies onto fresh variables
+(scenario-shapes design 4.2). `p` is copied and may be freed. Templates
+outlive checkpoints.
+
+:returns: The template's id (0, 1, ...); {c:macro}`DVS_COMPILE_ADD_UNSUPPORTED`
+  if `p` has soft constraints, distributions, all-different constraints,
+  arrays, imports, exports or solve-before edges; {c:macro}`DVS_COMPILE_BAD_VAR`
+  if its variables are not 0..n−1; or {c:macro}`DVS_COMPILE_NOMEM`.
+```
+
+```{c:function} uint32_t dvs_template_n_vars(const dvs_ctx_t *ctx, uint32_t tid)
+The number of variables of template `tid`, or 0 if there is none.
+```
+
+```{c:function} int dvs_solver_instantiate(dvs_ctx_t *ctx, uint32_t tid, uint32_t *presence, uint32_t *base)
+Add an *instance* of template `tid`: a new 0/1 presence variable, then one
+new variable per template variable, constrained as the template says while
+the presence is 1. The new variables are a group whose presence it is, as
+with {c:func}`dvs_solver_add_constraint_guarded`. `*presence` receives the
+presence's id and `*base` the id of the instance's variable 0, which is
+`*presence + 1`; the compiled constraints may add auxiliary variables after
+them. A {c:func}`dvs_solver_restore` to a checkpoint taken before the call
+removes the instance.
+
+:returns: As {c:func}`dvs_solver_add_constraint_guarded`;
+  {c:macro}`DVS_COMPILE_BAD_VAR` for an unknown template.
+```
+
 ```{c:function} int dvs_solver_add_reach(dvs_ctx_t *ctx, uint32_t n_layers, uint32_t n_fields, const uint32_t *layer_vars, const uint32_t *label_vars, uint32_t n_states, const int64_t *states, uint32_t n_edges, const uint32_t *edge_from, const int64_t *edge_label, const uint32_t *edge_to)
 Constrain a chain of layers to a path in an explicit graph. Layer k is
 `n_fields` variables (`layer_vars`, layer after layer); step k, between

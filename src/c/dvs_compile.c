@@ -5786,6 +5786,30 @@ static void _grp_forget_from(dvs_ctx_t *ctx, uint32_t base) {
     }
 }
 
+int dvs_solver_mark_first(dvs_ctx_t *ctx, uint32_t var) {
+    if (!ctx || var >= ctx->n_vars) return DVS_COMPILE_BAD_VAR;
+    var = _resolve(ctx, var);           /* the variable decided */
+    const Variable *v = &ctx->vars[var];
+    if (v->width == 0 || var_lo64(ctx, v) < 0 || var_hi64(ctx, v) > 1)
+        return DVS_COMPILE_BAD_VAR;
+    if (_grp_reserve(ctx, var + 1u) != 0) return DVS_COMPILE_NOMEM;
+    ctx->grp_pres[var] = 2;
+    return 0;
+}
+
+int dvs_solver_set_mark(dvs_ctx_t *ctx, uint32_t var, int mark) {
+    if (!ctx || var >= ctx->n_vars) return DVS_COMPILE_BAD_VAR;
+    if (mark == DVS_MARK_FIRST) return dvs_solver_mark_first(ctx, var);
+    if (mark != DVS_MARK_NONE && mark != DVS_MARK_ZERO) return DVS_COMPILE_BAD_VAR;
+    var = _resolve(ctx, var);
+    const Variable *v = &ctx->vars[var];
+    if (v->width == 0 || var_lo64(ctx, v) < 0 || var_hi64(ctx, v) > 1)
+        return DVS_COMPILE_BAD_VAR;
+    if (_grp_reserve(ctx, var + 1u) != 0) return DVS_COMPILE_NOMEM;
+    ctx->grp_pres[var] = (uint8_t)mark;
+    return 0;
+}
+
 void dvs_grp_trim(dvs_ctx_t *ctx) {
     if (ctx && ctx->grp_of) _grp_forget_from(ctx, ctx->n_vars);
 }
@@ -5795,7 +5819,7 @@ void dvs_grp_trim(dvs_ctx_t *ctx) {
 static int _grp_add_members(dvs_ctx_t *ctx, uint32_t guard, uint32_t base,
                             uint32_t end) {
     if (_grp_reserve(ctx, end > guard + 1u ? end : guard + 1u) != 0) return -1;
-    ctx->grp_pres[guard] = 1;
+    if (!ctx->grp_pres[guard]) ctx->grp_pres[guard] = 1;
     if (base >= end) return 0;
     uint32_t absent = _invert_guard(ctx, guard);
     if (absent == EXPR_NULL) return -1;

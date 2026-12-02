@@ -24,6 +24,9 @@ SOLVE_OK      = 0
 SOLVE_UNSAT   = 1
 SOLVE_TIMEOUT = 2
 
+MARK_NONE, MARK_ZERO, MARK_FIRST = 0, 1, 2
+"""How a 0/1 variable is decided (:meth:`SolveCtx.set_mark`)."""
+
 # dvs_solver_set_engine values (DVS_ENGINE_* in dv_solve.h)
 ENGINES = {"auto": 0, "cdcl": 1, "bitblast": 2}
 
@@ -358,6 +361,52 @@ class SolveCtx:
         if guard is not None:
             return self._lib.dvs_solver_add_constraint_guarded(self._ctx, sp_ptr, guard)
         return self._lib.dvs_solver_add_constraint(self._ctx, sp_ptr)
+
+    def mark_first(self, var_id: int) -> int:
+        """Decide the 0/1 variable *var_id* before every unmarked one, trying
+        0 first (``dvs_solver_mark_first``). Returns 0, or -4 if it is not a
+        0/1 variable of the context."""
+        return self._lib.dvs_solver_mark_first(self._ctx, var_id)
+
+    def set_mark(self, var_id: int, mark: int) -> int:
+        """How the 0/1 variable *var_id*, which is no group's presence, is
+        decided (``dvs_solver_set_mark``): :data:`MARK_NONE`,
+        :data:`MARK_ZERO` (tried 0 first) or :data:`MARK_FIRST` (as
+        :meth:`mark_first`). Returns 0, or -4 for a bad id or mark."""
+        return self._lib.dvs_solver_set_mark(self._ctx, var_id, mark)
+
+    def add_template(self, problem) -> int:
+        """Keep *problem*, a SolveProblem over its own variables 0..n-1, as a
+        template that :meth:`instantiate` copies onto fresh variables.
+
+        Returns the template id (>= 0), or a negative code: -7 if it has
+        soft constraints, distributions, all-different constraints, arrays
+        or solve-before edges, -4 if its variables are not 0..n-1.
+        """
+        sp_ptr = getattr(problem, "_sp", None)
+        if sp_ptr is None:
+            sp_ptr = ctypes.cast(problem, ctypes.c_void_p).value
+        return self._lib.dvs_solver_add_template(self._ctx, sp_ptr)
+
+    def template_n_vars(self, tid: int) -> int:
+        """The number of variables of template *tid* (0 if there is none)."""
+        return self._lib.dvs_template_n_vars(self._ctx, tid)
+
+    def instantiate(self, tid: int):
+        """Add an instance of template *tid*: a 0/1 presence variable ``e``
+        and the template's variables at ``base..base+n-1``, constrained as
+        the template says while ``e`` is 1 (a group, as with a guarded
+        :meth:`add_constraint`).
+
+        Returns ``(e, base)``; raises ``RuntimeError`` with the add's code if
+        it fails. A restore of an earlier checkpoint removes the instance.
+        """
+        e, base = ctypes.c_uint32(), ctypes.c_uint32()
+        rc = self._lib.dvs_solver_instantiate(self._ctx, tid, ctypes.byref(e),
+                                              ctypes.byref(base))
+        if rc != 0:
+            raise RuntimeError(f"instantiate({tid}): {rc}")
+        return e.value, base.value
 
     def add_reach(self, layers, labels, states, edges) -> int:
         """Constrain a chain of layers to a path in an explicit graph.

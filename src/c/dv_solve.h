@@ -299,6 +299,67 @@ DVS_API int dvs_solver_add_constraint_guarded(dvs_ctx_t *ctx, dvs_problem_t *p,
                                               uint32_t guard);
 
 /**
+ * Mark the 0/1 variable `var` to be decided before every unmarked one, and
+ * tried 0 first, as a group's presence is. Among the marked ones the usual
+ * order holds. A restore of a checkpoint from before `var` was declared
+ * drops the mark. For a literal that relaxes a constraint, such as the grow
+ * literal of a demand (dv_solve.arrange): it is 1 in a solution only when
+ * the decisions before it cannot make it 0.
+ *
+ * @return  0, DVS_COMPILE_BAD_VAR if `var` is not a variable of the context
+ *          whose domain lies in [0, 1], or DVS_COMPILE_NOMEM.
+ */
+DVS_API int dvs_solver_mark_first(dvs_ctx_t *ctx, uint32_t var);
+
+#define DVS_MARK_NONE  0   /**< decided as any other variable */
+#define DVS_MARK_ZERO  1   /**< tried 0 first, in the usual order */
+#define DVS_MARK_FIRST 2   /**< decided before every unmarked one, 0 first */
+
+/**
+ * Set how the 0/1 variable `var`, which is no group's presence, is
+ * decided: DVS_MARK_NONE, DVS_MARK_ZERO or DVS_MARK_FIRST (which is
+ * dvs_solver_mark_first()). For grow literals that change role between
+ * solves (dv_solve.arrange, level growth): a literal later defined by
+ * other constraints is NONE again, and one that only relaxes a demand at
+ * the deepest level is ZERO, so a path that ends in it is no conflict but
+ * the search still prefers 0.
+ *
+ * @return  0, DVS_COMPILE_BAD_VAR if `var` is not a 0/1 variable of the
+ *          context or `mark` is none of the three, or DVS_COMPILE_NOMEM.
+ */
+DVS_API int dvs_solver_set_mark(dvs_ctx_t *ctx, uint32_t var, int mark);
+
+/**
+ * Keep problem `p` as a TEMPLATE (docs/design/scenario-shapes-design.md
+ * 4.2): a set of constraints over its own variables 0..n-1, which
+ * dvs_solver_instantiate() copies onto fresh variables. `p` is copied and
+ * may be freed. Templates outlive checkpoints.
+ *
+ * @return  The template's id (0, 1, ...), DVS_COMPILE_ADD_UNSUPPORTED if `p`
+ *          has soft constraints, distributions, all-different constraints,
+ *          arrays, imports, exports or solve-before edges, DVS_COMPILE_BAD_VAR
+ *          if its variables are not 0..n-1, or DVS_COMPILE_NOMEM.
+ */
+DVS_API int dvs_solver_add_template(dvs_ctx_t *ctx, const dvs_problem_t *p);
+
+/** The number of variables of template `tid`, or 0 if there is none. */
+DVS_API uint32_t dvs_template_n_vars(const dvs_ctx_t *ctx, uint32_t tid);
+
+/**
+ * Add an INSTANCE of template `tid`: a new 0/1 presence variable, then one
+ * new variable per template variable, constrained as the template says
+ * while the presence is 1 (dvs_solver_add_constraint_guarded(): the new
+ * variables are a group whose presence it is). `*presence` receives its id
+ * and `*base` the id of the instance's variable 0, which is `*presence + 1`.
+ * A restore of a checkpoint taken before the call removes the instance.
+ *
+ * @return  as dvs_solver_add_constraint_guarded(); DVS_COMPILE_BAD_VAR for
+ *          an unknown template.
+ */
+DVS_API int dvs_solver_instantiate(dvs_ctx_t *ctx, uint32_t tid, uint32_t *presence,
+                                   uint32_t *base);
+
+/**
  * Reachability over an explicit transition graph (docs/design/
  * growing-problems-design.md 4.2). A chain of `n_layers` layers of
  * `n_fields` variables each (`layer_vars`, layer-major) and a label variable

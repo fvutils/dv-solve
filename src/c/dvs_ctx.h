@@ -352,6 +352,11 @@ typedef struct dvs_ctx_s {
     uint32_t          *grp_of;
     uint8_t           *grp_pres;
     uint32_t           grp_n;
+    /* Templates (dvs_instance.c, dvs_solver_add_template): each a copy of its
+     * problem image. They outlive checkpoints; dvs_solver_destroy frees
+     * them. */
+    struct dvs_template_s *tmpl;
+    uint32_t           n_tmpl, tmpl_cap;
     /* Static known bits [sk_n]: bit i of var v is sk_val[v]'s bit i wherever
      * sk_mask[v] has it set, in every solution (a top-level constraint of the
      * initial compile says so: _static_known_bits). Need no explanation. */
@@ -635,6 +640,8 @@ static inline void dvs_ctx_free(dvs_ctx_t *ctx, void *p, size_t sz) {
 }
 
 /** Variable *i*'s bounds narrowed: move it up the MRV heap (dvs_search.c). */
+/* Free the context's templates (dvs_instance.c). */
+void dvs_instance_free(dvs_ctx_t *ctx);
 void dvs_mrv_touch(dvs_ctx_t *ctx, uint32_t i);
 
 /** Make level_marks and decisions hold at least `n` levels. A fixed-pool

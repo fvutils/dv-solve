@@ -407,6 +407,7 @@ static inline int _is_defined(const dvs_ctx_t *ctx, uint32_t i) {
  *      deciding a and b first, and solves in microseconds deciding c first:
  *      the product is then fixed and a is drawn from its divisors).
  *   1  everything else.
+ * A variable marked by dvs_solver_mark_first() is tier 3 (_tier).
  * Operands of a two-variable product are NOT moved later, though they too
  * follow from a fixed product: deciding them after everything else changes
  * which values the rest is drawn with (`nb == nlb * sz` put a guarded
@@ -437,6 +438,8 @@ static void _build_dec_tier(dvs_ctx_t *ctx) {
 }
 
 static inline uint32_t _tier(const dvs_ctx_t *ctx, uint32_t i) {
+    /* 3: a presence marked first (dvs_solver_mark_first) */
+    if (ctx->grp_pres && i < ctx->grp_n && ctx->grp_pres[i] == 2) return 3u;
     return (ctx->dec_tier && i < ctx->dec_tier_n) ? ctx->dec_tier[i] : 1u;
 }
 
