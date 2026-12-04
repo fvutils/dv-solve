@@ -883,6 +883,23 @@ int dvs_smt2_emit_decls(const dvs_problem_t *p, DvsOBuf *out) {
 int dvs_smt2_emit_asserts(const dvs_problem_t *p, dvs_emit_var_type_fn fn,
                           void *ud, const char *prefix, uint32_t *def_counter,
                           DvsOBuf *out, unsigned *flags, char *why, size_t why_n) {
+    return dvs_smt2_emit_asserts_guarded(p, fn, ud, prefix, def_counter, out,
+                                         flags, why, why_n, EXPR_NULL);
+}
+
+/* `(= v<guard> 0)`, the guard being off. */
+static void _guard_off(E *e, uint32_t guard, DvsOBuf *o) {
+    ETy t;
+    _var_type(e, guard, &t);
+    dvs_ob_printf(o, "(= v%u ", guard);
+    dvs_smt2_emit_value(o, 0, t.w);
+    dvs_ob_str(o, ")");
+}
+
+int dvs_smt2_emit_asserts_guarded(const dvs_problem_t *p, dvs_emit_var_type_fn fn,
+                                  void *ud, const char *prefix, uint32_t *def_counter,
+                                  DvsOBuf *out, unsigned *flags, char *why,
+                                  size_t why_n, uint32_t guard) {
     E e;
     memset(&e, 0, sizeof(e));
     e.p = p; e.fn = fn; e.ud = ud;
@@ -913,9 +930,25 @@ int dvs_smt2_emit_asserts(const dvs_problem_t *p, dvs_emit_var_type_fn fn,
         _truth(&e, cs->root, &term);
         if (defs.n) dvs_ob_add(out, defs.p, defs.n);
         dvs_ob_str(out, "(assert ");
+        if (guard != EXPR_NULL) {
+            dvs_ob_str(out, "(or ");
+            _guard_off(&e, guard, out);
+            dvs_ob_str(out, " ");
+        }
         dvs_ob_add(out, term.p ? term.p : "", term.n);
+        if (guard != EXPR_NULL) dvs_ob_str(out, ")");
         dvs_ob_str(out, ")\n");
         r = cs->next;
+    }
+    /* An absent group's variables are at their lower bounds. */
+    for (dvs_expr_t r = guard != EXPR_NULL ? p->vars_head : EXPR_NULL; r != EXPR_NULL;) {
+        const VarSpec *vs = (const VarSpec *)dvs_pool_ptr((dvs_pool_t *)&p->pool, r);
+        dvs_ob_str(out, "(assert (or (not ");
+        _guard_off(&e, guard, out);
+        dvs_ob_printf(out, ") (= v%u ", vs->var_id);
+        dvs_smt2_emit_value(out, vs->lo, vs->width ? vs->width : 1);
+        dvs_ob_str(out, ")))\n");
+        r = vs->next;
     }
     for (dvs_expr_t r = p->allDiff_head; r != EXPR_NULL;) {
         const AllDiffSpec *ad = (const AllDiffSpec *)dvs_pool_ptr((dvs_pool_t *)&p->pool, r);

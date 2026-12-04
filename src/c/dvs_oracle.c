@@ -247,12 +247,19 @@ static void _declare(struct dvs_octx_s *c, const dvs_problem_t *p, DvsOBuf *out)
 }
 
 /* Translate `p`'s hard constraints into `out`. */
+static void _emit_guarded(struct dvs_octx_s *c, const dvs_problem_t *p,
+                          DvsOBuf *out, uint32_t guard);
 static void _emit(struct dvs_octx_s *c, const dvs_problem_t *p, DvsOBuf *out) {
+    _emit_guarded(c, p, out, EXPR_NULL);
+}
+
+static void _emit_guarded(struct dvs_octx_s *c, const dvs_problem_t *p,
+                          DvsOBuf *out, uint32_t guard) {
     char why[128];
     char prefix[32];
     snprintf(prefix, sizeof(prefix), "_c%llu_", (unsigned long long)c->id);
-    if (dvs_smt2_emit_asserts(p, _var_type, c, prefix, &c->defs, out,
-                              &c->flags, why, sizeof(why)) != 0) {
+    if (dvs_smt2_emit_asserts_guarded(p, _var_type, c, prefix, &c->defs, out,
+                                      &c->flags, why, sizeof(why), guard) != 0) {
         char msg[160];
         snprintf(msg, sizeof(msg), "not translated: %s", why);
         _break(c, msg);
@@ -420,7 +427,8 @@ void dvs_oracle_on_exclude(dvs_ctx_t *ctx, uint32_t var_id, int64_t value, int r
     c->depth = d;
 }
 
-void dvs_oracle_on_add(dvs_ctx_t *ctx, const dvs_problem_t *p, int rc) {
+void dvs_oracle_on_add(dvs_ctx_t *ctx, const dvs_problem_t *p, int rc,
+                       uint32_t guard) {
     struct dvs_octx_s *c = ctx ? ctx->oracle : NULL;
     if (!c || !p) return;
     if (rc < 0 && rc != DVS_COMPILE_UNSAT) return;     /* nothing was added */
@@ -428,7 +436,7 @@ void dvs_oracle_on_add(dvs_ctx_t *ctx, const dvs_problem_t *p, int rc) {
     c->n_softs += p->n_softs;
     DvsOBuf b = {0};
     _declare(c, p, &b);
-    _emit(c, p, &b);
+    _emit_guarded(c, p, &b, guard);
     if (!b.p) dvs_ob_str(&b, "");
     _push(c, OE_ADD, b.p);
 }

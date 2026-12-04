@@ -348,6 +348,18 @@ typedef struct dvs_ctx_s {
     uint8_t           *dec_tier;      /* [dec_tier_n] decision tier from the
                                        * multiply links; NULL: all equal  */
     uint32_t           dec_tier_n;
+    /* Groups (dvs_solver_add_constraint_guarded). grp_of[v] is the presence
+     * variable of the group v belongs to, or EXPR_NULL; grp_pres[v] is 1 for
+     * a presence variable. A member is a decision only once its presence is
+     * 1, and is fixed to its lower bound when it is 0. NULL: no groups. */
+    uint32_t          *grp_of;
+    uint8_t           *grp_pres;
+    uint32_t           grp_n;
+    /* Templates (dvs_instance.c, dvs_solver_add_template): each a copy of its
+     * problem image. They outlive checkpoints; dvs_solver_destroy frees
+     * them. */
+    struct dvs_template_s *tmpl;
+    uint32_t           n_tmpl, tmpl_cap;
     /* Static known bits [sk_n]: bit i of var v is sk_val[v]'s bit i wherever
      * sk_mask[v] has it set, in every solution (a top-level constraint of the
      * initial compile says so: _static_known_bits). Need no explanation. */
@@ -400,6 +412,14 @@ typedef struct dvs_ctx_s {
     uint32_t          *prop_constraint_id; /* constraint_id for each propagator */
     PropQueue          queue;         /* 16-level priority queue       */
     uint64_t           unassigned_mask; /* bit i set = var i unassigned */
+    /* The undecided variables as a heap in the order the MRV scan picks
+     * them (dvs_search.c _select_unassigned): a scan per decision made a
+     * solve O(N^2). Narrowed bounds sift a variable up (dvs_mrv_touch); a
+     * backtrack, or bounds set other than through the trail, drop it
+     * (mrv_valid = 0), and the next decision rebuilds it. */
+    uint32_t          *mrv_heap, *mrv_pos;
+    uint32_t           mrv_n, mrv_cap;
+    uint8_t            mrv_valid;
     Variable          *initial_vars;  /* saved copy at post-compile,
                                          * extended by incremental adds */
     uint32_t           initial_n_vars; /* entries of initial_vars in use */
@@ -622,9 +642,16 @@ static inline void dvs_ctx_free(dvs_ctx_t *ctx, void *p, size_t sz) {
     if (p) DVS_RELEASE(ctx->alloc, p, sz ? sz : 1);
 }
 
+/** Variable *i*'s bounds narrowed: move it up the MRV heap (dvs_search.c). */
+/* Free the context's templates (dvs_instance.c). */
+void dvs_instance_free(dvs_ctx_t *ctx);
+void dvs_mrv_touch(dvs_ctx_t *ctx, uint32_t i);
+
 /** Make level_marks and decisions hold at least `n` levels. A fixed-pool
  *  context cannot grow them. 0, or -1 (unchanged). */
 int dvs_ctx_reserve_levels(dvs_ctx_t *ctx, uint32_t n);
+/** Forget group membership of ids at or past n_vars (after a restore). */
+void dvs_grp_trim(dvs_ctx_t *ctx);
 /** Free the guard index (guard_ix); it is rebuilt on next use. */
 void dvs_guard_ix_free(dvs_ctx_t *ctx);
 

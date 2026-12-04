@@ -224,6 +224,7 @@ static void _solver_restore(dvs_ctx_t *ctx, uint32_t cp);
 void dvs_solver_restore(dvs_ctx_t *ctx, uint32_t cp) {
     int valid = cp < ctx->n_checkpoints;
     _solver_restore(ctx, cp);
+    dvs_grp_trim(ctx);
     if (valid && ctx->oracle) dvs_oracle_on_restore(ctx, cp);
 }
 

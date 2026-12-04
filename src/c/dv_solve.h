@@ -277,6 +277,124 @@ DVS_API int dvs_solver_exclude_value(dvs_ctx_t *ctx, uint32_t var_id, int64_t va
  */
 DVS_API int dvs_solver_add_constraint(dvs_ctx_t *ctx, dvs_problem_t *p);
 
+/**
+ * dvs_solver_add_constraint(), every constraint of `p` gated by `guard`, a
+ * 0/1 variable the context already has: each holds when `guard` is 1, and
+ * none when it is 0 (docs/design/scenario-shapes-design.md 4.1). A
+ * constraint that cannot hold makes `guard` 0, not the problem unsat.
+ *
+ * The variables `p` declares make a GROUP whose presence is `guard`. A
+ * member is a search decision only once `guard` is 1; when `guard` is 0 it
+ * is fixed to its lower bound and is never a decision. A presence variable
+ * the search decides is tried 0 first, so a group nothing requires ends
+ * absent. Constrain a member only through guarded adds of its group: an
+ * unguarded constraint over one still holds when the group is absent.
+ *
+ * @return as dvs_solver_add_constraint(); DVS_COMPILE_ADD_UNSUPPORTED also
+ *         when `p` has soft constraints, distributions or all-different
+ *         constraints, and DVS_COMPILE_BAD_VAR when `guard` is not a
+ *         variable of the context whose domain lies in [0, 1].
+ */
+DVS_API int dvs_solver_add_constraint_guarded(dvs_ctx_t *ctx, dvs_problem_t *p,
+                                              uint32_t guard);
+
+/**
+ * Mark the 0/1 variable `var` to be decided before every unmarked one, and
+ * tried 0 first, as a group's presence is. Among the marked ones the usual
+ * order holds. A restore of a checkpoint from before `var` was declared
+ * drops the mark. For a literal that relaxes a constraint, such as the grow
+ * literal of a demand (dv_solve.arrange): it is 1 in a solution only when
+ * the decisions before it cannot make it 0.
+ *
+ * @return  0, DVS_COMPILE_BAD_VAR if `var` is not a variable of the context
+ *          whose domain lies in [0, 1], or DVS_COMPILE_NOMEM.
+ */
+DVS_API int dvs_solver_mark_first(dvs_ctx_t *ctx, uint32_t var);
+
+#define DVS_MARK_NONE  0   /**< decided as any other variable */
+#define DVS_MARK_ZERO  1   /**< tried 0 first, in the usual order */
+#define DVS_MARK_FIRST 2   /**< decided before every unmarked one, 0 first */
+
+/**
+ * Set how the 0/1 variable `var`, which is no group's presence, is
+ * decided: DVS_MARK_NONE, DVS_MARK_ZERO or DVS_MARK_FIRST (which is
+ * dvs_solver_mark_first()). For grow literals that change role between
+ * solves (dv_solve.arrange, level growth): a literal later defined by
+ * other constraints is NONE again, and one that only relaxes a demand at
+ * the deepest level is ZERO, so a path that ends in it is no conflict but
+ * the search still prefers 0.
+ *
+ * @return  0, DVS_COMPILE_BAD_VAR if `var` is not a 0/1 variable of the
+ *          context or `mark` is none of the three, or DVS_COMPILE_NOMEM.
+ */
+DVS_API int dvs_solver_set_mark(dvs_ctx_t *ctx, uint32_t var, int mark);
+
+/**
+ * Keep problem `p` as a TEMPLATE (docs/design/scenario-shapes-design.md
+ * 4.2): a set of constraints over its own variables 0..n-1, which
+ * dvs_solver_instantiate() copies onto fresh variables. `p` is copied and
+ * may be freed. Templates outlive checkpoints.
+ *
+ * @return  The template's id (0, 1, ...), DVS_COMPILE_ADD_UNSUPPORTED if `p`
+ *          has soft constraints, distributions, all-different constraints,
+ *          arrays, imports, exports or solve-before edges, DVS_COMPILE_BAD_VAR
+ *          if its variables are not 0..n-1, or DVS_COMPILE_NOMEM.
+ */
+DVS_API int dvs_solver_add_template(dvs_ctx_t *ctx, const dvs_problem_t *p);
+
+/** The number of variables of template `tid`, or 0 if there is none. */
+DVS_API uint32_t dvs_template_n_vars(const dvs_ctx_t *ctx, uint32_t tid);
+
+/**
+ * Add an INSTANCE of template `tid`: a new 0/1 presence variable, then one
+ * new variable per template variable, constrained as the template says
+ * while the presence is 1 (dvs_solver_add_constraint_guarded(): the new
+ * variables are a group whose presence it is). `*presence` receives its id
+ * and `*base` the id of the instance's variable 0, which is `*presence + 1`.
+ * A restore of a checkpoint taken before the call removes the instance.
+ *
+ * @return  as dvs_solver_add_constraint_guarded(); DVS_COMPILE_BAD_VAR for
+ *          an unknown template.
+ */
+DVS_API int dvs_solver_instantiate(dvs_ctx_t *ctx, uint32_t tid, uint32_t *presence,
+                                   uint32_t *base);
+
+/**
+ * Reachability over an explicit transition graph (docs/design/
+ * growing-problems-design.md 4.2). A chain of `n_layers` layers of
+ * `n_fields` variables each (`layer_vars`, layer-major) and a label variable
+ * per step (`label_vars`, n_layers - 1 of them). The graph is `n_states`
+ * states, each `n_fields` values (`states`, state-major), and `n_edges`
+ * edges (`edge_from[e]`, `edge_label[e]`, `edge_to[e]`). It holds when
+ * every layer is a state of the graph and every step an edge whose label is
+ * the step's label variable. A step that may stay put needs an edge
+ * (s, l, s) for that.
+ *
+ * Variables must exist and be at most 63 bits wide. Added as
+ * dvs_solver_add_constraint() adds: a restore of an earlier checkpoint
+ * removes it.
+ *
+ * @return 0; -2 if it conflicts at once; -1 on a bad argument or no memory.
+ */
+DVS_API int dvs_solver_add_reach(dvs_ctx_t *ctx, uint32_t n_layers, uint32_t n_fields,
+                                 const uint32_t *layer_vars, const uint32_t *label_vars,
+                                 uint32_t n_states, const int64_t *states,
+                                 uint32_t n_edges, const uint32_t *edge_from,
+                                 const int64_t *edge_label, const uint32_t *edge_to);
+
+/**
+ * Every distinct value of the variables `proj` (1 to 16 of them) over the
+ * solutions of the context, as it stands (pins included): up to `max_sols`
+ * rows of `n_proj` values in `out`. Each solve is a clause-learning search
+ * of `seed` and `max_restarts`; the context is left as it was.
+ *
+ * @return the number of rows; -1 for a bad argument or no memory; -2 if a
+ *         solve gave up; -3 if there are more than `max_sols`.
+ */
+DVS_API int dvs_solver_enumerate(dvs_ctx_t *ctx, uint32_t n_proj, const uint32_t *proj,
+                                 uint32_t max_sols, int64_t *out, uint64_t seed,
+                                 uint32_t max_restarts);
+
 /** The number of variables in the context: those its problems declared and
  *  those the compile made for itself. A problem passed to
  *  dvs_solver_add_constraint() numbers its new variables from here. */

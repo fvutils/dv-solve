@@ -302,6 +302,7 @@ static LinIx *_index(dvs_ctx_t *ctx) {
 
 static void _store(dvs_ctx_t *ctx, uint32_t i, uint64_t lo, uint64_t hi) {
     Variable *v = &ctx->vars[i];
+    ctx->mrv_valid = 0;            /* not through the trail: the heap is stale */
     if (VAR_IS_TIER0(v->flags)) {
         v->lo = (int32_t)lo;
         v->hi = (int32_t)hi;

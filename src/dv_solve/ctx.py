@@ -24,6 +24,9 @@ SOLVE_OK      = 0
 SOLVE_UNSAT   = 1
 SOLVE_TIMEOUT = 2
 
+MARK_NONE, MARK_ZERO, MARK_FIRST = 0, 1, 2
+"""How a 0/1 variable is decided (:meth:`SolveCtx.set_mark`)."""
+
 # dvs_solver_set_engine values (DVS_ENGINE_* in dv_solve.h)
 ENGINES = {"auto": 0, "cdcl": 1, "bitblast": 2}
 
@@ -329,10 +332,21 @@ class SolveCtx:
             solutions.append(list(row))
         return n_ok, solutions
 
-    def add_constraint(self, aux_problem) -> int:
+    def add_constraint(self, aux_problem, guard: Optional[int] = None) -> int:
         """Add constraints from an auxiliary SolveProblem to this context.
 
         New variables it declares are numbered from :attr:`n_vars`.
+
+        With *guard*, a 0/1 variable the context has, every constraint holds
+        only when *guard* is 1, and one that cannot hold makes *guard* 0
+        rather than the problem unsat. The variables the problem declares
+        form a group whose presence is *guard*: a member is decided only
+        once *guard* is 1, and is fixed to its lower bound when *guard* is 0.
+        The search tries a presence variable at 0 first, so a group nothing
+        requires ends absent. Constrain members only through guarded adds of
+        their group. A guarded problem may not have soft constraints,
+        distributions or all-different constraints (-7); a *guard* that is
+        not a variable with a domain in [0, 1] is -4.
 
         Returns 0 on success, -1 if capacity exceeded, -2 if UNSAT, -3 for
         an unsupported width, -4 for an undeclared variable or one numbered
@@ -344,7 +358,100 @@ class SolveCtx:
         sp_ptr = getattr(aux_problem, "_sp", None)
         if sp_ptr is None:
             sp_ptr = ctypes.cast(aux_problem, ctypes.c_void_p).value
+        if guard is not None:
+            return self._lib.dvs_solver_add_constraint_guarded(self._ctx, sp_ptr, guard)
         return self._lib.dvs_solver_add_constraint(self._ctx, sp_ptr)
+
+    def mark_first(self, var_id: int) -> int:
+        """Decide the 0/1 variable *var_id* before every unmarked one, trying
+        0 first (``dvs_solver_mark_first``). Returns 0, or -4 if it is not a
+        0/1 variable of the context."""
+        return self._lib.dvs_solver_mark_first(self._ctx, var_id)
+
+    def set_mark(self, var_id: int, mark: int) -> int:
+        """How the 0/1 variable *var_id*, which is no group's presence, is
+        decided (``dvs_solver_set_mark``): :data:`MARK_NONE`,
+        :data:`MARK_ZERO` (tried 0 first) or :data:`MARK_FIRST` (as
+        :meth:`mark_first`). Returns 0, or -4 for a bad id or mark."""
+        return self._lib.dvs_solver_set_mark(self._ctx, var_id, mark)
+
+    def add_template(self, problem) -> int:
+        """Keep *problem*, a SolveProblem over its own variables 0..n-1, as a
+        template that :meth:`instantiate` copies onto fresh variables.
+
+        Returns the template id (>= 0), or a negative code: -7 if it has
+        soft constraints, distributions, all-different constraints, arrays
+        or solve-before edges, -4 if its variables are not 0..n-1.
+        """
+        sp_ptr = getattr(problem, "_sp", None)
+        if sp_ptr is None:
+            sp_ptr = ctypes.cast(problem, ctypes.c_void_p).value
+        return self._lib.dvs_solver_add_template(self._ctx, sp_ptr)
+
+    def template_n_vars(self, tid: int) -> int:
+        """The number of variables of template *tid* (0 if there is none)."""
+        return self._lib.dvs_template_n_vars(self._ctx, tid)
+
+    def instantiate(self, tid: int):
+        """Add an instance of template *tid*: a 0/1 presence variable ``e``
+        and the template's variables at ``base..base+n-1``, constrained as
+        the template says while ``e`` is 1 (a group, as with a guarded
+        :meth:`add_constraint`).
+
+        Returns ``(e, base)``; raises ``RuntimeError`` with the add's code if
+        it fails. A restore of an earlier checkpoint removes the instance.
+        """
+        e, base = ctypes.c_uint32(), ctypes.c_uint32()
+        rc = self._lib.dvs_solver_instantiate(self._ctx, tid, ctypes.byref(e),
+                                              ctypes.byref(base))
+        if rc != 0:
+            raise RuntimeError(f"instantiate({tid}): {rc}")
+        return e.value, base.value
+
+    def add_reach(self, layers, labels, states, edges) -> int:
+        """Constrain a chain of layers to a path in an explicit graph.
+
+        *layers* is a list of L lists of F variable ids (layer k's fields),
+        *labels* a list of L - 1 variable ids (step k's label), *states* a
+        list of N tuples of F values and *edges* a list of
+        ``(from_state, label, to_state)`` (indices into *states*). A step
+        that may stay put needs an edge ``(s, l, s)``. See
+        ``dvs_solver_add_reach``.
+
+        Returns 0, -2 if it conflicts at once, -1 on a bad argument.
+        """
+        L = len(layers)
+        F = len(layers[0]) if layers else 0
+        if any(len(l) != F for l in layers) or len(labels) != L - 1:
+            return -1
+        U32, I64 = ctypes.c_uint32, ctypes.c_int64
+        lv = (U32 * (L * F))(*[v for l in layers for v in l])
+        av = (U32 * max(1, L - 1))(*labels)
+        st = (I64 * max(1, len(states) * F))(*[x for s in states for x in s])
+        E = len(edges)
+        ef = (U32 * max(1, E))(*[e[0] for e in edges])
+        el = (I64 * max(1, E))(*[e[1] for e in edges])
+        et = (U32 * max(1, E))(*[e[2] for e in edges])
+        return self._lib.dvs_solver_add_reach(self._ctx, L, F, lv, av, len(states), st,
+                                              E, ef, el, et)
+
+    def enumerate(self, var_ids, max_sols: int = 4096, seed: int = 1,
+                  max_restarts: int = 1000):
+        """Every distinct tuple of values of *var_ids* (1 to 16 variables)
+        over the solutions, as the context stands (pins included). The
+        context is left as it was. See ``dvs_solver_enumerate``.
+
+        Returns a list of tuples; raises ``RuntimeError`` if a solve gave up
+        (-2), there are more than *max_sols* (-3), or on a bad argument.
+        """
+        n = len(var_ids)
+        ids = (ctypes.c_uint32 * max(1, n))(*var_ids)
+        out = (ctypes.c_int64 * max(1, n * max_sols))()
+        rc = self._lib.dvs_solver_enumerate(self._ctx, n, ids, max_sols, out,
+                                            seed & ((1 << 64) - 1), max_restarts)
+        if rc < 0:
+            raise RuntimeError("dvs_solver_enumerate failed (%d)" % rc)
+        return [tuple(out[r * n:(r + 1) * n]) for r in range(rc)]
 
     def pin(self, var_id: int, value: int) -> bool:
         """Fix *var_id* to *value* for the next solve, and propagate.

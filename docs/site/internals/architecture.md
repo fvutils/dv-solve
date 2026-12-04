@@ -92,7 +92,12 @@ any `dist`, and avoiding holes. With `fair_pick`, ties between equally good
 variables are broken at random as well, which spreads solutions evenly over
 the solution space. After a conflict it backtracks and tries the rest of the
 domain. The seed drives every random choice, so the same seed repeats a
-solve exactly.
+solve exactly. Without `fair_pick`, a solve order, guarded groups or a
+learnt order, the undecided variables are kept in a heap in that order:
+narrowing a domain moves its variable up, and a backtrack rebuilds the heap.
+A decision then costs O(log N), not a scan of all N variables
+(`DVS_MRV_HEAP=0` scans as before; `=2` does both and reports any
+disagreement).
 
 **Learning.** For SMT-LIB2 input the engine also learns from conflicts (lazy
 clause generation): each propagator can explain a narrowing in terms of

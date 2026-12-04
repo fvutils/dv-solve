@@ -50,6 +50,15 @@ int dvs_smt2_emit_asserts(const dvs_problem_t *p, dvs_emit_var_type_fn fn,
                           void *ud, const char *prefix, uint32_t *def_counter,
                           DvsOBuf *out, unsigned *flags, char *why, size_t why_n);
 
+/* dvs_smt2_emit_asserts() for dvs_solver_add_constraint_guarded(): each
+ * constraint asserted as holding when variable `guard` is not 0, and each
+ * variable `p` declares as its lower bound when `guard` is 0. `p` must have
+ * no all-different. EXPR_NULL: as dvs_smt2_emit_asserts(). */
+int dvs_smt2_emit_asserts_guarded(const dvs_problem_t *p, dvs_emit_var_type_fn fn,
+                                  void *ud, const char *prefix, uint32_t *def_counter,
+                                  DvsOBuf *out, unsigned *flags, char *why,
+                                  size_t why_n, uint32_t guard);
+
 /* `(_ bv<N> w)` for the low `w` bits of `value`; for w > 64, value >= 0. */
 void dvs_smt2_emit_value(DvsOBuf *out, int64_t value, uint32_t w);
 

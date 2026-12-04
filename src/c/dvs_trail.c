@@ -72,6 +72,7 @@ int trail_record_lb(dvs_ctx_t *ctx, uint32_t var_id, int64_t new_lb) {
     e->prop_ref       = ctx->current_prop_ref;
     e->flags          = ctx->current_trail_flags;
     _push_entry(ctx, e);
+    if (ctx->mrv_valid) dvs_mrv_touch(ctx, var_id);
     return 0;
 }
 
@@ -110,6 +111,7 @@ int trail_record_ub(dvs_ctx_t *ctx, uint32_t var_id, int64_t new_ub) {
     e->prop_ref       = ctx->current_prop_ref;
     e->flags          = ctx->current_trail_flags;
     _push_entry(ctx, e);
+    if (ctx->mrv_valid) dvs_mrv_touch(ctx, var_id);
     return 0;
 }
 
@@ -172,6 +174,7 @@ void trail_mark_entailed(dvs_ctx_t *ctx, uint32_t prop_ref) {
 /* ------------------------------------------------------------------ */
 
 void trail_backtrack(dvs_ctx_t *ctx, uint32_t target_level) {
+    ctx->mrv_valid = 0;
     LevelMark *mark = &ctx->level_marks[target_level];
     TrailEntry *stop = mark->trail_top;
     TrailEntry *e    = ctx->trail_top;
