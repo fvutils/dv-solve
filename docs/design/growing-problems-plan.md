@@ -84,9 +84,11 @@ session picks up from here.
   once (none of its traversals in a parallel or schedule block).
   With it, the owner's ruling on §9 question 8 (prefer shorter chains):
   growth by level (`Arrangement(growth="levels")`, the default; §5.2b),
-  the shortest chain where structure decides it, up to `max_levels` (4);
-  past them `SOLVE_DEEPER`, and the caller grows by path in a new
-  context. dv-solve adds `dvs_solver_set_mark` (`DVS_MARK_NONE`/`ZERO`/
+  the shortest chain where structure decides it, up to `max_levels` when
+  one is set (none by default since 2026-12-04: the reach hulls of
+  scenario-shapes §5.2b make an unclosable level free and a closable one
+  a propagation walk); past them `SOLVE_DEEPER`, and the caller grows by
+  path in a new context. dv-solve adds `dvs_solver_set_mark` (`DVS_MARK_NONE`/`ZERO`/
   `FIRST`). A hull propagator over a demand's suppliers was built and
   removed: before an instance's presence is decided its leaves are
   unbounded, so it narrowed nothing. Not done: shapes with more than one

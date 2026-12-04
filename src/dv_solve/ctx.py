@@ -66,6 +66,12 @@ class CompileUnsatError(Exception):
     """
 
 
+class CapacityError(RuntimeError):
+    """The context cannot hold more: an add or an instance ran into a hard
+    limit of the engine (``DVS_COMPILE_NOMEM``: the propagator table, or
+    memory). A caller growing a problem treats it as its size limit."""
+
+
 class CompileIncompleteError(Exception):
     """One or more constraints use a form this engine cannot compile.
 
@@ -404,6 +410,8 @@ class SolveCtx:
         e, base = ctypes.c_uint32(), ctypes.c_uint32()
         rc = self._lib.dvs_solver_instantiate(self._ctx, tid, ctypes.byref(e),
                                               ctypes.byref(base))
+        if rc == -1:
+            raise CapacityError(f"instantiate({tid}): the context is full")
         if rc != 0:
             raise RuntimeError(f"instantiate({tid}): {rc}")
         return e.value, base.value

@@ -332,11 +332,48 @@ region may later carry an inference limit of its own.
   defined by the new bindings and a new one. It goes back to an ordinary
   variable (`DVS_MARK_NONE`), or, decided 0 first, it would keep the new
   level out.
-- **Past `max_levels` (4)** the answer is `SOLVE_DEEPER`. The caller then
-  grows by path (`growth="path"`, G1d's growth) in a context of its own.
-  A level costs a solve or two over every instance so far, and continued
-  in place, path growth loses its preference for closing a chain and
-  wanders up to the limit.
+- **Past `max_levels`**, when one is set, the answer is `SOLVE_DEEPER`,
+  and the caller then grows by path (`growth="path"`, G1d's growth) in a
+  context of its own. There is no cap by default (2026-12-04; it was 4):
+  with the reach hulls below, a level the demand cannot close at costs no
+  solve, and a level it can is a propagation walk, so levels stay cheaper
+  than a path, which has no preference for closing a chain and wandered
+  to the instance limit (over a thousand instances where 50 levels
+  sufficed; `examples/inference/07_wide_pipeline.pss` at 400).
+- **Reach** (`arrange.py`, "Reach"; 2026-12-04). A template or demand
+  may declare the range of its port variables (`ranges`; bc gives every
+  leaf's declared width). The arrangement then keeps, per depth k, the
+  interval each template's output leaf can take in a chain of at most k
+  levels: its own problem solved with its inputs bounded by the union of
+  its candidates' hulls one depth up (and the offers), min and max by
+  binary search, seeded from the depth above since hulls only grow.
+  Three uses, each sound because a hull over-approximates: a depth whose
+  hull excludes the scenario's demand is built without a solve; hulls
+  that have stopped growing and still exclude it mean no chain at any
+  depth (`SOLVE_UNSAT` with `unsat_reach`, which bc words as "the
+  inferred producers reach size 1..65535 ..., and the input needs 0");
+  and in every solve a demand that is served is bounded by the hull of
+  the levels left to it, guarded by its grow literal, so values propagate
+  down a long chain. This is the "bounds conditional on presence" the
+  next bullet wanted, done at the arrangement rather than in the engine.
+  A leaf with no range has no hull and prunes nothing. The engine's hard
+  size (`DVS_MAX_PROPS`, about 750 instances of the pipeline's shapes) is
+  `CapacityError`, which growth reports as `SOLVE_LIMIT` with `full` set,
+  not an internal error.
+- **Pruned levels** (`_try_pruned`, `_pruned_levels`; 2026-12-04). The
+  hulls also run backward: what the scenario's demand needs of level 1,
+  and, per template kept there, what its inputs may be when its outputs
+  are so bounded (`_need_hull`), is what level 2 needs, and so on. With
+  nothing built, the arrangement finds the first depth the forward hulls
+  allow (no instances, no solves), then builds only the templates whose
+  forward reach over the levels left to them meets the backward need at
+  their level, and tries to close there. That is one `T8` per level on the
+  pipeline (101 instances at 800, where the full levels hold 909 and the
+  engine about 750), and the solve is a walk. A hull over-approximates, so
+  the pruned levels may fail to close; then they are taken down
+  (`_mark`/`_rewind`: a context checkpoint plus the Python side) and
+  growth proceeds in full from nothing, exactly as before. `pruned_from`
+  says, after a close, how many instances the full levels would have held.
 - **What "shortest" means here.** Where structure decides the depth (which
   shapes can produce what), step 1 finds the shortest chain: the oracle
   test holds it to the exact minimum on 150 random template sets with no
