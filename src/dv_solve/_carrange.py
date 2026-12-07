@@ -62,6 +62,12 @@ def _sigs(lib):
     lib.dvs_arrange_skipped.restype = _U32
     lib.dvs_arrange_pruned_from.argtypes = [P]
     lib.dvs_arrange_pruned_from.restype = ctypes.c_int32
+    lib.dvs_arrange_n_demands.argtypes = [P]
+    lib.dvs_arrange_n_demands.restype = _U32
+    lib.dvs_arrange_supplier_of.argtypes = [P, _U32, p(_U32)]
+    lib.dvs_arrange_instance.argtypes = [P, _U32, p(_U32), p(_U32)]
+    lib.dvs_arrange_instance_input.argtypes = [P, _U32, _U32]
+    lib.dvs_arrange_instance_input.restype = ctypes.c_int32
     lib._carrange_sigs = True
 
 
@@ -168,6 +174,28 @@ class CArrangement:
     @property
     def n_instances(self) -> int:
         return self._lib.dvs_arrange_n_instances(self._a)
+
+    @property
+    def n_demands(self) -> int:
+        return self._lib.dvs_arrange_n_demands(self._a)
+
+    def supplier_of(self, d: int):
+        """What served demand *d*: ``("inst", index)``, ``"offer"`` or None."""
+        x = _U32()
+        k = self._lib.dvs_arrange_supplier_of(self._a, d, ctypes.byref(x))
+        return ("inst", x.value) if k == 1 else "offer" if k == 2 else None
+
+    def instance(self, i: int):
+        """Instance *i* as ``(tid, base, [demand of each input port])``."""
+        tid, base = _U32(), _U32()
+        if self._lib.dvs_arrange_instance(self._a, i, ctypes.byref(tid), ctypes.byref(base)):
+            return None
+        ins = []
+        while True:
+            d = self._lib.dvs_arrange_instance_input(self._a, i, len(ins))
+            if d < 0:
+                return tid.value, base.value, ins
+            ins.append(d)
 
     @property
     def full(self) -> bool:
