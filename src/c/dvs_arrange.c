@@ -26,6 +26,12 @@
         (arr)[(n)++] = (val);                                              \
     } while (0)
 
+/* an interval of a hull leaf; known 0: unbounded (Python's None) */
+typedef struct {
+    int64_t lo, hi;
+    int known;
+} iv_t;
+
 typedef struct {
     uint32_t n_vars;
     uint32_t n_out, n_in;
@@ -44,13 +50,9 @@ typedef struct {
     const dvs_problem_t *prob;      /* the caller's, kept for the reach hulls */
     dvs_ctx_t *tctx;                /* its own context (template_ctx) */
     int tctx_state;                 /* 0: not made, 1: made, 2: no solution */
+    uint8_t *allow_state;           /* per input port: 0 not yet, 1 none, 2 allow[p] */
+    iv_t **allow;                   /* _input_hull of each input port */
 } tmpl_t;
-
-/* an interval of a hull leaf; known 0: unbounded (Python's None) */
-typedef struct {
-    int64_t lo, hi;
-    int known;
-} iv_t;
 
 /* a template's output hulls at one depth (Python's Dict[str, Hull]):
  * present 0 when no instance can be; out over out_vars, in their order */
@@ -204,6 +206,8 @@ void dvs_arrange_free(dvs_arrange_t *a)
         free(t->fixed_vars); free(t->fixed_vals);
         free(t->range_vars); free(t->range_lo); free(t->range_hi);
         if (t->tctx) dvs_solver_destroy(t->tctx);
+        for (uint32_t p = 0; t->allow && p < t->n_in; p++) free(t->allow[p]);
+        free(t->allow); free(t->allow_state);
     }
     for (uint32_t i = 0; i < a->n_dem; i++) {
         demand_t *d = &a->dem[i];
@@ -830,15 +834,51 @@ static int input_hull(dvs_arrange_t *a, uint32_t tid, uint32_t port, iv_t *u)
     return 1;
 }
 
+/* _input_hull of template tid's input port, kept per port (as Python's
+ * _offer_split cache); NULL when nothing is known */
+static const iv_t *allow_of(dvs_arrange_t *a, uint32_t tid, uint32_t port)
+{
+    tmpl_t *t = &a->tmpl[tid];
+    if (!t->allow_state) {
+        t->allow_state = calloc(t->n_in ? t->n_in : 1, 1);
+        t->allow = calloc(t->n_in ? t->n_in : 1, sizeof(iv_t *));
+        if (!t->allow_state || !t->allow) return NULL;
+    }
+    if (!t->allow_state[port]) {
+        iv_t *u = calloc(t->in_len[port] ? t->in_len[port] : 1, sizeof(iv_t));
+        t->allow_state[port] = 1;
+        if (!u) return NULL;
+        if (input_hull(a, tid, port, u)) {
+            t = &a->tmpl[tid];
+            t->allow[port] = u;
+            t->allow_state[port] = 2;
+        } else
+            free(u);
+    }
+    return a->tmpl[tid].allow[port];
+}
+
+static int offer_fixed(const offer_t *o, uint32_t n)
+{
+    int fixed = o->pres == DVS_ARR_NONE;
+    for (uint32_t i = 0; fixed && i < n; i++) fixed = o->leaves[i].is_value;
+    return fixed;
+}
+
 /* a demand; owner an instance and port its input port, or owner NONE for
- * the scenario's. *out is its index once it is added. */
+ * the scenario's; ranges: leaf -> its declared range. *out is its index
+ * once it is added. */
 static int demand(dvs_arrange_t *a, uint32_t n, const uint32_t *leaves, uint32_t owner,
-                  uint32_t n_ext, const dvs_arr_port_t *ext, int exactly_one,
-                  uint32_t n_offers, const offer_t *offers, uint32_t *out)
+                  uint32_t port, uint32_t n_ext, const dvs_arr_port_t *ext, int exactly_one,
+                  uint32_t n_offers, const offer_t *offers, uint32_t n_ranges,
+                  const uint32_t *range_vars, const int64_t *range_lo, const int64_t *range_hi,
+                  uint32_t *out)
 {
     demand_t d;
     uint32_t di, n_table = 0, *lits;
-    int rc;
+    const iv_t *allow = NULL;
+    uint8_t *keep;
+    int rc, use_table;
     memset(&d, 0, sizeof(d));
     d.n_leaves = n;
     d.leaves = dup(leaves, n * sizeof(uint32_t));
@@ -848,38 +888,58 @@ static int demand(dvs_arrange_t *a, uint32_t n, const uint32_t *leaves, uint32_t
     d.exactly_one = exactly_one;
     d.grow = DVS_ARR_NONE;
     d.level = owner == DVS_ARR_NONE ? 0 : a->inst[owner].level;
-    /* _split_offers; TODO(3.1d-1c): leave out the fixed offers outside the
-     * template's input hull */
+    d.n_ranges = n_ranges;
+    d.range_vars = dup(range_vars, n_ranges * sizeof(uint32_t));
+    d.range_lo = dup(range_lo, n_ranges * sizeof(int64_t));
+    d.range_hi = dup(range_hi, n_ranges * sizeof(int64_t));
+    /* _split_offers: a fixed offer outside the hull the port's template
+     * allows its input leaves on its own is left out (no solution binds
+     * it); the fixed ones are bound as one table when there are
+     * TABLE_MIN of them, the others one by one */
+    if (owner != DVS_ARR_NONE && n_offers >= DVS_ARR_TABLE_MIN)
+        allow = allow_of(a, a->inst[owner].tid, port);
+    keep = malloc(n_offers ? n_offers : 1);
+    d.offer_hull = calloc(n ? n : 1, sizeof(iv_t));
+    if (!keep || !d.offer_hull) { free(keep); return ARR_ERR; }
     for (uint32_t k = 0; k < n_offers; k++) {
-        int fixed = offers[k].pres == DVS_ARR_NONE;
-        for (uint32_t i = 0; fixed && i < n; i++) fixed = offers[k].leaves[i].is_value;
-        n_table += fixed;
+        iv_t h[n ? n : 1];
+        keep[k] = 1;
+        if (offer_fixed(&offers[k], n)) {
+            for (uint32_t i = 0; allow && i < n; i++)
+                if (allow[i].known && (offers[k].leaves[i].v < allow[i].lo
+                                       || offers[k].leaves[i].v > allow[i].hi))
+                    keep[k] = 0;
+            n_table += keep[k];
+        }
+        if (!keep[k]) continue;
+        for (uint32_t i = 0; i < n; i++) {
+            h[i].known = offers[k].leaves[i].is_value;
+            h[i].lo = h[i].hi = offers[k].leaves[i].v;
+        }
+        hull_union(d.offer_hull, &d.has_offers, h, 1, n);
     }
+    use_table = n_table >= DVS_ARR_TABLE_MIN;
     PUSH(a->dem, a->n_dem, a->cap_dem, d);
     di = a->n_dem - 1;
     *out = di;
-    if (n_table >= DVS_ARR_TABLE_MIN) {
+    if (use_table) {
         offer_t *rows = malloc(n_table * sizeof(offer_t));
         uint32_t m = 0;
-        if (!rows) return ARR_ERR;
-        for (uint32_t k = 0; k < n_offers; k++) {
-            int fixed = offers[k].pres == DVS_ARR_NONE;
-            for (uint32_t i = 0; fixed && i < n; i++) fixed = offers[k].leaves[i].is_value;
-            if (fixed) rows[m++] = offers[k];
-        }
+        if (!rows) { free(keep); return ARR_ERR; }
+        for (uint32_t k = 0; k < n_offers; k++)
+            if (keep[k] && offer_fixed(&offers[k], n)) rows[m++] = offers[k];
         rc = bind_table(a, di, m, rows);
         free(rows);
-        if (rc) return rc;
+        if (rc) { free(keep); return rc; }
     }
     for (uint32_t k = 0; k < n_offers; k++) {
-        if (n_table >= DVS_ARR_TABLE_MIN) {
-            int fixed = offers[k].pres == DVS_ARR_NONE;
-            for (uint32_t i = 0; fixed && i < n; i++) fixed = offers[k].leaves[i].is_value;
-            if (fixed) continue;
-        }
-        if ((rc = bind(a, di, DVS_ARR_NONE, n, offers[k].leaves, NULL, offers[k].pres)) != 0)
+        if (!keep[k] || (use_table && offer_fixed(&offers[k], n))) continue;
+        if ((rc = bind(a, di, DVS_ARR_NONE, n, offers[k].leaves, NULL, offers[k].pres)) != 0) {
+            free(keep);
             return rc;
+        }
     }
+    free(keep);
     if (a->levels)
         for (uint32_t e = 0; e < n_ext; e++)
             for (uint32_t x = 0; x < a->n_inst; x++)
@@ -916,14 +976,13 @@ int dvs_arrange_demand(dvs_arrange_t *a, uint32_t n_leaves, const uint32_t *leav
     offer_t *offs = malloc((n_offers ? n_offers : 1) * sizeof(offer_t));
     uint32_t di = DVS_ARR_NONE;
     int rc;
-    (void)n_ranges; (void)range_vars; (void)range_lo; (void)range_hi;   /* 3.1d-1c */
     if (!offs) return ARR_ERR;
     for (uint32_t k = 0; k < n_offers; k++) {
         offs[k].leaves = offers + (size_t)k * n_leaves;
         offs[k].pres = presence ? presence[k] : DVS_ARR_NONE;
     }
-    rc = demand(a, n_leaves, leaves, DVS_ARR_NONE, n_ext, extends, exactly_one,
-                n_offers, offs, &di);
+    rc = demand(a, n_leaves, leaves, DVS_ARR_NONE, 0, n_ext, extends, exactly_one,
+                n_offers, offs, n_ranges, range_vars, range_lo, range_hi, &di);
     free(offs);
     if (rc == DVS_ARR_UNSAT) {
         /* nothing can serve it: unsat at any size, which solve() reports */
@@ -981,14 +1040,20 @@ static int inputs(dvs_arrange_t *a, uint32_t xi)
 {
     const tmpl_t *t = &a->tmpl[a->inst[xi].tid];
     for (uint32_t p = 0; p < t->n_in; p++) {
-        uint32_t n = t->in_len[p], no = t->n_offers[p], di;
+        uint32_t n = t->in_len[p], no = t->n_offers[p], di, nr = 0;
         uint32_t *leaves = malloc((n ? n : 1) * sizeof(uint32_t));
+        uint32_t *rv = malloc((n ? n : 1) * sizeof(uint32_t));
+        int64_t *rlo = malloc((n ? n : 1) * sizeof(int64_t));
+        int64_t *rhi = malloc((n ? n : 1) * sizeof(int64_t));
         dvs_arr_leaf_t *vals = malloc(((size_t)no * n + 1) * sizeof(dvs_arr_leaf_t));
         offer_t *offs = malloc((no ? no : 1) * sizeof(offer_t));
         int rc = ARR_ERR;
-        if (leaves && vals && offs) {
-            for (uint32_t i = 0; i < n; i++)
-                leaves[i] = a->inst[xi].base + t->in_vars[t->in_off[p] + i];
+        if (leaves && vals && offs && rv && rlo && rhi) {
+            for (uint32_t i = 0; i < n; i++) {
+                uint32_t v = t->in_vars[t->in_off[p] + i];
+                leaves[i] = a->inst[xi].base + v;
+                if (t_range(t, v, &rlo[nr], &rhi[nr])) rv[nr++] = leaves[i];
+            }
             for (uint32_t k = 0; k < no; k++) {
                 for (uint32_t i = 0; i < n; i++) {
                     vals[k * n + i].is_value = 1;
@@ -997,9 +1062,10 @@ static int inputs(dvs_arrange_t *a, uint32_t xi)
                 offs[k].leaves = vals + (size_t)k * n;
                 offs[k].pres = DVS_ARR_NONE;
             }
-            rc = demand(a, n, leaves, xi, t->n_cand[p], t->cand[p], 1, no, offs, &di);
+            rc = demand(a, n, leaves, xi, p, t->n_cand[p], t->cand[p], 1, no, offs,
+                        nr, rv, rlo, rhi, &di);
         }
-        free(leaves); free(vals); free(offs);
+        free(leaves); free(vals); free(offs); free(rv); free(rlo); free(rhi);
         if (rc) return rc;
     }
     return 0;
@@ -1193,20 +1259,90 @@ static int solve_path(dvs_arrange_t *a, const dvs_solve_opts_t *opts)
     }
 }
 
-/* _solve_with: one solve with the g of each of zero[] pinned 0.
- * TODO(3.1d-1c): demand bounds from the hulls (a checkpointed solve) */
+/* _demand_bounds and _bound_demands: for each demand with a grow literal
+ * and a hull at the depth left to it, its ranged leaves lie in the hull's
+ * interval (where tighter than the declared range) while its g is 0 and
+ * its owner present. n_added: how many demands got bounds. */
+static int bound_demands(dvs_arrange_t *a, uint32_t *n_added, int add_them)
+{
+    *n_added = 0;
+    for (uint32_t di = 0; di < a->n_dem; di++) {
+        demand_t *d = &a->dem[di];
+        uint32_t n = d->n_leaves, ng, own, pair[2];
+        iv_t *u;
+        int hp, any = 0, rc = 0;
+        if (d->grow == DVS_ARR_NONE || d->capped || !d->n_ranges) continue;
+        if (!(u = calloc(n ? n : 1, sizeof(iv_t)))) return ARR_ERR;
+        hp = port_hull(a, di, a->built > d->level ? a->built - d->level : 0, u);
+        if (hp < 0) { free(u); return hp; }
+        d = &a->dem[di];
+        for (uint32_t j = 0; hp && j < n; j++) {
+            int64_t lo, hi;
+            if (u[j].known && d_range(d, d->leaves[j], &lo, &hi) && (u[j].lo > lo || u[j].hi < hi))
+                any = 1;
+            else
+                u[j].known = 0;
+        }
+        if (!any) { free(u); continue; }
+        ++*n_added;
+        if (!add_them) { free(u); continue; }
+        /* a guard holds its constraint while it is 1: ng is "served", g 0
+         * with the owner present (an absent owner's g is 0 too, and its
+         * leaves sit at their lower bound: no bound applies) */
+        if ((rc = new_bit(a, 0, &ng)) != 0) { free(u); return rc; }
+        d = &a->dem[di];
+        pair[0] = ng; pair[1] = d->grow;
+        own = d->owner == DVS_ARR_NONE ? DVS_ARR_NONE : a->inst[d->owner].presence;
+        if ((rc = relate(a, 2, pair, DVS_BIN_EQ, own)) != 0) { free(u); return rc; }
+        for (uint32_t j = 0; j < n && !rc; j++) {
+            int64_t lo, hi;
+            dvs_problem_t *sp;
+            if (!u[j].known) continue;
+            d = &a->dem[di];
+            d_range(d, d->leaves[j], &lo, &hi);
+            if ((sp = range_sp(a, d->leaves[j], u[j].lo, u[j].hi, lo, hi)) != NULL)
+                rc = add(a, sp, ng);
+        }
+        free(u);
+        if (rc) return rc;
+    }
+    return 0;
+}
+
+/* _solve_with: one solve with the g of each of zero[] pinned 0, every
+ * served demand bounded by the hull of the levels left to it (the bounds
+ * are this solve's: added after a checkpoint and taken back after it) */
 static int solve_with(dvs_arrange_t *a, uint32_t n_zero, const uint32_t *zero,
                       const dvs_solve_opts_t *opts)
 {
-    int rc;
+    int rc, cp;
+    uint32_t n_b;
     dvs_solver_reset(a->ctx);
     a->rounds++;
-    /* nothing to add: solve in place, as the context learns across rounds */
-    for (uint32_t i = 0; i < n_zero; i++)
-        if (dvs_solver_pin_var(a->ctx, a->dem[zero[i]].grow, 0) != 0)
-            return DVS_SOLVE_UNSAT;
-    rc = (int)dvs_solver_solve(a->ctx, opts);
-    if (rc == DVS_SOLVE_OK && (rc = snapshot(a)) == 0) rc = DVS_SOLVE_OK;
+    if ((rc = bound_demands(a, &n_b, 0)) != 0) return rc;
+    if (!n_b) {
+        /* nothing to add: solve in place, as the context learns across
+         * rounds */
+        for (uint32_t i = 0; i < n_zero; i++)
+            if (dvs_solver_pin_var(a->ctx, a->dem[zero[i]].grow, 0) != 0)
+                return DVS_SOLVE_UNSAT;
+        rc = (int)dvs_solver_solve(a->ctx, opts);
+        if (rc == DVS_SOLVE_OK && (rc = snapshot(a)) == 0) rc = DVS_SOLVE_OK;
+        return rc;
+    }
+    if ((cp = dvs_solver_checkpoint(a->ctx)) < 0) return ARR_ERR;
+    rc = bound_demands(a, &n_b, 1);
+    if (rc == DVS_ARR_UNSAT) rc = DVS_SOLVE_UNSAT;
+    else if (rc == 0) {
+        for (uint32_t i = 0; i < n_zero && !rc; i++)
+            if (dvs_solver_pin_var(a->ctx, a->dem[zero[i]].grow, 0) != 0)
+                rc = DVS_SOLVE_UNSAT;
+        if (!rc) {
+            rc = (int)dvs_solver_solve(a->ctx, opts);
+            if (rc == DVS_SOLVE_OK && (rc = snapshot(a)) == 0) rc = DVS_SOLVE_OK;
+        }
+    }
+    dvs_solver_restore(a->ctx, (uint32_t)cp);
     return rc;
 }
 
@@ -1239,11 +1375,23 @@ static int solve_levels(dvs_arrange_t *a, const dvs_solve_opts_t *opts)
             if (a->dem[i].level >= a->built) deep[n_deep++] = i;
             else above[n_above++] = i;
         }
-        rc = solve_with(a, n_lv, lv, &sh);                                  /* 1 */
-        if (rc == DVS_SOLVE_OK) break;
-        if (rc != DVS_SOLVE_UNSAT && rc != DVS_SOLVE_TIMEOUT) break;
-        rc = n_deep ? solve_with(a, n_above, above, opts) : DVS_SOLVE_UNSAT; /* 2 */
-        if (rc == DVS_SOLVE_OK) {
+        if ((rc = closable(a, a->built)) < 0) break;
+        if (rc == 0 && n_deep && !capped) {
+            /* the hulls exclude the scenario's demand at this depth: no
+             * solve can close a chain, so build the next level, unless the
+             * hulls have stopped growing: then nothing can, at any depth */
+            if (a->fixpoint >= 0 && (uint32_t)a->fixpoint <= a->built) {
+                a->unsat_d = a->excl_d; a->unsat_j = a->excl_j;
+                rc = DVS_SOLVE_UNSAT;
+                break;
+            }
+            a->skipped++;
+        } else if ((rc = solve_with(a, n_lv, lv, &sh)) == DVS_SOLVE_OK) {   /* 1 */
+            break;
+        } else if (rc != DVS_SOLVE_UNSAT && rc != DVS_SOLVE_TIMEOUT) {
+            break;
+        } else if ((rc = n_deep ? solve_with(a, n_above, above, opts)
+                                : DVS_SOLVE_UNSAT) == DVS_SOLVE_OK) {            /* 2 */
             if (!(n_deep = grown_1(a, n_deep, deep))) break;
         } else if (rc == DVS_SOLVE_TIMEOUT) {
             /* says nothing: a level deeper */
@@ -1318,3 +1466,12 @@ int64_t dvs_arrange_get_value(const dvs_arrange_t *a, uint32_t var)
 uint32_t dvs_arrange_n_instances(const dvs_arrange_t *a) { return a->n_inst; }
 int dvs_arrange_full(const dvs_arrange_t *a) { return a->full; }
 uint32_t dvs_arrange_rounds(const dvs_arrange_t *a) { return a->rounds; }
+
+int dvs_arrange_unsat_reach(const dvs_arrange_t *a, int32_t *demand, int32_t *leaf)
+{
+    if (a->unsat_d < 0) return 0;
+    *demand = a->unsat_d;
+    *leaf = a->unsat_j;
+    return 1;
+}
+uint32_t dvs_arrange_skipped(const dvs_arrange_t *a) { return a->skipped; }

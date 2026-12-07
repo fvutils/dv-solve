@@ -82,6 +82,10 @@ DVS_API int64_t dvs_arrange_get_value(const dvs_arrange_t *a, uint32_t var);
 DVS_API uint32_t dvs_arrange_n_instances(const dvs_arrange_t *a);
 DVS_API int dvs_arrange_full(const dvs_arrange_t *a);
 DVS_API uint32_t dvs_arrange_rounds(const dvs_arrange_t *a);
+/* unsat_reach: 1 when the hulls proved the scenario unsat at any depth,
+ * with the demand and its excluded leaf (-1: nothing can serve it) */
+DVS_API int dvs_arrange_unsat_reach(const dvs_arrange_t *a, int32_t *demand, int32_t *leaf);
+DVS_API uint32_t dvs_arrange_skipped(const dvs_arrange_t *a);
 
 #ifdef __cplusplus
 }

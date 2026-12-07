@@ -57,6 +57,9 @@ def _sigs(lib):
         getattr(lib, "dvs_arrange_" + f).argtypes = [P]
     lib.dvs_arrange_n_instances.restype = _U32
     lib.dvs_arrange_rounds.restype = _U32
+    lib.dvs_arrange_unsat_reach.argtypes = [P, p(ctypes.c_int32), p(ctypes.c_int32)]
+    lib.dvs_arrange_skipped.argtypes = [P]
+    lib.dvs_arrange_skipped.restype = _U32
     lib._carrange_sigs = True
 
 
@@ -171,3 +174,17 @@ class CArrangement:
     @property
     def rounds(self) -> int:
         return self._lib.dvs_arrange_rounds(self._a)
+
+    @property
+    def skipped(self) -> int:
+        return self._lib.dvs_arrange_skipped(self._a)
+
+    @property
+    def unsat_reach(self):
+        """(demand, leaf) the hulls excluded when they proved the scenario
+        unsat (leaf None: nothing can serve it), or None; Python's
+        unsat_reach holds these as its first two items."""
+        d, j = ctypes.c_int32(), ctypes.c_int32()
+        if not self._lib.dvs_arrange_unsat_reach(self._a, ctypes.byref(d), ctypes.byref(j)):
+            return None
+        return d.value, (None if j.value < 0 else j.value)
