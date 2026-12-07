@@ -9,7 +9,7 @@ import pytest
 
 from dv_solve._carrange import CArrangement
 from dv_solve.arrange import TABLE_MIN, Arrangement, value
-from dv_solve.ctx import SOLVE_OK, SolveCtx
+from dv_solve.ctx import SOLVE_OK, SOLVE_UNSAT, SolveCtx
 from dv_solve.problem import SolveProblem
 
 from .test_arrange import W, _draw, _oracle, _root, _src, _step, _step_by
@@ -82,9 +82,10 @@ def _free_root():
     return sp
 
 
-def _run(cls, root, build, kw, growth="path"):
+def _run(cls, root, build, kw, growth="path", **ctor):
     with SolveCtx(root()) as ctx:
-        a = build(functools.partial(cls, growth=growth), ctx)
+        # the knobs win over what the build passes (_chain asks limit=400)
+        a = build(lambda c, **k: cls(c, **{**k, "growth": growth, **ctor}), ctx)
         rc = a.solve(**kw)
         n = ctx.n_vars
         vals = [a.get_value(v) for v in range(n)] if rc == SOLVE_OK else None
@@ -93,10 +94,10 @@ def _run(cls, root, build, kw, growth="path"):
         return rc, n, vals
 
 
-def _same(root, build, kw, growth="path"):
-    py = _run(Arrangement, root, build, kw, growth)
-    c = _run(CArrangement, root, build, kw, growth)
-    assert c == py, (kw, py, c)
+def _same(root, build, kw, growth="path", **ctor):
+    py = _run(Arrangement, root, build, kw, growth, **ctor)
+    c = _run(CArrangement, root, build, kw, growth, **ctor)
+    assert c == py, (kw, ctor, py, c)
     return py
 
 
@@ -149,3 +150,30 @@ def test_random_chains_draw_the_same_by_levels():
             else rng.randint(0, (1 << W) - 1)
         _same(lambda: _root(target), _chain(kinds, feeds, serve),
               {"seed": case, "fair_pick": bool(case & 1)}, "levels")
+
+
+LEVEL_KNOBS = [{"max_levels": 4}, {"max_levels": 1}, {"limit": 0}, {"limit": 3},
+               {"limit": 6, "max_levels": 2}, {"short_restarts": 0},
+               {"short_restarts": 3}]
+
+
+@pytest.mark.parametrize("ctor", LEVEL_KNOBS, ids=lambda c: "-".join(
+    f"{k}{v}" for k, v in c.items()))
+@pytest.mark.parametrize("growth", GROWTH)
+def test_random_chains_draw_the_same_with_caps(ctor, growth):
+    if growth == "path" and "max_levels" in ctor:
+        pytest.skip("max_levels is for level growth")
+    rcs = set()
+    for case in range(60):
+        rng = random.Random(case)
+        kinds, feeds, serve = _draw(rng)
+        reach = set().union(*(_oracle(kinds, feeds)[j] for j in serve))
+        target = rng.choice(sorted(reach)) if reach and rng.random() < 0.7 \
+            else rng.randint(0, (1 << W) - 1)
+        kw = {"seed": case, "fair_pick": bool(case & 1)}
+        if case % 3 == 2:
+            kw["max_restarts"] = 2
+        rc, _, _ = _same(lambda: _root(target), _chain(kinds, feeds, serve),
+                         kw, growth, **ctor)
+        rcs.add(rc)
+    assert rcs - {SOLVE_UNSAT}
