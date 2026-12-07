@@ -12,9 +12,9 @@ from dv_solve.arrange import TABLE_MIN, Arrangement, value
 from dv_solve.ctx import SOLVE_OK, SOLVE_UNSAT, SolveCtx
 from dv_solve.problem import SolveProblem
 
-from .test_arrange import (M, PAIR_DEPTH, W, _dom, _draw, _draw_p, _draw_w, _oracle, _oracle_p,
-                           _oracle_w, _ranged_p, _ranged_w, _root, _root_p, _root_w, _src,
-                           _step, _step_by)
+from .test_arrange import (M, ORACLE_MS, PAIR_DEPTH, W, _dom, _draw, _draw_p, _draw_w, _oracle,
+                           _oracle_p, _oracle_w, _ranged_p, _ranged_w, _root, _root_p, _root_w,
+                           _src, _step, _step_by)
 
 
 def _chain(kinds, feeds, serve):
@@ -248,8 +248,11 @@ def test_ranged_gap_targets_unprune_the_same():
         if not gaps:
             continue
         target = rng.choice(gaps)
+        # a restart budget, not the 10 s clock: case 33's solves run out of
+        # it, and a clock makes the answer (and the time) the machine's
         args = (lambda: _root(target), _ranged_chain(kinds, feeds, serve),
-                {"seed": case, "fair_pick": bool(case & 1)}, "levels")
+                {"seed": case, "fair_pick": bool(case & 1), "max_restarts": 2,
+                 "time_limit_ms": ORACLE_MS}, "levels")
         py = _run(Arrangement, *args)
         assert _run(CArrangement, *args) == py, (case, py)
         assert py[3][1] > 0 and py[3][2] is None, py[3]
