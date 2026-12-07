@@ -2,6 +2,7 @@
 same scenario, built in two fresh contexts, gives the same answer, the
 same number of context variables and the same value for each."""
 
+import functools
 import random
 
 import pytest
@@ -16,7 +17,7 @@ from .test_arrange import W, _draw, _oracle, _root, _src, _step, _step_by
 
 def _chain(kinds, feeds, serve):
     def build(cls, ctx):
-        a = cls(ctx, limit=400, growth="path")
+        a = cls(ctx, limit=400)
         for k in kinds:
             if k[0] == "src":
                 a.template(_src(k[1], k[2]), outputs={"out": [0]})
@@ -30,14 +31,14 @@ def _chain(kinds, feeds, serve):
 
 
 def _offer_serves(cls, ctx):
-    a = cls(ctx, limit=50, growth="path")
+    a = cls(ctx, limit=50)
     s = a.template(_src(0, 2), outputs={"out": [0]})
     a.demand([0], extends=[(s, "out")], offers=[[value(9)]])
     return a
 
 
 def _two_sources(cls, ctx):
-    a = cls(ctx, limit=50, growth="path")
+    a = cls(ctx, limit=50)
     t0 = a.template(_src(0, 3), outputs={"out": [0]})
     t1 = a.template(_src(1, 5), outputs={"out": [0]})
     a.demand([0], extends=[(t0, "out"), (t1, "out")])
@@ -46,7 +47,7 @@ def _two_sources(cls, ctx):
 
 def _template_offers(n):
     def build(cls, ctx):
-        a = cls(ctx, limit=50, growth="path")
+        a = cls(ctx, limit=50)
         s = a.template(_src(0, 0), outputs={"out": [0]})
         p = a.template(_step(2, 15), outputs={"out": [1]}, inputs={"in": [0]})
         a.candidates(p, "in", [(s, "out")])
@@ -57,7 +58,7 @@ def _template_offers(n):
 
 
 def _fixed_root(cls, ctx):
-    a = cls(ctx, limit=50, growth="path")
+    a = cls(ctx, limit=50)
     s = a.template(_src(0, 0), outputs={"out": [0]})
     p = a.template(_step(1, 15), outputs={"out": [1]}, inputs={"in": [0]})
     a.candidates(p, "in", [(p, "out"), (s, "out")])
@@ -67,7 +68,7 @@ def _fixed_root(cls, ctx):
 
 
 def _fixed_template(cls, ctx):
-    a = cls(ctx, limit=50, growth="path")
+    a = cls(ctx, limit=50)
     s = a.template(_src(0, 0), outputs={"out": [0]})
     p = a.template(_step_by(15), outputs={"out": [1]}, inputs={"in": [0]}, fixed={2: 3})
     a.candidates(p, "in", [(p, "out"), (s, "out")])
@@ -81,20 +82,20 @@ def _free_root():
     return sp
 
 
-def _run(cls, root, build, kw):
+def _run(cls, root, build, kw, growth="path"):
     with SolveCtx(root()) as ctx:
-        a = build(cls, ctx)
+        a = build(functools.partial(cls, growth=growth), ctx)
         rc = a.solve(**kw)
         n = ctx.n_vars
         vals = [a.get_value(v) for v in range(n)] if rc == SOLVE_OK else None
-        if cls is CArrangement:
+        if isinstance(a, CArrangement):
             a.close()
         return rc, n, vals
 
 
-def _same(root, build, kw):
-    py = _run(Arrangement, root, build, kw)
-    c = _run(CArrangement, root, build, kw)
+def _same(root, build, kw, growth="path"):
+    py = _run(Arrangement, root, build, kw, growth)
+    c = _run(CArrangement, root, build, kw, growth)
     assert c == py, (kw, py, c)
     return py
 
@@ -127,3 +128,24 @@ def test_random_chains_draw_the_same():
                          {"seed": case, "fair_pick": bool(case & 1)})
         ok += rc == SOLVE_OK
     assert ok > 20
+
+
+GROWTH = ["path", "levels"]
+
+
+@pytest.mark.parametrize("growth", GROWTH)
+@pytest.mark.parametrize("name,root,build", FIXED, ids=[f[0] for f in FIXED])
+def test_cases_draw_the_same_by_growth(name, root, build, growth):
+    for seed in SEEDS:
+        _same(root, build, {"seed": seed, "fair_pick": True}, growth)
+
+
+def test_random_chains_draw_the_same_by_levels():
+    for case in range(60):
+        rng = random.Random(case)
+        kinds, feeds, serve = _draw(rng)
+        reach = set().union(*(_oracle(kinds, feeds)[j] for j in serve))
+        target = rng.choice(sorted(reach)) if reach and rng.random() < 0.7 \
+            else rng.randint(0, (1 << W) - 1)
+        _same(lambda: _root(target), _chain(kinds, feeds, serve),
+              {"seed": case, "fair_pick": bool(case & 1)}, "levels")

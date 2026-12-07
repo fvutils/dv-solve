@@ -564,7 +564,18 @@ static int instantiate(dvs_arrange_t *a, uint32_t tid, uint32_t serves, uint32_t
     x.tid = tid;
     x.serves = serves;
     x.level = serves == DVS_ARR_NONE ? a->built : a->dem[serves].level + 1;
-    if (serves == DVS_ARR_NONE) return ARR_NOTYET;     /* level growth: 3.1d-1b */
+    if (serves == DVS_ARR_NONE) {
+        /* copies of one template: the later only when the earlier is
+         * there, so their orderings are not searched apart */
+        for (uint32_t y = a->n_inst; y-- > 0;) {
+            const inst_t *p = &a->inst[y];
+            if (p->serves == DVS_ARR_NONE && p->tid == tid && p->level == x.level) {
+                if ((rc = relate(a, 1, &x.presence, DVS_BIN_LTE, p->presence)) != 0)
+                    return rc;
+                break;
+            }
+        }
+    }
     {
         uint32_t *f = realloc(a->free_of, (a->n_inst + 1) * sizeof(uint32_t));
         if (!f) return ARR_ERR;
@@ -631,6 +642,115 @@ out:
     return rc;
 }
 
+static int live(const demand_t *d)
+{
+    return d->grow != DVS_ARR_NONE && !d->grown && !d->capped;
+}
+
+/* _level_copies: the templates a growing demand at `level` may extend, in
+ * order of first mention, each with its number of copies: one shared by
+ * the owners with one growing demand that extends it, plus one per such
+ * demand of each owner with several. Returns how many templates. */
+static int level_copies(dvs_arrange_t *a, uint32_t level, uint32_t **tids, uint32_t **copies,
+                        uint32_t *n_out)
+{
+    uint32_t n = 0, *tv = NULL, *cv = NULL, *own = NULL, *cnt = NULL;
+    for (uint32_t i = 0; i < a->n_dem; i++) {
+        const demand_t *d = &a->dem[i];
+        if (d->level != level || !live(d)) continue;
+        for (uint32_t e = 0; e < d->n_ext; e++) {
+            uint32_t j = 0;
+            while (j < n && tv[j] != d->ext[e].tid) j++;
+            if (j < n) continue;
+            if (!(tv = realloc(tv, (n + 1) * sizeof(uint32_t)))) goto oom;
+            tv[n++] = d->ext[e].tid;
+        }
+    }
+    cv = malloc((n ? n : 1) * sizeof(uint32_t));
+    own = malloc((a->n_dem ? a->n_dem : 1) * sizeof(uint32_t));
+    cnt = malloc((a->n_dem ? a->n_dem : 1) * sizeof(uint32_t));
+    if (!cv || !own || !cnt) goto oom;
+    for (uint32_t j = 0; j < n; j++) {
+        uint32_t m = 0, one = 0, sum = 0;
+        for (uint32_t i = 0; i < a->n_dem; i++) {
+            const demand_t *d = &a->dem[i];
+            uint32_t e = 0, k = 0;
+            if (d->level != level || !live(d)) continue;
+            while (e < d->n_ext && d->ext[e].tid != tv[j]) e++;
+            if (e == d->n_ext) continue;
+            while (k < m && own[k] != d->owner) k++;
+            if (k == m) { own[m] = d->owner; cnt[m++] = 0; }
+            cnt[k]++;
+        }
+        for (uint32_t k = 0; k < m; k++) {
+            one |= cnt[k] == 1;
+            sum += cnt[k] > 1 ? cnt[k] : 0;
+        }
+        cv[j] = one + sum;
+    }
+    free(own); free(cnt);
+    *tids = tv; *copies = cv; *n_out = n;
+    return 0;
+oom:
+    free(tv); free(cv); free(own); free(cnt);
+    return ARR_ERR;
+}
+
+/* _build_level: add level built+1, one instance (or its copies) of each
+ * template a growing demand at level `built` may extend, offered to each
+ * such demand; its g then also means none of them serves */
+static int build_level(dvs_arrange_t *a)
+{
+    uint32_t level = a->built, n_t, *tids, *copies, n_g = 0, *grow_ = NULL, *new_ = NULL;
+    uint32_t n_new = 0, *lits = NULL;
+    int rc = level_copies(a, level, &tids, &copies, &n_t);
+    if (rc) return rc;
+    rc = ARR_ERR;
+    if (!(grow_ = malloc((a->n_dem ? a->n_dem : 1) * sizeof(uint32_t)))) goto out;
+    for (uint32_t i = 0; i < a->n_dem; i++)
+        if (a->dem[i].level == level && live(&a->dem[i])) grow_[n_g++] = i;
+    a->built++;
+    for (uint32_t j = 0; j < n_t; j++) n_new += copies[j];
+    if (!(new_ = malloc((n_new ? n_new : 1) * sizeof(uint32_t)))) goto out;
+    n_new = 0;
+    for (uint32_t j = 0; j < n_t; j++)
+        for (uint32_t c = 0; c < copies[j]; c++)
+            if ((rc = instantiate(a, tids[j], DVS_ARR_NONE, &new_[n_new++])) != 0) goto out;
+    for (uint32_t i = 0; i < n_g; i++) {
+        uint32_t di = grow_[i], n_l = 0, g;
+        if (!(lits = realloc(lits, (a->n_inst + 1) * a->dem[di].n_ext * sizeof(uint32_t)
+                                   + sizeof(uint32_t)))) { rc = ARR_ERR; goto out; }
+        for (uint32_t e = 0; e < a->dem[di].n_ext; e++) {
+            dvs_arr_port_t pt = a->dem[di].ext[e];
+            for (uint32_t x = 0; x < a->n_inst; x++) {
+                if (a->inst[x].serves != DVS_ARR_NONE || a->inst[x].tid != pt.tid
+                    || a->inst[x].level != a->built)
+                    continue;
+                if ((rc = bind_instance(a, di, x, pt.port)) != 0) goto out;
+                lits[n_l++] = a->bind[a->dem[di].bindings[a->dem[di].n_bind - 1]].lit;
+            }
+        }
+        if ((rc = new_bit(a, 1, &g)) != 0) goto out;
+        lits[n_l++] = g;
+        if ((rc = relate(a, n_l, lits, a->dem[di].exactly_one ? DVS_BIN_EQ : DVS_BIN_GTE,
+                         a->dem[di].grow)) != 0)
+            goto out;
+        /* the old g is now defined by the new level's bindings and g:
+         * decided 0 first it would keep the new level out */
+        if (dvs_solver_set_mark(a->ctx, a->dem[di].grow, DVS_MARK_NONE) != 0) {
+            rc = ARR_ERR;
+            goto out;
+        }
+        a->dem[di].grow = g;
+    }
+    for (uint32_t i = 0; i < n_new; i++)
+        if ((rc = inputs(a, new_[i])) != 0) goto out;
+    rc = 0;
+out:
+    free(tids); free(copies); free(grow_); free(new_); free(lits);
+    return rc;
+}
+
 /* ------------------------------------------------------------- solving */
 static int snapshot(dvs_arrange_t *a)
 {
@@ -684,12 +804,115 @@ static int solve_path(dvs_arrange_t *a, const dvs_solve_opts_t *opts)
     }
 }
 
+/* _solve_with: one solve with the g of each of zero[] pinned 0.
+ * TODO(3.1d-1c): demand bounds from the hulls (a checkpointed solve) */
+static int solve_with(dvs_arrange_t *a, uint32_t n_zero, const uint32_t *zero,
+                      const dvs_solve_opts_t *opts)
+{
+    int rc;
+    dvs_solver_reset(a->ctx);
+    a->rounds++;
+    /* nothing to add: solve in place, as the context learns across rounds */
+    for (uint32_t i = 0; i < n_zero; i++)
+        if (dvs_solver_pin_var(a->ctx, a->dem[zero[i]].grow, 0) != 0)
+            return DVS_SOLVE_UNSAT;
+    rc = (int)dvs_solver_solve(a->ctx, opts);
+    if (rc == DVS_SOLVE_OK && (rc = snapshot(a)) == 0) rc = DVS_SOLVE_OK;
+    return rc;
+}
+
+/* keep the demands of d[0..n) whose g is 1 in the last solution */
+static uint32_t grown_1(const dvs_arrange_t *a, uint32_t n, uint32_t *d)
+{
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n; i++)
+        if (a->values[a->dem[d[i]].grow] == 1) d[m++] = d[i];
+    return m;
+}
+
+/* _solve_levels (see arrange.py); TODO(3.1d-1c): pruned levels, hulls */
+static int solve_levels(dvs_arrange_t *a, const dvs_solve_opts_t *opts)
+{
+    int capped = 0, rc = 0;
+    dvs_solve_opts_t sh = *opts;
+    uint32_t *lv = NULL, *deep = NULL, *above = NULL, *need = NULL;
+    sh.max_restarts = opts->max_restarts && opts->max_restarts < a->short_restarts
+                      ? opts->max_restarts : a->short_restarts;
+    for (;;) {
+        uint32_t n_lv = 0, n_deep = 0, n_above = 0, n_need = 0, sz = a->n_dem ? a->n_dem : 1;
+        free(lv); free(deep); free(above); free(need);
+        lv = malloc(sz * sizeof(uint32_t)); deep = malloc(sz * sizeof(uint32_t));
+        above = malloc(sz * sizeof(uint32_t)); need = malloc(sz * sizeof(uint32_t));
+        if (!lv || !deep || !above || !need) { rc = ARR_ERR; break; }
+        for (uint32_t i = 0; i < a->n_dem; i++) {
+            if (!live(&a->dem[i])) continue;
+            lv[n_lv++] = i;
+            if (a->dem[i].level >= a->built) deep[n_deep++] = i;
+            else above[n_above++] = i;
+        }
+        rc = solve_with(a, n_lv, lv, &sh);                                  /* 1 */
+        if (rc == DVS_SOLVE_OK) break;
+        if (rc != DVS_SOLVE_UNSAT && rc != DVS_SOLVE_TIMEOUT) break;
+        rc = n_deep ? solve_with(a, n_above, above, opts) : DVS_SOLVE_UNSAT; /* 2 */
+        if (rc == DVS_SOLVE_OK) {
+            if (!(n_deep = grown_1(a, n_deep, deep))) break;
+        } else if (rc == DVS_SOLVE_TIMEOUT) {
+            /* says nothing: a level deeper */
+        } else if (rc != DVS_SOLVE_UNSAT) {
+            break;
+        } else {
+            rc = solve_with(a, 0, NULL, opts);                              /* 3 */
+            if (rc != DVS_SOLVE_OK) {
+                if (rc == DVS_SOLVE_UNSAT && capped) rc = DVS_ARR_SOLVE_LIMIT;
+                break;
+            }
+            memcpy(need, above, n_above * sizeof(uint32_t));
+            n_need = grown_1(a, n_above, need);
+            n_deep = grown_1(a, n_deep, deep);
+            if (!n_need && !n_deep) { rc = DVS_SOLVE_OK; break; }
+        }
+        if (n_deep && a->max_levels >= 0 && a->built >= (uint32_t)a->max_levels) {
+            rc = DVS_ARR_SOLVE_DEEPER;
+            break;
+        }
+        dvs_solver_reset(a->ctx);       /* adds see the problem, not the solution */
+        rc = 0;
+        if (n_deep) {
+            uint32_t n_t, *tids, *copies, add = 0;
+            if ((rc = level_copies(a, a->built, &tids, &copies, &n_t)) != 0) break;
+            for (uint32_t j = 0; j < n_t; j++) add += copies[j];
+            free(tids); free(copies);
+            if (a->n_inst + add > a->limit) {
+                for (uint32_t i = 0; i < n_deep && !rc; i++) {
+                    a->dem[deep[i]].capped = capped = 1;
+                    rc = pin(a, a->dem[deep[i]].grow, 0);
+                }
+            } else
+                rc = build_level(a);
+        }
+        for (uint32_t i = 0; i < n_need && !rc; i++) {
+            demand_t *d = &a->dem[need[i]];
+            if (a->n_inst + d->n_ext > a->limit) {
+                d->capped = capped = 1;
+                rc = pin(a, d->grow, 0);
+            } else
+                rc = grow(a, need[i]);
+        }
+        if (rc == DVS_ARR_UNSAT) {
+            rc = capped ? DVS_ARR_SOLVE_LIMIT : DVS_SOLVE_UNSAT;
+            break;
+        }
+        if (rc) break;
+    }
+    free(lv); free(deep); free(above); free(need);
+    return rc;
+}
+
 int dvs_arrange_solve(dvs_arrange_t *a, const dvs_solve_opts_t *opts)
 {
     int rc;
     if (a->unsat) return DVS_SOLVE_UNSAT;
-    if (a->levels) return ARR_NOTYET;   /* 3.1d-1b */
-    rc = solve_path(a, opts);
+    rc = a->levels ? solve_levels(a, opts) : solve_path(a, opts);
     if (rc == DVS_ARR_FULL) {
         /* the context can hold no more instances (reported as the limit) */
         a->full = 1;
