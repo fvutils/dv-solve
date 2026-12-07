@@ -60,6 +60,8 @@ def _sigs(lib):
     lib.dvs_arrange_unsat_reach.argtypes = [P, p(ctypes.c_int32), p(ctypes.c_int32)]
     lib.dvs_arrange_skipped.argtypes = [P]
     lib.dvs_arrange_skipped.restype = _U32
+    lib.dvs_arrange_pruned_from.argtypes = [P]
+    lib.dvs_arrange_pruned_from.restype = ctypes.c_int32
     lib._carrange_sigs = True
 
 
@@ -178,6 +180,12 @@ class CArrangement:
     @property
     def skipped(self) -> int:
         return self._lib.dvs_arrange_skipped(self._a)
+
+    @property
+    def pruned_from(self):
+        """First instance of the standing pruned levels, or None."""
+        n = self._lib.dvs_arrange_pruned_from(self._a)
+        return None if n < 0 else n
 
     @property
     def unsat_reach(self):

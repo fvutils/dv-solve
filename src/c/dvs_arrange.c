@@ -1630,17 +1630,19 @@ static int solve_levels(dvs_arrange_t *a, const dvs_solve_opts_t *opts)
     sh.max_restarts = opts->max_restarts && opts->max_restarts < a->short_restarts
                       ? opts->max_restarts : a->short_restarts;
     for (;;) {
-        uint32_t n_lv = 0, n_deep = 0, n_above = 0, n_need = 0, sz = a->n_dem ? a->n_dem : 1;
-        free(lv); free(deep); free(above); free(need);
-        lv = malloc(sz * sizeof(uint32_t)); deep = malloc(sz * sizeof(uint32_t));
-        above = malloc(sz * sizeof(uint32_t)); need = malloc(sz * sizeof(uint32_t));
-        if (!lv || !deep || !above || !need) { rc = ARR_ERR; break; }
+        uint32_t n_lv = 0, n_deep = 0, n_above = 0, n_need = 0, sz;
         if (a->built == 0 && !a->pruned_done && !capped) {
             if ((rc = try_pruned(a)) != 0) {
                 if (rc == 1) rc = DVS_SOLVE_UNSAT;
                 break;
             }
         }
+        /* sized after try_pruned: its levels add demands */
+        sz = a->n_dem ? a->n_dem : 1;
+        free(lv); free(deep); free(above); free(need);
+        lv = malloc(sz * sizeof(uint32_t)); deep = malloc(sz * sizeof(uint32_t));
+        above = malloc(sz * sizeof(uint32_t)); need = malloc(sz * sizeof(uint32_t));
+        if (!lv || !deep || !above || !need) { rc = ARR_ERR; break; }
         for (uint32_t i = 0; i < a->n_dem; i++) {
             if (!live(&a->dem[i])) continue;
             lv[n_lv++] = i;

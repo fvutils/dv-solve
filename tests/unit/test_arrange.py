@@ -679,9 +679,9 @@ def _draw_w(rng):
     return kinds, feeds, serve, signed
 
 
-def _ranged_w(ctx, kinds, feeds, serve, signed, limit=400):
+def _ranged_w(ctx, kinds, feeds, serve, signed, limit=400, cls=Arrangement):
     """:func:`_ranged` over any kind."""
-    a = Arrangement(ctx, limit=limit)
+    a = cls(ctx, limit=limit)
     full = _dom(signed)
     for k in kinds:
         if k[0] == "src":
@@ -907,8 +907,8 @@ def _draw_p(rng):
     return kinds, feeds, serve
 
 
-def _ranged_p(ctx, kinds, feeds, serve, limit=400):
-    a = Arrangement(ctx, limit=limit)
+def _ranged_p(ctx, kinds, feeds, serve, limit=400, cls=Arrangement):
+    a = cls(ctx, limit=limit)
     full = (0, M)
     for k in kinds:
         if k[0] in ("psrc", "pdiag"):
