@@ -907,6 +907,7 @@ static int demand(dvs_arrange_t *a, uint32_t n, const uint32_t *leaves, uint32_t
     uint32_t di, n_table = 0, *lits;
     const iv_t *allow = NULL;
     uint8_t *keep;
+    iv_t *h;
     int rc, use_table;
     memset(&d, 0, sizeof(d));
     d.n_leaves = n;
@@ -929,9 +930,9 @@ static int demand(dvs_arrange_t *a, uint32_t n, const uint32_t *leaves, uint32_t
         allow = allow_of(a, a->inst[owner].tid, port);
     keep = malloc(n_offers ? n_offers : 1);
     d.offer_hull = calloc(n ? n : 1, sizeof(iv_t));
-    if (!keep || !d.offer_hull) { free(keep); return ARR_ERR; }
+    h = malloc((n ? n : 1) * sizeof(iv_t));     /* one offer's hull (no VLA: MSVC) */
+    if (!keep || !d.offer_hull || !h) { free(keep); free(h); return ARR_ERR; }
     for (uint32_t k = 0; k < n_offers; k++) {
-        iv_t h[n ? n : 1];
         keep[k] = 1;
         if (offer_fixed(&offers[k], n)) {
             for (uint32_t i = 0; allow && i < n; i++)
@@ -947,6 +948,7 @@ static int demand(dvs_arrange_t *a, uint32_t n, const uint32_t *leaves, uint32_t
         }
         hull_union(d.offer_hull, &d.has_offers, h, 1, n);
     }
+    free(h);
     use_table = n_table >= DVS_ARR_TABLE_MIN;
     PUSH(a->dem, a->n_dem, a->cap_dem, d);
     di = a->n_dem - 1;
