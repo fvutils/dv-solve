@@ -499,8 +499,17 @@ static void _mrv_pop_top(dvs_ctx_t *ctx) {
 void dvs_mrv_touch(dvs_ctx_t *ctx, uint32_t i) {
     if (i < ctx->mrv_cap && ctx->mrv_pos[i] != MRV_NONE) _mrv_up(ctx, ctx->mrv_pos[i]);
 }
+/* Registered with atexit, not as a GCC destructor: MSVC has no destructors. */
+static void _mrv_report(void) {
+    fprintf(stderr, "MRV validate: %llu checks, %llu mismatches\n",
+            (unsigned long long)mrv_checks, (unsigned long long)mrv_mismatch);
+}
 static int _mrv_usable(const dvs_ctx_t *ctx) {
-    if (_mrv_mode < 0) { const char *e = getenv("DVS_MRV_HEAP"); _mrv_mode = e ? atoi(e) : 1; }
+    if (_mrv_mode < 0) {
+        const char *e = getenv("DVS_MRV_HEAP");
+        _mrv_mode = e ? atoi(e) : 1;
+        if (_mrv_mode == 2) atexit(_mrv_report);
+    }
     if (!_mrv_mode || ctx->n_vars <= 64 || ctx->var_order || ctx->fair_pick) return 0;
     if (ctx->grp_of) return 0;
     /* the learnt (VSIDS) order, once a conflict has been analysed */
@@ -559,10 +568,6 @@ static uint32_t _select_unassigned(dvs_ctx_t *ctx) {
             fprintf(stderr, "MRV mismatch heap=%u scan=%u\n", h, s);
     }
     return h;
-}
-__attribute__((destructor)) static void _mrv_report(void) {
-    if (_mrv_mode == 2) fprintf(stderr, "MRV validate: %llu checks, %llu mismatches\n",
-                                (unsigned long long)mrv_checks, (unsigned long long)mrv_mismatch);
 }
 
 static uint32_t _select_unassigned_scan(dvs_ctx_t *ctx) {
