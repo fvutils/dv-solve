@@ -573,11 +573,16 @@ static int feasible(dvs_arrange_t *a, dvs_ctx_t *ctx, uint32_t var, int64_t x, i
     return ok;
 }
 
+/* floor((x + y) / 2) and floor((x + y + 1) / 2) without overflow (MSVC has
+ * no __int128); >> on a negative int64_t is arithmetic on every target */
+static int64_t mid_down(int64_t x, int64_t y) { return (x >> 1) + (y >> 1) + (x & y & 1); }
+static int64_t mid_up(int64_t x, int64_t y) { return (x >> 1) + (y >> 1) + ((x | y) & 1); }
+
 static int64_t least_in(dvs_arrange_t *a, dvs_ctx_t *ctx, uint32_t var, int64_t x, int64_t y,
                         int64_t lo, int64_t hi)
 {
     while (x < y) {
-        int64_t mid = (int64_t)(((__int128)x + y) >> 1);
+        int64_t mid = mid_down(x, y);
         if (feasible(a, ctx, var, x, mid, lo, hi)) y = mid; else x = mid + 1;
     }
     return x;
@@ -587,7 +592,7 @@ static int64_t greatest_in(dvs_arrange_t *a, dvs_ctx_t *ctx, uint32_t var, int64
                            int64_t lo, int64_t hi)
 {
     while (x < y) {
-        int64_t mid = (int64_t)(((__int128)x + y + 1) >> 1);
+        int64_t mid = mid_up(x, y);
         if (feasible(a, ctx, var, mid, y, lo, hi)) x = mid; else y = mid - 1;
     }
     return x;
@@ -609,20 +614,30 @@ static iv_t min_max(dvs_arrange_t *a, dvs_ctx_t *ctx, uint32_t var, int64_t lo, 
     }
     r.lo = seed->lo;
     if (seed->lo > lo && feasible(a, ctx, var, lo, seed->lo - 1, lo, hi)) {
-        __int128 w = 1, b = seed->lo - 1;           /* the window is [b - w + 1, b] */
-        while (b - w + 1 > lo && feasible(a, ctx, var, lo, (int64_t)(b - w), lo, hi)) {
-            b -= w; w *= 2;
+        /* the window is [b - w + 1, b]; b - lo and w are exact in uint64_t */
+        int64_t b = seed->lo - 1;
+        uint64_t w = 1;
+        while ((uint64_t)b - (uint64_t)lo >= w
+               && feasible(a, ctx, var, lo, (int64_t)((uint64_t)b - w), lo, hi)) {
+            b = (int64_t)((uint64_t)b - w);
+            w = w > (UINT64_MAX >> 1) ? UINT64_MAX : w * 2;
         }
-        r.lo = least_in(a, ctx, var, b - w + 1 > lo ? (int64_t)(b - w + 1) : lo, (int64_t)b,
-                        lo, hi);
+        r.lo = least_in(a, ctx, var,
+                        (uint64_t)b - (uint64_t)lo >= w ? (int64_t)((uint64_t)b - w + 1) : lo,
+                        b, lo, hi);
     }
     r.hi = seed->hi;
     if (seed->hi < hi && feasible(a, ctx, var, seed->hi + 1, hi, lo, hi)) {
-        __int128 w = 1, x = seed->hi + 1;           /* the window is [x, x + w - 1] */
-        while (x + w - 1 < hi && feasible(a, ctx, var, (int64_t)(x + w), hi, lo, hi)) {
-            x += w; w *= 2;
+        /* the window is [x, x + w - 1]; hi - x and w are exact in uint64_t */
+        int64_t x = seed->hi + 1;
+        uint64_t w = 1;
+        while ((uint64_t)hi - (uint64_t)x >= w
+               && feasible(a, ctx, var, (int64_t)((uint64_t)x + w), hi, lo, hi)) {
+            x = (int64_t)((uint64_t)x + w);
+            w = w > (UINT64_MAX >> 1) ? UINT64_MAX : w * 2;
         }
-        r.hi = greatest_in(a, ctx, var, (int64_t)x, x + w - 1 < hi ? (int64_t)(x + w - 1) : hi,
+        r.hi = greatest_in(a, ctx, var, x,
+                           (uint64_t)hi - (uint64_t)x >= w ? (int64_t)((uint64_t)x + w - 1) : hi,
                            lo, hi);
     }
     r.known = 1;

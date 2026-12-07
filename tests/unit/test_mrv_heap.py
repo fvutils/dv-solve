@@ -58,7 +58,10 @@ _SCRIPT = textwrap.dedent("""
 
 
 def _run(mode: str):
-    env = dict(os.environ, DVS_MRV_HEAP=mode)
+    # The child imports dv_solve from wherever this process found it (CI puts
+    # src/ on sys.path through conftest, not through PYTHONPATH).
+    env = dict(os.environ, DVS_MRV_HEAP=mode,
+               PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
     r = subprocess.run([sys.executable, "-c", _SCRIPT], env=env,
                        capture_output=True, text=True, timeout=300)
     assert r.returncode == 0, r.stderr
