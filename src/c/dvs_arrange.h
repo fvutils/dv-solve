@@ -80,6 +80,15 @@ DVS_API int dvs_arrange_solve(dvs_arrange_t *a, const dvs_solve_opts_t *opts);
 /** Context variable `var`'s value in the last solution (0 if none). */
 DVS_API int64_t dvs_arrange_get_value(const dvs_arrange_t *a, uint32_t var);
 DVS_API uint32_t dvs_arrange_n_instances(const dvs_arrange_t *a);
+DVS_API uint32_t dvs_arrange_n_demands(const dvs_arrange_t *a);
+/** What served demand `d` in the last solution: 1 an instance (*inst), 2 an
+ * offer, 0 nothing (Python's supplier_of). */
+DVS_API int dvs_arrange_supplier_of(const dvs_arrange_t *a, uint32_t d, uint32_t *inst);
+/** Instance `i`'s template and first context variable; -1 when there is none. */
+DVS_API int dvs_arrange_instance(const dvs_arrange_t *a, uint32_t i, uint32_t *tid,
+                                 uint32_t *base);
+/** The demand of instance `i`'s input `port`, or -1. */
+DVS_API int32_t dvs_arrange_instance_input(const dvs_arrange_t *a, uint32_t i, uint32_t port);
 DVS_API int dvs_arrange_full(const dvs_arrange_t *a);
 DVS_API uint32_t dvs_arrange_rounds(const dvs_arrange_t *a);
 /* unsat_reach: 1 when the hulls proved the scenario unsat at any depth,

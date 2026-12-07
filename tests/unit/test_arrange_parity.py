@@ -104,6 +104,19 @@ def _free_root():
     return sp
 
 
+def _plan(a):
+    """Who served each demand, and each instance's template, base and input
+    demands: what a caller walks to build its plan from the solution."""
+    if isinstance(a, CArrangement):
+        return ([a.supplier_of(d) for d in range(a.n_demands)],
+                [a.instance(i) for i in range(a.n_instances)])
+    sup = []
+    for d in range(len(a.demands)):
+        s = a.supplier_of(d)
+        sup.append(None if s is None else "offer" if isinstance(s, tuple) else ("inst", s.index))
+    return sup, [(x.tid, x.base, list(x.inputs.values())) for x in a.instances]
+
+
 def _run(cls, root, build, kw, growth="path", **ctor):
     with SolveCtx(root()) as ctx:
         # the knobs win over what the build passes (_chain asks limit=400)
@@ -112,7 +125,8 @@ def _run(cls, root, build, kw, growth="path", **ctor):
         n = ctx.n_vars
         vals = [a.get_value(v) for v in range(n)] if rc == SOLVE_OK else None
         ur = a.unsat_reach
-        stats = (None if ur is None else tuple(ur[:2]), a.skipped, a.pruned_from)
+        stats = (None if ur is None else tuple(ur[:2]), a.skipped, a.pruned_from,
+                 _plan(a) if rc == SOLVE_OK else None)
         if isinstance(a, CArrangement):
             a.close()
         return rc, n, vals, stats

@@ -1750,6 +1750,37 @@ int64_t dvs_arrange_get_value(const dvs_arrange_t *a, uint32_t var)
 }
 
 uint32_t dvs_arrange_n_instances(const dvs_arrange_t *a) { return a->n_inst; }
+uint32_t dvs_arrange_n_demands(const dvs_arrange_t *a) { return a->n_dem; }
+
+int dvs_arrange_supplier_of(const dvs_arrange_t *a, uint32_t d, uint32_t *inst)
+{
+    if (d >= a->n_dem) return 0;
+    for (uint32_t i = 0; i < a->dem[d].n_bind; i++) {
+        const bind_t *b = &a->bind[a->dem[d].bindings[i]];
+        if (b->lit < a->n_values && a->values[b->lit] == 1) {
+            if (b->supplier == DVS_ARR_NONE) return 2;
+            if (inst) *inst = b->supplier;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int dvs_arrange_instance(const dvs_arrange_t *a, uint32_t i, uint32_t *tid, uint32_t *base)
+{
+    if (i >= a->n_inst) return -1;
+    if (tid) *tid = a->inst[i].tid;
+    if (base) *base = a->inst[i].base;
+    return 0;
+}
+
+int32_t dvs_arrange_instance_input(const dvs_arrange_t *a, uint32_t i, uint32_t port)
+{
+    /* inputs() makes an instance's demands in port order */
+    for (uint32_t d = 0, k = 0; d < a->n_dem; d++)
+        if (a->dem[d].owner == i && k++ == port) return (int32_t)d;
+    return -1;
+}
 int dvs_arrange_full(const dvs_arrange_t *a) { return a->full; }
 uint32_t dvs_arrange_rounds(const dvs_arrange_t *a) { return a->rounds; }
 
