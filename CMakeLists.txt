@@ -265,6 +265,7 @@ set(DVS_SOURCES
     src/c/dvs_smt2_emit.c
     src/c/dvs_oracle.c
     src/c/dvs_capture.c
+    src/c/dvs_arrange.c
     src/c/dvs_handle.c
     src/c/dvs_engine.c
     src/c/dvs_image.c
