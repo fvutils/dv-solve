@@ -95,6 +95,14 @@ typedef struct {
     uint32_t pres;
 } offer_t;
 
+/* _mark: the growth state, for rewind */
+typedef struct {
+    uint32_t cp, n_inst, n_dem, n_bind, built, n_roots;
+    uint32_t *free_of;
+    uint32_t *root_d, *root_grow;
+    uint8_t *root_grown, *root_capped;
+} mark_t;
+
 struct dvs_arrange {
     dvs_ctx_t *ctx;
     uint32_t limit;
@@ -116,6 +124,9 @@ struct dvs_arrange {
     uint32_t skipped;
     int32_t unsat_d, unsat_j;           /* unsat_reach (-1: none / no leaf) */
     int32_t excl_d, excl_j;             /* _excluded */
+    int pruned_done, pruned;            /* _pruned_done; _pruned: mark stands */
+    int32_t pruned_from;                /* -1: None */
+    mark_t mark;
 };
 
 /* ------------------------------------------------------------ problems */
@@ -191,6 +202,7 @@ dvs_arrange_t *dvs_arrange_new(dvs_ctx_t *ctx, uint32_t limit, int growth,
     a->short_restarts = short_restarts;
     a->max_levels = max_levels;
     a->fixpoint = a->unsat_d = a->unsat_j = a->excl_d = a->excl_j = -1;
+    a->pruned_from = -1;
     return a;
 }
 
@@ -220,6 +232,8 @@ void dvs_arrange_free(dvs_arrange_t *a)
         free(a->reach[k]);
     }
     free(a->reach);
+    free(a->mark.free_of); free(a->mark.root_d); free(a->mark.root_grow);
+    free(a->mark.root_grown); free(a->mark.root_capped);
     free(a->tmpl); free(a->inst); free(a->dem); free(a->bind);
     free(a->free_of); free(a->values); free(a->buf);
     free(a);
@@ -1154,12 +1168,27 @@ oom:
 /* _build_level: add level built+1, one instance (or its copies) of each
  * template a growing demand at level `built` may extend, offered to each
  * such demand; its g then also means none of them serves */
-static int build_level(dvs_arrange_t *a)
+static int build_level(dvs_arrange_t *a, uint32_t n_only, const uint32_t *only)
 {
     uint32_t level = a->built, n_t, *tids, *copies, n_g = 0, *grow_ = NULL, *new_ = NULL;
     uint32_t n_new = 0, *lits = NULL;
     int rc = level_copies(a, level, &tids, &copies, &n_t);
     if (rc) return rc;
+    if (only) {
+        /* a pruned level: only these templates, as many copies as the
+         * level would have of each (one if none) */
+        uint32_t *t2 = malloc((n_only ? n_only : 1) * sizeof(uint32_t));
+        uint32_t *c2 = malloc((n_only ? n_only : 1) * sizeof(uint32_t));
+        if (!t2 || !c2) { free(t2); free(c2); free(tids); free(copies); return ARR_ERR; }
+        for (uint32_t i = 0; i < n_only; i++) {
+            uint32_t j = 0;
+            while (j < n_t && tids[j] != only[i]) j++;
+            t2[i] = only[i];
+            c2[i] = j < n_t ? copies[j] : 1;
+        }
+        free(tids); free(copies);
+        tids = t2; copies = c2; n_t = n_only;
+    }
     rc = ARR_ERR;
     if (!(grow_ = malloc((a->n_dem ? a->n_dem : 1) * sizeof(uint32_t)))) goto out;
     for (uint32_t i = 0; i < a->n_dem; i++)
@@ -1355,6 +1384,243 @@ static uint32_t grown_1(const dvs_arrange_t *a, uint32_t n, uint32_t *d)
     return m;
 }
 
+/* ------------------------------------------------------------- pruning */
+static int mark(dvs_arrange_t *a, mark_t *m)
+{
+    int cp = dvs_solver_checkpoint(a->ctx);
+    uint32_t n = a->n_dem ? a->n_dem : 1;
+    if (cp < 0) return ARR_ERR;
+    m->cp = (uint32_t)cp;
+    m->n_inst = a->n_inst; m->n_dem = a->n_dem; m->n_bind = a->n_bind; m->built = a->built;
+    free(m->free_of); free(m->root_d); free(m->root_grow);
+    free(m->root_grown); free(m->root_capped);
+    m->free_of = dup(a->free_of, a->n_inst * sizeof(uint32_t));
+    m->root_d = malloc(n * sizeof(uint32_t)); m->root_grow = malloc(n * sizeof(uint32_t));
+    m->root_grown = malloc(n); m->root_capped = malloc(n);
+    if (!m->free_of || !m->root_d || !m->root_grow || !m->root_grown || !m->root_capped)
+        return ARR_ERR;
+    m->n_roots = 0;
+    for (uint32_t i = 0; i < a->n_dem; i++) {
+        if (a->dem[i].owner != DVS_ARR_NONE) continue;
+        m->root_d[m->n_roots] = i;
+        m->root_grow[m->n_roots] = a->dem[i].grow;
+        m->root_grown[m->n_roots] = (uint8_t)a->dem[i].grown;
+        m->root_capped[m->n_roots++] = (uint8_t)a->dem[i].capped;
+    }
+    return 0;
+}
+
+/* _rewind: back to m, the levels built since gone, context and all */
+static int rewind_to(dvs_arrange_t *a, const mark_t *m)
+{
+    dvs_solver_restore(a->ctx, m->cp);
+    for (uint32_t i = m->n_dem; i < a->n_dem; i++) {
+        demand_t *d = &a->dem[i];
+        free(d->leaves); free(d->ext); free(d->bindings);
+        free(d->range_vars); free(d->range_lo); free(d->range_hi);
+        free(d->offer_hull); free(d->hull);
+    }
+    a->n_inst = m->n_inst; a->n_dem = m->n_dem; a->n_bind = m->n_bind; a->built = m->built;
+    for (uint32_t i = 0; i < a->n_dem; i++) {
+        demand_t *d = &a->dem[i];
+        while (d->n_bind && d->bindings[d->n_bind - 1] >= m->n_bind) d->n_bind--;
+    }
+    memcpy(a->free_of, m->free_of, m->n_inst * sizeof(uint32_t));
+    for (uint32_t r = 0; r < m->n_roots; r++) {
+        demand_t *d = &a->dem[m->root_d[r]];
+        d->grow = m->root_grow[r]; d->grown = m->root_grown[r]; d->capped = m->root_capped[r];
+        if (d->grow != DVS_ARR_NONE
+            && dvs_solver_set_mark(a->ctx, d->grow, DVS_MARK_ZERO) != 0)
+            return ARR_ERR;
+    }
+    a->n_values = 0;
+    return 0;
+}
+
+static int unprune(dvs_arrange_t *a)
+{
+    a->pruned = 0;
+    a->pruned_from = -1;
+    return rewind_to(a, &a->mark);
+}
+
+/* _need_hull: what template tid's inputs may be (u, over in_vars) when
+ * its output port lies in want: 1, or 0 when no instance can output it */
+static int need_hull(dvs_arrange_t *a, uint32_t tid, uint32_t port, const iv_t *want, iv_t *u)
+{
+    tmpl_t *t = &a->tmpl[tid];
+    uint32_t n_in = 0, n = t->out_len[port];
+    const uint32_t *outs = t->out_vars + t->out_off[port];
+    int any_r = 0, any_w = 0, ok = 1, cp;
+    dvs_ctx_t *ctx;
+    dvs_solve_opts_t o;
+    for (uint32_t p = 0; p < t->n_in; p++) n_in += t->in_len[p];
+    for (uint32_t i = 0; i < n_in; i++) u[i].known = 0;
+    if (!t->n_in) return 1;
+    for (uint32_t j = 0; j < n; j++) {
+        int64_t lo, hi;
+        any_r |= t_range(t, outs[j], &lo, &hi);
+        any_w |= want[j].known;
+    }
+    if (!any_r || !any_w) return 1;
+    if (!(ctx = template_ctx(a, t))) return 0;
+    t = &a->tmpl[tid];
+    if ((cp = dvs_solver_checkpoint(ctx)) < 0) return ARR_ERR;
+    for (uint32_t j = 0; j < n && ok; j++) {
+        int64_t lo, hi;
+        dvs_problem_t *sp;
+        if (!want[j].known || !t_range(t, outs[j], &lo, &hi)) continue;
+        sp = range_sp(a, outs[j], want[j].lo, want[j].hi, lo, hi);
+        if (sp && dvs_solver_add_constraint(ctx, sp) != 0) ok = 0;
+    }
+    if (ok) {
+        memset(&o, 0, sizeof(o));
+        dvs_solver_reset(ctx);
+        ok = dvs_solver_solve(ctx, &o) == DVS_SOLVE_OK;
+    }
+    for (uint32_t i = 0; ok && i < n_in; i++) {
+        int64_t lo, hi;
+        if (t_range(t, t->in_vars[i], &lo, &hi))
+            u[i] = min_max(a, ctx, t->in_vars[i], lo, hi, NULL);
+    }
+    dvs_solver_restore(ctx, (uint32_t)cp);
+    return ok;
+}
+
+/* need entries of _pruned_levels: output port -> what is needed of it,
+ * in order of first mention */
+typedef struct {
+    uint32_t tid, port, n;
+    int up;
+    iv_t *iv;
+} need_t;
+
+static int need_add(need_t **v, uint32_t *n, uint32_t tid, uint32_t port, const iv_t *h,
+                    uint32_t len)
+{
+    uint32_t i = 0;
+    while (i < *n && !((*v)[i].tid == tid && (*v)[i].port == port)) i++;
+    if (i == *n) {
+        need_t *w = realloc(*v, (*n + 1) * sizeof(need_t));
+        if (!w) return ARR_ERR;
+        *v = w;
+        w[i].tid = tid; w[i].port = port; w[i].n = len; w[i].up = 0;
+        if (!(w[i].iv = calloc(len ? len : 1, sizeof(iv_t)))) return ARR_ERR;
+        ++*n;
+    }
+    hull_union((*v)[i].iv, &(*v)[i].up, h, 1, len);
+    return 0;
+}
+
+static void need_free(need_t *v, uint32_t n)
+{
+    for (uint32_t i = 0; i < n; i++) free(v[i].iv);
+    free(v);
+}
+
+/* _pruned_levels: the templates worth an instance at each of levels
+ * 1..depth (keep[L-1], n_keep[L-1]); 0 when nothing is known to prune by */
+static int pruned_levels(dvs_arrange_t *a, uint32_t depth, uint32_t **keep, uint32_t *n_keep)
+{
+    need_t *need = NULL, *below = NULL;
+    uint32_t n_need = 0, n_below = 0;
+    int known = 0, rc = 0;
+    for (uint32_t di = 0; di < a->n_dem && !rc; di++) {
+        const demand_t *d = &a->dem[di];
+        const iv_t *want;
+        iv_t *none;
+        if (d->owner != DVS_ARR_NONE || d->grow == DVS_ARR_NONE) continue;
+        want = demand_hull_of(a, di);
+        d = &a->dem[di];
+        if (!(none = calloc(d->n_leaves ? d->n_leaves : 1, sizeof(iv_t)))) { rc = ARR_ERR; break; }
+        if (want) known = 1;
+        for (uint32_t e = 0; e < d->n_ext && !rc; e++)
+            rc = need_add(&need, &n_need, d->ext[e].tid, d->ext[e].port, want ? want : none,
+                          d->n_leaves);
+        free(none);
+    }
+    if (rc || !known) { need_free(need, n_need); return rc; }
+    for (uint32_t L = 1; L <= depth && !rc; L++) {
+        reach_t *r = reach_to(a, depth - L + 1);
+        if (!r) { rc = ARR_ERR; break; }
+        keep[L - 1] = malloc((n_need ? n_need : 1) * sizeof(uint32_t));
+        n_keep[L - 1] = 0;
+        if (!keep[L - 1]) { rc = ARR_ERR; break; }
+        for (uint32_t i = 0; i < n_need && !rc; i++) {
+            uint32_t tid = need[i].tid, port = need[i].port, k = 0, n_in = 0;
+            const tmpl_t *t = &a->tmpl[tid];
+            const iv_t *have, *want = need[i].iv;
+            int miss = 0, got;
+            iv_t *ins;
+            if (!r[tid].present) continue;      /* cannot be present in the levels left */
+            have = r[tid].out + t->out_off[port];
+            for (uint32_t j = 0; j < need[i].n; j++)
+                miss |= have[j].known && want[j].known
+                        && (have[j].lo > want[j].hi || have[j].hi < want[j].lo);
+            if (miss) continue;                 /* its reach misses the need */
+            while (k < n_keep[L - 1] && keep[L - 1][k] != tid) k++;
+            if (k == n_keep[L - 1]) keep[L - 1][n_keep[L - 1]++] = tid;
+            for (uint32_t p = 0; p < t->n_in; p++) n_in += t->in_len[p];
+            if (!(ins = calloc(n_in ? n_in : 1, sizeof(iv_t)))) { rc = ARR_ERR; break; }
+            got = need_hull(a, tid, port, want, ins);
+            t = &a->tmpl[tid];
+            if (got < 0) rc = got;
+            for (uint32_t p = 0; got > 0 && !rc && p < t->n_in; p++)
+                for (uint32_t c = 0; c < t->n_cand[p] && !rc; c++)
+                    rc = need_add(&below, &n_below, t->cand[p][c].tid, t->cand[p][c].port,
+                                  ins + t->in_off[p], t->in_len[p]);
+            free(ins);
+        }
+        need_free(need, n_need);
+        need = below; n_need = n_below;
+        below = NULL; n_below = 0;
+    }
+    need_free(need, n_need);
+    need_free(below, n_below);
+    return rc ? rc : 1;
+}
+
+/* _try_pruned: with nothing built, the first depth the hulls allow a chain
+ * at, built with only the templates that can take part in one. 1 when the
+ * hulls prove there is no depth (unsat), else 0 (or an error) */
+static int try_pruned(dvs_arrange_t *a)
+{
+    uint32_t depth = 0, **keep, *n_keep;
+    int rc;
+    a->pruned_done = 1;
+    for (;;) {
+        if ((rc = closable(a, depth)) < 0) return rc;
+        if (rc) break;
+        if (a->fixpoint >= 0 && (uint32_t)a->fixpoint <= depth) {
+            a->unsat_d = a->excl_d; a->unsat_j = a->excl_j;
+            return 1;
+        }
+        depth++;
+        if ((uint64_t)depth * a->n_tmpl > a->limit) return 0;  /* let growth say so */
+    }
+    if (depth == 0) return 0;
+    keep = calloc(depth, sizeof(uint32_t *));
+    n_keep = calloc(depth, sizeof(uint32_t));
+    if (!keep || !n_keep) { free(keep); free(n_keep); return ARR_ERR; }
+    rc = pruned_levels(a, depth, keep, n_keep);
+    if (rc == 1) {
+        if ((rc = mark(a, &a->mark)) == 0) {
+            for (uint32_t L = 0; L < depth && !rc; L++)
+                rc = build_level(a, n_keep[L], keep[L]);
+            if (rc == DVS_ARR_UNSAT) {
+                rc = rewind_to(a, &a->mark);
+            } else if (rc == 0) {
+                a->pruned = 1;
+                a->skipped += depth;
+                a->pruned_from = (int32_t)(depth * a->n_tmpl);
+            }
+        }
+    }
+    for (uint32_t L = 0; L < depth; L++) free(keep[L]);
+    free(keep); free(n_keep);
+    return rc;
+}
+
 /* _solve_levels (see arrange.py); TODO(3.1d-1c): pruned levels, hulls */
 static int solve_levels(dvs_arrange_t *a, const dvs_solve_opts_t *opts)
 {
@@ -1369,6 +1635,12 @@ static int solve_levels(dvs_arrange_t *a, const dvs_solve_opts_t *opts)
         lv = malloc(sz * sizeof(uint32_t)); deep = malloc(sz * sizeof(uint32_t));
         above = malloc(sz * sizeof(uint32_t)); need = malloc(sz * sizeof(uint32_t));
         if (!lv || !deep || !above || !need) { rc = ARR_ERR; break; }
+        if (a->built == 0 && !a->pruned_done && !capped) {
+            if ((rc = try_pruned(a)) != 0) {
+                if (rc == 1) rc = DVS_SOLVE_UNSAT;
+                break;
+            }
+        }
         for (uint32_t i = 0; i < a->n_dem; i++) {
             if (!live(&a->dem[i])) continue;
             lv[n_lv++] = i;
@@ -1400,6 +1672,11 @@ static int solve_levels(dvs_arrange_t *a, const dvs_solve_opts_t *opts)
         } else {
             rc = solve_with(a, 0, NULL, opts);                              /* 3 */
             if (rc != DVS_SOLVE_OK) {
+                if (a->pruned) {
+                    /* the pruned levels say nothing */
+                    if ((rc = unprune(a)) != 0) break;
+                    continue;
+                }
                 if (rc == DVS_SOLVE_UNSAT && capped) rc = DVS_ARR_SOLVE_LIMIT;
                 break;
             }
@@ -1407,6 +1684,13 @@ static int solve_levels(dvs_arrange_t *a, const dvs_solve_opts_t *opts)
             n_need = grown_1(a, n_above, need);
             n_deep = grown_1(a, n_deep, deep);
             if (!n_need && !n_deep) { rc = DVS_SOLVE_OK; break; }
+        }
+        if (a->pruned) {
+            /* the pruned levels did not close at their depth (a hull is an
+             * over-approximation): back to nothing built, and grow the full
+             * levels */
+            if ((rc = unprune(a)) != 0) break;
+            continue;
         }
         if (n_deep && a->max_levels >= 0 && a->built >= (uint32_t)a->max_levels) {
             rc = DVS_ARR_SOLVE_DEEPER;
@@ -1425,7 +1709,7 @@ static int solve_levels(dvs_arrange_t *a, const dvs_solve_opts_t *opts)
                     rc = pin(a, a->dem[deep[i]].grow, 0);
                 }
             } else
-                rc = build_level(a);
+                rc = build_level(a, 0, NULL);
         }
         for (uint32_t i = 0; i < n_need && !rc; i++) {
             demand_t *d = &a->dem[need[i]];
@@ -1475,3 +1759,4 @@ int dvs_arrange_unsat_reach(const dvs_arrange_t *a, int32_t *demand, int32_t *le
     return 1;
 }
 uint32_t dvs_arrange_skipped(const dvs_arrange_t *a) { return a->skipped; }
+int32_t dvs_arrange_pruned_from(const dvs_arrange_t *a) { return a->pruned_from; }

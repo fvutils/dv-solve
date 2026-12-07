@@ -86,6 +86,8 @@ DVS_API uint32_t dvs_arrange_rounds(const dvs_arrange_t *a);
  * with the demand and its excluded leaf (-1: nothing can serve it) */
 DVS_API int dvs_arrange_unsat_reach(const dvs_arrange_t *a, int32_t *demand, int32_t *leaf);
 DVS_API uint32_t dvs_arrange_skipped(const dvs_arrange_t *a);
+/* pruned_from: -1 when no pruned levels stand */
+DVS_API int32_t dvs_arrange_pruned_from(const dvs_arrange_t *a);
 
 #ifdef __cplusplus
 }
