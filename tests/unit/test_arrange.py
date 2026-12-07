@@ -138,6 +138,10 @@ def _check(ctx, a, kinds, target):
 
 
 CASES = range(150)
+# A solve whose answer the oracle checks exactly gets more than the 10 s
+# wall-clock default: some UNSAT proofs take 3-5 s here, and on a slower CI
+# runner they ran out (cases 90 and 315 on GitHub) as SOLVE_TIMEOUT.
+ORACLE_MS = 120_000
 
 
 @pytest.mark.parametrize("growth,share,levels", [
@@ -153,14 +157,14 @@ def test_growth_agrees_with_the_oracle(growth, share, levels):
         ctx = SolveCtx(_root(target))
         a = _build(ctx, kinds, feeds, serve, target, share, limit=400, growth=growth,
                    levels=levels)
-        rc = a.solve(seed=case)
+        rc = a.solve(seed=case, time_limit_ms=ORACLE_MS)
         if rc == SOLVE_DEEPER:
             # longer than the levels: by path, in a context of its own
             assert levels == 4
             ctx.destroy()
             ctx = SolveCtx(_root(target))
             a = _build(ctx, kinds, feeds, serve, target, share, limit=400, growth="path")
-            rc = a.solve(seed=case)
+            rc = a.solve(seed=case, time_limit_ms=ORACLE_MS)
         with ctx:
             if target in reach:
                 assert rc == SOLVE_OK, (case, kinds, feeds, serve, target)
@@ -376,7 +380,7 @@ def test_reach_agrees_with_the_oracle_and_refuses_without_a_solve():
             else rng.randint(0, (1 << W) - 1)
         with SolveCtx(_root(target)) as ctx:
             a = _ranged(ctx, kinds, feeds, serve, target)
-            rc = a.solve(seed=case)
+            rc = a.solve(seed=case, time_limit_ms=ORACLE_MS)
             if target in reach:
                 assert rc == SOLVE_OK, (case, kinds, feeds, serve, target)
                 _check(ctx, a, kinds, target)
@@ -1214,7 +1218,7 @@ def test_tree_kinds_agree_with_the_oracle():
             # 200: a level holds a copy per sibling input, so a depth-4
             # tree of 9 (case 315) is found only past 100 instances
             a = _ranged_t(ctx, kinds, feeds, serve, limit=200 if target in near else 24)
-            rc = a.solve(seed=case)
+            rc = a.solve(seed=case, time_limit_ms=ORACLE_MS)
             if target in near:
                 assert rc == SOLVE_OK, why + (rc,)
                 _check_t(a, kinds, target)
