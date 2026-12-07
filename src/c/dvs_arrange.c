@@ -41,7 +41,23 @@ typedef struct {
     uint32_t n_ranges;
     uint32_t *range_vars;
     int64_t *range_lo, *range_hi;
+    const dvs_problem_t *prob;      /* the caller's, kept for the reach hulls */
+    dvs_ctx_t *tctx;                /* its own context (template_ctx) */
+    int tctx_state;                 /* 0: not made, 1: made, 2: no solution */
 } tmpl_t;
+
+/* an interval of a hull leaf; known 0: unbounded (Python's None) */
+typedef struct {
+    int64_t lo, hi;
+    int known;
+} iv_t;
+
+/* a template's output hulls at one depth (Python's Dict[str, Hull]):
+ * present 0 when no instance can be; out over out_vars, in their order */
+typedef struct {
+    int present;
+    iv_t *out;
+} reach_t;
 
 typedef struct {
     uint32_t tid, presence, base, serves, level;
@@ -62,6 +78,13 @@ typedef struct {
     uint32_t grow;                      /* NONE: cannot grow */
     int grown, capped;
     uint32_t level;
+    uint32_t n_ranges;                  /* leaf -> its declared range */
+    uint32_t *range_vars;
+    int64_t *range_lo, *range_hi;
+    int has_offers;                     /* the union of its offers' hulls */
+    iv_t *offer_hull;
+    int hull_state;                     /* _demand_hull_of: 0 not yet, 1 none, 2 */
+    iv_t *hull;
 } demand_t;
 
 /* an offer: n leaves (fixed values or variables) and a presence */
@@ -86,6 +109,11 @@ struct dvs_arrange {
     int unsat, full;
     int64_t *values; uint32_t n_values;
     void *buf;                          /* scratch problem */
+    reach_t **reach; uint32_t n_reach;  /* _reach: per depth, per template */
+    int32_t fixpoint;                   /* -1: the hulls still grow */
+    uint32_t skipped;
+    int32_t unsat_d, unsat_j;           /* unsat_reach (-1: none / no leaf) */
+    int32_t excl_d, excl_j;             /* _excluded */
 };
 
 /* ------------------------------------------------------------ problems */
@@ -160,6 +188,7 @@ dvs_arrange_t *dvs_arrange_new(dvs_ctx_t *ctx, uint32_t limit, int growth,
     a->levels = growth == DVS_ARR_GROW_LEVELS;
     a->short_restarts = short_restarts;
     a->max_levels = max_levels;
+    a->fixpoint = a->unsat_d = a->unsat_j = a->excl_d = a->excl_j = -1;
     return a;
 }
 
@@ -174,10 +203,19 @@ void dvs_arrange_free(dvs_arrange_t *a)
         free(t->n_cand); free(t->cand); free(t->n_offers); free(t->offers);
         free(t->fixed_vars); free(t->fixed_vals);
         free(t->range_vars); free(t->range_lo); free(t->range_hi);
+        if (t->tctx) dvs_solver_destroy(t->tctx);
     }
     for (uint32_t i = 0; i < a->n_dem; i++) {
-        free(a->dem[i].leaves); free(a->dem[i].ext); free(a->dem[i].bindings);
+        demand_t *d = &a->dem[i];
+        free(d->leaves); free(d->ext); free(d->bindings);
+        free(d->range_vars); free(d->range_lo); free(d->range_hi);
+        free(d->offer_hull); free(d->hull);
     }
+    for (uint32_t k = 0; k < a->n_reach; k++) {
+        for (uint32_t i = 0; i < a->n_tmpl; i++) free(a->reach[k][i].out);
+        free(a->reach[k]);
+    }
+    free(a->reach);
     free(a->tmpl); free(a->inst); free(a->dem); free(a->bind);
     free(a->free_of); free(a->values); free(a->buf);
     free(a);
@@ -235,6 +273,7 @@ int dvs_arrange_template(dvs_arrange_t *a, const dvs_problem_t *p,
     t.range_vars = dup(range_vars, n_ranges * sizeof(uint32_t));
     t.range_lo = dup(range_lo, n_ranges * sizeof(int64_t));
     t.range_hi = dup(range_hi, n_ranges * sizeof(int64_t));
+    t.prob = p;
     if ((uint32_t)tid != a->n_tmpl) return ARR_ERR;
     PUSH(a->tmpl, a->n_tmpl, a->cap_tmpl, t);
     return tid;
@@ -439,6 +478,356 @@ static int bind_instance(dvs_arrange_t *a, uint32_t di, uint32_t xi, uint32_t po
         a->free_of[xi] = f;
     }
     return rc;
+}
+
+/* ------------------------------------------------------------ reach hulls */
+static int t_range(const tmpl_t *t, uint32_t var, int64_t *lo, int64_t *hi)
+{
+    for (uint32_t i = 0; i < t->n_ranges; i++)
+        if (t->range_vars[i] == var) { *lo = t->range_lo[i]; *hi = t->range_hi[i]; return 1; }
+    return 0;
+}
+
+static int d_range(const demand_t *d, uint32_t var, int64_t *lo, int64_t *hi)
+{
+    for (uint32_t i = 0; i < d->n_ranges; i++)
+        if (d->range_vars[i] == var) { *lo = d->range_lo[i]; *hi = d->range_hi[i]; return 1; }
+    return 0;
+}
+
+/* _template_ctx: t's own context, its fixed values pinned; NULL when it
+ * has no solution at all */
+static dvs_ctx_t *template_ctx(dvs_arrange_t *a, tmpl_t *t)
+{
+    dvs_ctx_t *ctx;
+    if (t->tctx_state) return t->tctx;
+    t->tctx_state = 2;
+    if (!t->prob || !(ctx = dvs_solver_new(NULL))) return NULL;
+    if (dvs_solver_compile(ctx, (dvs_problem_t *)t->prob) != 0) {
+        dvs_solver_destroy(ctx);
+        return NULL;
+    }
+    for (uint32_t i = 0; i < t->n_fixed; i++) {
+        dvs_problem_t *sp = scratch(a);
+        problem_add_constraint(sp, expr_binary(sp, DVS_BIN_EQ, expr_var(sp, t->fixed_vars[i]),
+                                               expr_const(sp, t->fixed_vals[i], 0)));
+        if (dvs_solver_add_constraint(ctx, sp) != 0) {
+            dvs_solver_destroy(ctx);
+            return NULL;
+        }
+    }
+    t->tctx = ctx;
+    t->tctx_state = 1;
+    return ctx;
+}
+
+/* _range_sp: lo_ <= var <= hi_ in the scratch problem, each side left out
+ * where the declared [lo, hi] gives it; NULL when both are */
+static dvs_problem_t *range_sp(dvs_arrange_t *a, uint32_t var, int64_t lo_, int64_t hi_,
+                               int64_t lo, int64_t hi)
+{
+    dvs_problem_t *sp = scratch(a);
+    dvs_expr_t root = EXPR_NULL;
+    uint8_t sg = lo < 0;
+    if (lo_ > lo)
+        root = expr_binary(sp, DVS_BIN_GTE, expr_var(sp, var), expr_const(sp, lo_, sg));
+    if (hi_ < hi) {
+        dvs_expr_t e = expr_binary(sp, DVS_BIN_LTE, expr_var(sp, var), expr_const(sp, hi_, sg));
+        root = root == EXPR_NULL ? e : expr_binary(sp, DVS_BIN_AND, root, e);
+    }
+    if (root == EXPR_NULL) return NULL;
+    problem_add_constraint(sp, root);
+    return sp;
+}
+
+static int feasible(dvs_arrange_t *a, dvs_ctx_t *ctx, uint32_t var, int64_t x, int64_t y,
+                    int64_t lo, int64_t hi)
+{
+    dvs_solve_opts_t o;
+    int cp = dvs_solver_checkpoint(ctx), ok = 0;
+    dvs_problem_t *sp = range_sp(a, var, x, y, lo, hi);
+    memset(&o, 0, sizeof(o));
+    if (!sp || dvs_solver_add_constraint(ctx, sp) == 0) {
+        dvs_solver_reset(ctx);
+        ok = dvs_solver_solve(ctx, &o) == DVS_SOLVE_OK;
+    }
+    dvs_solver_restore(ctx, (uint32_t)cp);
+    return ok;
+}
+
+static int64_t least_in(dvs_arrange_t *a, dvs_ctx_t *ctx, uint32_t var, int64_t x, int64_t y,
+                        int64_t lo, int64_t hi)
+{
+    while (x < y) {
+        int64_t mid = (int64_t)(((__int128)x + y) >> 1);
+        if (feasible(a, ctx, var, x, mid, lo, hi)) y = mid; else x = mid + 1;
+    }
+    return x;
+}
+
+static int64_t greatest_in(dvs_arrange_t *a, dvs_ctx_t *ctx, uint32_t var, int64_t x, int64_t y,
+                           int64_t lo, int64_t hi)
+{
+    while (x < y) {
+        int64_t mid = (int64_t)(((__int128)x + y + 1) >> 1);
+        if (feasible(a, ctx, var, mid, y, lo, hi)) x = mid; else y = mid - 1;
+    }
+    return x;
+}
+
+/* _min_max: the least and greatest value var takes in a solution of ctx,
+ * within [lo, hi]; known 0 when ctx has none. seed: an interval known
+ * feasible, searched outward from (or NULL / not known) */
+static iv_t min_max(dvs_arrange_t *a, dvs_ctx_t *ctx, uint32_t var, int64_t lo, int64_t hi,
+                    const iv_t *seed)
+{
+    iv_t r = {0, 0, 0};
+    if (!seed || !seed->known) {
+        if (!feasible(a, ctx, var, lo, hi, lo, hi)) return r;
+        r.lo = least_in(a, ctx, var, lo, hi, lo, hi);
+        r.hi = greatest_in(a, ctx, var, r.lo, hi, lo, hi);
+        r.known = 1;
+        return r;
+    }
+    r.lo = seed->lo;
+    if (seed->lo > lo && feasible(a, ctx, var, lo, seed->lo - 1, lo, hi)) {
+        __int128 w = 1, b = seed->lo - 1;           /* the window is [b - w + 1, b] */
+        while (b - w + 1 > lo && feasible(a, ctx, var, lo, (int64_t)(b - w), lo, hi)) {
+            b -= w; w *= 2;
+        }
+        r.lo = least_in(a, ctx, var, b - w + 1 > lo ? (int64_t)(b - w + 1) : lo, (int64_t)b,
+                        lo, hi);
+    }
+    r.hi = seed->hi;
+    if (seed->hi < hi && feasible(a, ctx, var, seed->hi + 1, hi, lo, hi)) {
+        __int128 w = 1, x = seed->hi + 1;           /* the window is [x, x + w - 1] */
+        while (x + w - 1 < hi && feasible(a, ctx, var, (int64_t)(x + w), hi, lo, hi)) {
+            x += w; w *= 2;
+        }
+        r.hi = greatest_in(a, ctx, var, (int64_t)x, x + w - 1 < hi ? (int64_t)(x + w - 1) : hi,
+                           lo, hi);
+    }
+    r.known = 1;
+    return r;
+}
+
+/* _union, folding hull h (n leaves, present hp) into (u, *up) */
+static void hull_union(iv_t *u, int *up, const iv_t *h, int hp, uint32_t n)
+{
+    if (!hp) return;
+    if (!*up) { memcpy(u, h, n * sizeof(iv_t)); *up = 1; return; }
+    for (uint32_t j = 0; j < n; j++) {
+        if (!u[j].known || !h[j].known) { u[j].known = 0; continue; }
+        if (h[j].lo < u[j].lo) u[j].lo = h[j].lo;
+        if (h[j].hi > u[j].hi) u[j].hi = h[j].hi;
+    }
+}
+
+/* _tmpl_hull: t's output hulls with its inputs in ins (over in_vars);
+ * prior: its hull one depth up, or NULL */
+static int tmpl_hull(dvs_arrange_t *a, uint32_t tid, const iv_t *ins, const reach_t *prior,
+                     reach_t *out)
+{
+    tmpl_t *t = &a->tmpl[tid];
+    uint32_t n_out = t->n_out ? t->out_off[t->n_out - 1] + t->out_len[t->n_out - 1] : 0;
+    uint32_t n_in = t->n_in ? t->in_off[t->n_in - 1] + t->in_len[t->n_in - 1] : 0;
+    int64_t lo, hi, any = 0;
+    dvs_ctx_t *ctx;
+    int cp;
+    out->present = 0;
+    out->out = calloc(n_out ? n_out : 1, sizeof(iv_t));
+    if (!out->out) return ARR_ERR;
+    for (uint32_t i = 0; i < n_out; i++) any |= t_range(t, t->out_vars[i], &lo, &hi);
+    if (!any) { out->present = 1; return 0; }
+    if (!(ctx = template_ctx(a, t))) return 0;
+    cp = dvs_solver_checkpoint(ctx);
+    for (uint32_t i = 0; i < n_in; i++) {
+        dvs_problem_t *sp;
+        if (!ins[i].known || !t_range(t, t->in_vars[i], &lo, &hi)) continue;
+        sp = range_sp(a, t->in_vars[i], ins[i].lo, ins[i].hi, lo, hi);
+        if (sp && dvs_solver_add_constraint(ctx, sp) != 0) goto done;
+    }
+    dvs_solver_reset(ctx);
+    {
+        dvs_solve_opts_t o;
+        memset(&o, 0, sizeof(o));
+        if (dvs_solver_solve(ctx, &o) != DVS_SOLVE_OK) goto done;
+    }
+    for (uint32_t i = 0; i < n_out; i++) {
+        if (!t_range(t, t->out_vars[i], &lo, &hi)) continue;
+        out->out[i] = min_max(a, ctx, t->out_vars[i], lo, hi,
+                              prior && prior->present ? &prior->out[i] : NULL);
+        if (!out->out[i].known) goto done;
+    }
+    out->present = 1;
+done:
+    dvs_solver_restore(ctx, (uint32_t)cp);
+    return 0;
+}
+
+static int reach_same(const dvs_arrange_t *a, const reach_t *x, const reach_t *y)
+{
+    for (uint32_t i = 0; i < a->n_tmpl; i++) {
+        const tmpl_t *t = &a->tmpl[i];
+        uint32_t n = t->n_out ? t->out_off[t->n_out - 1] + t->out_len[t->n_out - 1] : 0;
+        if (x[i].present != y[i].present) return 0;
+        if (!x[i].present) continue;
+        for (uint32_t j = 0; j < n; j++)
+            if (x[i].out[j].known != y[i].out[j].known
+                || (x[i].out[j].known && (x[i].out[j].lo != y[i].out[j].lo
+                                          || x[i].out[j].hi != y[i].out[j].hi)))
+                return 0;
+    }
+    return 1;
+}
+
+/* _reach_to: the templates' output hulls for chains of at most depth
+ * levels (NULL on error) */
+static reach_t *reach_to(dvs_arrange_t *a, uint32_t depth)
+{
+    while (a->n_reach <= depth) {
+        uint32_t k = a->n_reach;
+        reach_t *cur = calloc(a->n_tmpl ? a->n_tmpl : 1, sizeof(reach_t)), *prev;
+        void *p = realloc(a->reach, (k + 1) * sizeof(*a->reach));
+        if (!cur || !p) { free(cur); return NULL; }
+        a->reach = p;
+        if (k == 0) {
+            a->reach[a->n_reach++] = cur;                       /* no instance */
+            continue;
+        }
+        prev = a->reach[k - 1];
+        if (a->fixpoint >= 0 && (uint32_t)a->fixpoint <= k - 1) {
+            for (uint32_t i = 0; i < a->n_tmpl; i++) {          /* as before */
+                const tmpl_t *t = &a->tmpl[i];
+                uint32_t n = t->n_out ? t->out_off[t->n_out - 1] + t->out_len[t->n_out - 1] : 0;
+                cur[i].present = prev[i].present;
+                if (prev[i].out) cur[i].out = dup(prev[i].out, (n ? n : 1) * sizeof(iv_t));
+            }
+            a->reach[a->n_reach++] = cur;
+            continue;
+        }
+        for (uint32_t ti = 0; ti < a->n_tmpl; ti++) {
+            const tmpl_t *t = &a->tmpl[ti];
+            uint32_t n_in = t->n_in ? t->in_off[t->n_in - 1] + t->in_len[t->n_in - 1] : 0;
+            iv_t *ins = calloc(n_in ? n_in : 1, sizeof(iv_t));
+            int ok = 1;
+            if (!ins) return NULL;
+            for (uint32_t p = 0; p < t->n_in && ok; p++) {
+                iv_t *u = ins + t->in_off[p];
+                uint32_t n = t->in_len[p];
+                int up = 0;
+                for (uint32_t r = 0; r < t->n_offers[p]; r++) {  /* _template_offer_hulls */
+                    iv_t h[64];
+                    for (uint32_t j = 0; j < n && j < 64; j++) {
+                        h[j].lo = h[j].hi = t->offers[p][r * n + j];
+                        h[j].known = 1;
+                    }
+                    hull_union(u, &up, h, 1, n < 64 ? n : 64);
+                }
+                for (uint32_t c = 0; c < t->n_cand[p]; c++) {
+                    const dvs_arr_port_t *cp = &t->cand[p][c];
+                    const tmpl_t *ct = &a->tmpl[cp->tid];
+                    if (prev[cp->tid].present)
+                        hull_union(u, &up, prev[cp->tid].out + ct->out_off[cp->port],
+                                   1, n);
+                }
+                ok = up;
+            }
+            if (!ok) cur[ti].present = 0;               /* an input nothing can serve */
+            else if (tmpl_hull(a, ti, ins, &prev[ti], &cur[ti]) != 0) { free(ins); return NULL; }
+            free(ins);
+        }
+        a->reach[a->n_reach++] = cur;
+        if (a->fixpoint < 0 && reach_same(a, cur, prev)) a->fixpoint = (int32_t)k - 1;
+    }
+    return a->reach[depth];
+}
+
+/* _port_hull: what may serve demand di within depth more levels, into u
+ * (n_leaves); returns whether anything can, or ARR_ERR */
+static int port_hull(dvs_arrange_t *a, uint32_t di, uint32_t depth, iv_t *u)
+{
+    demand_t *d = &a->dem[di];
+    int up = 0;
+    hull_union(u, &up, d->offer_hull, d->has_offers, d->n_leaves);
+    if (depth > 0) {
+        reach_t *r = reach_to(a, depth);
+        if (!r) return ARR_ERR;
+        d = &a->dem[di];
+        for (uint32_t e = 0; e < d->n_ext; e++) {
+            const tmpl_t *t = &a->tmpl[d->ext[e].tid];
+            if (r[d->ext[e].tid].present)
+                hull_union(u, &up, r[d->ext[e].tid].out + t->out_off[d->ext[e].port],
+                           1, d->n_leaves);
+        }
+    }
+    return up;
+}
+
+/* _demand_hull_of: each leaf's interval under the context's own
+ * constraints, or NULL when no leaf has a range */
+static const iv_t *demand_hull_of(dvs_arrange_t *a, uint32_t di)
+{
+    demand_t *d = &a->dem[di];
+    if (d->hull_state) return d->hull;
+    d->hull_state = 1;
+    if (!d->n_ranges) return NULL;
+    d->hull = calloc(d->n_leaves ? d->n_leaves : 1, sizeof(iv_t));
+    if (!d->hull) return NULL;
+    for (uint32_t j = 0; j < d->n_leaves; j++) {
+        int64_t lo, hi;
+        if (d_range(d, d->leaves[j], &lo, &hi))
+            d->hull[j] = min_max(a, a->ctx, d->leaves[j], lo, hi, NULL);
+    }
+    d->hull_state = 2;
+    return d->hull;
+}
+
+/* _closable: 0 when the hulls exclude a leaf of a scenario demand at
+ * depth (noted in excl_d/excl_j), 1 otherwise, or ARR_ERR */
+static int closable(dvs_arrange_t *a, uint32_t depth)
+{
+    for (uint32_t di = 0; di < a->n_dem; di++) {
+        const iv_t *want;
+        iv_t *have;
+        int hp, any = 0;
+        if (a->dem[di].owner != DVS_ARR_NONE || a->dem[di].grow == DVS_ARR_NONE) continue;
+        if (!(want = demand_hull_of(a, di))) continue;
+        have = calloc(a->dem[di].n_leaves ? a->dem[di].n_leaves : 1, sizeof(iv_t));
+        if (!have) return ARR_ERR;
+        if ((hp = port_hull(a, di, depth, have)) < 0) { free(have); return hp; }
+        for (uint32_t j = 0; j < a->dem[di].n_leaves; j++) {
+            any |= want[j].known;
+            if (hp && want[j].known && have[j].known
+                && (have[j].lo > want[j].hi || have[j].hi < want[j].lo)) {
+                a->excl_d = (int32_t)di; a->excl_j = (int32_t)j;
+                free(have);
+                return 0;
+            }
+        }
+        free(have);
+        if (!hp && any) {
+            a->excl_d = (int32_t)di; a->excl_j = -1;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* _input_hull: each leaf of template tid's input port under its own
+ * problem, into u; 0 when nothing is known */
+static int input_hull(dvs_arrange_t *a, uint32_t tid, uint32_t port, iv_t *u)
+{
+    tmpl_t *t = &a->tmpl[tid];
+    dvs_ctx_t *ctx = template_ctx(a, t);
+    if (!ctx) return 0;
+    for (uint32_t i = 0; i < t->in_len[port]; i++) {
+        uint32_t v = t->in_vars[t->in_off[port] + i];
+        int64_t lo, hi;
+        u[i].known = 0;
+        if (t_range(t, v, &lo, &hi)) u[i] = min_max(a, ctx, v, lo, hi, NULL);
+    }
+    return 1;
 }
 
 /* a demand; owner an instance and port its input port, or owner NONE for
