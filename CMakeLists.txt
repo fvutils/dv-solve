@@ -796,6 +796,11 @@ target_link_libraries(test_prop_exhaustive PRIVATE dv_solve)
 target_include_directories(test_prop_exhaustive PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
 add_test(NAME test_prop_exhaustive COMMAND test_prop_exhaustive)
 
+add_executable(test_kb_exhaustive tests/c/test_kb_exhaustive.c)
+target_link_libraries(test_kb_exhaustive PRIVATE dv_solve)
+target_include_directories(test_kb_exhaustive PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
+add_test(NAME test_kb_exhaustive COMMAND test_kb_exhaustive)
+
 add_executable(test_dvs_bvbounds tests/c/test_dvs_bvbounds.c)
 target_link_libraries(test_dvs_bvbounds PRIVATE dv_solve)
 target_include_directories(test_dvs_bvbounds PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
