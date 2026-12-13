@@ -4147,10 +4147,9 @@ static dvs_result_t _solver_solve_core(dvs_ctx_t *ctx, const dvs_solve_opts_t *o
         if (var_b_gt(vi, var_lo64(ctx, vi), var_hi64(ctx, vi)))
             return DVS_SOLVE_UNSAT;
     }
-    /* Conflict analysis reads every bound as int64 (lcg_analyze_conflict),
-     * so a solve with a tier-2 variable learns nothing: its conflicts take
-     * the chronological path, which undoes wide decisions (_undecide_wide). */
-    if (has_wide && ctx->lcg) ((LCGCtx *)ctx->lcg)->enabled = 0;
+    /* Conflicts on tier-2 variables are learnt from too: analysis uses
+     * wide literals and explain_wide_bounds. Where it bails, the
+     * chronological path undoes wide decisions (_undecide_wide). */
 
     /* Seal compile-time + initial-propagation state as the search's root.
      * The root is the level the solve starts at, not 0: each open checkpoint

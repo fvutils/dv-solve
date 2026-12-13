@@ -5,6 +5,7 @@
 #include "dvs_lcg.h"
 #include "dvs_ctx.h"
 #include "dvs_explain.h"
+#include "dvs_wide.h"
 #include "dvs_propagator.h"
 #include "dvs_trail.h"
 #include "dvs_wide.h"
@@ -676,7 +677,8 @@ static int _explains_without_own_bound(const Propagator *p) {
     return p->explain == explain_bounds_le || p->explain == explain_bounds_lt
         || p->explain == explain_bounds_eq || p->explain == explain_bounds_add
         || p->explain == explain_sum_eq    || p->explain == explain_implication
-        || p->explain == explain_ite_value || p->explain == explain_reification;
+        || p->explain == explain_ite_value || p->explain == explain_reification
+        || p->explain == explain_wide_bounds;
 }
 
 #ifdef DVS_STEP_CHECK
@@ -768,8 +770,39 @@ int lcg_analyze_conflict(LCGCtx *lcg, dvs_ctx_t *ctx,
                           uint32_t *out_bt, uint32_t *out_lbd) {
     if (!lcg || !lcg->enabled || !ctx) return -1;
     lcg->n_undo = 0;
+    uint32_t wmark = ctx->wlit_n;
     int rc = _analyze(lcg, ctx, out_lits, out_n, out_bt, out_lbd);
     _restore_rewound(lcg, ctx);
+    /* Wide literals made during the analysis live in ctx->wlit past
+     * wmark. Keep only the learnt clause's: move their words down to
+     * wmark (one pass in offset order keeps every move downward), so
+     * wlit grows by the learnt clauses' wide literals, not by every
+     * explanation. */
+    if (DVS_UNLIKELY(ctx->wlit_n != wmark)) {
+        uint32_t top = wmark;
+        if (rc == 0 && out_lits) {
+            for (;;) {
+                int64_t best = -1;     /* lowest offset >= top not yet moved */
+                for (uint32_t i = 0; i < *out_n; i++) {
+                    Literal *l = &out_lits[i];
+                    if ((l->lflags & LIT_WIDE) && l->bound >= (int64_t)top
+                        && (best < 0 || l->bound < best)) best = l->bound;
+                }
+                if (best < 0) break;
+                uint32_t nl = 0;
+                for (uint32_t i = 0; i < *out_n; i++) {
+                    Literal *l = &out_lits[i];
+                    if ((l->lflags & LIT_WIDE) && l->bound == best) {
+                        nl = var_wide_nl(&ctx->vars[l->var_id]);
+                        l->bound = (int64_t)top;
+                    }
+                }
+                memmove(ctx->wlit + top, ctx->wlit + best, nl * sizeof(uint64_t));
+                top += nl;
+            }
+        }
+        ctx->wlit_n = top;
+    }
     return rc;
 }
 
@@ -814,6 +847,13 @@ static int _analyze(LCGCtx *lcg, dvs_ctx_t *ctx, Literal *out_lits, uint32_t *ou
     uint32_t conflict_var = EXPR_NULL;
     for (uint32_t i = 0; i < ctx->n_vars; i++) {
         const Variable *vi = &ctx->vars[i];
+        if (DVS_UNLIKELY(VAR_IS_TIER2(vi->flags))) {
+            if (var_wide_lt(vi, var_hi_wide(ctx, vi), var_lo_wide(ctx, vi))) {
+                conflict_var = i;
+                break;
+            }
+            continue;
+        }
         /* Sign-aware: an unsigned width-64 var's FULL domain is lo=0, hi=-1
          * (the bit pattern 2^64-1), which a bare `lo > hi` calls empty — this
          * loop would then pick an unconstrained variable as the conflict var
@@ -843,7 +883,9 @@ static int _analyze(LCGCtx *lcg, dvs_ctx_t *ctx, Literal *out_lits, uint32_t *ou
      * would make the clause stronger than the truth. */
     #define ADD_EXPL_LIT(lit) do {                                         \
         Literal _l = (lit);                                                \
-        _l._pad[0] = _l._pad[1] = _l.lflags = 0;                          \
+        _l._pad[0] = _l._pad[1] = 0;                                       \
+        _l.lflags = (_l.lflags & LIT_WIDE)                                 \
+                  ? (uint8_t)(_l.lflags & (LIT_WIDE | LIT_STRICT)) : 0;    \
         if (_l.var_id >= ctx->n_vars) { lcg_dbg_bail[11]++; return -1; }   \
         if (!_lit_holds_now(ctx, _l)) { lcg_dbg_bail[11]++; return -1; }   \
         TrailEntry *_m = _lit_maker(lcg, ctx, _l);                         \
@@ -876,7 +918,29 @@ static int _analyze(LCGCtx *lcg, dvs_ctx_t *ctx, Literal *out_lits, uint32_t *ou
         }                                                                  \
     } while (0)
 
-    if (conflict_var != EXPR_NULL) {
+    if (conflict_var != EXPR_NULL
+        && DVS_UNLIKELY(VAR_IS_TIER2(ctx->vars[conflict_var].flags))) {
+        /* Wide: the same seed with strict wide literals, no +/-1 needed:
+         * UB crossed -> (x >= lo) and (x < lo); LB crossed -> (x > hi)
+         * and (x <= hi). */
+        const Variable *cv = &ctx->vars[conflict_var];
+        int ub_crossed = 1;
+        for (TrailEntry *t = ctx->trail_top; t; t = t->prev) {
+            if (t->var_id != conflict_var) continue;
+            if (t->kind == TRAIL_LB) { ub_crossed = 0; break; }
+            if (t->kind == TRAIL_UB) break;
+        }
+        Literal llb, lub;
+        const uint64_t *w = ub_crossed ? var_lo_wide(ctx, cv) : var_hi_wide(ctx, cv);
+        if (dvs_wide_lit(ctx, conflict_var, 1, !ub_crossed, w, &llb)
+            || dvs_wide_lit(ctx, conflict_var, 0, ub_crossed, w, &lub)) {
+            lcg_dbg_bail[2]++; return -1;
+        }
+        ADD_EXPL_LIT(llb);
+        ADD_EXPL_LIT(lub);
+        if (n_at_cur_level == 0) { lcg_dbg_bail[2]++; return -1; }
+        force_slot = (int64_t)SEEN_IX(conflict_var, ub_crossed ? 0 : 1);
+    } else if (conflict_var != EXPR_NULL) {
         if (_tron()) {
             fprintf(stderr,
                 "[lcg-trace] empty-domain conflict on v%u (lo>%ld hi<%ld)\n",
@@ -960,6 +1024,17 @@ static int _analyze(LCGCtx *lcg, dvs_ctx_t *ctx, Literal *out_lits, uint32_t *ou
         for (uint32_t i = 0; i < nw; i++) {
             uint32_t vid = wv[i];
             if (vid >= ctx->n_vars) continue;
+            if (DVS_UNLIKELY(VAR_IS_TIER2(ctx->vars[vid].flags))) {
+                const Variable *wv_ = &ctx->vars[vid];
+                Literal wl, wh;
+                if (dvs_wide_lit(ctx, vid, 1, 0, var_lo_wide(ctx, wv_), &wl)
+                    || dvs_wide_lit(ctx, vid, 0, 0, var_hi_wide(ctx, wv_), &wh)) {
+                    lcg_dbg_bail[6]++; return -1;
+                }
+                ADD_EXPL_LIT(wl);
+                ADD_EXPL_LIT(wh);
+                continue;
+            }
             if (_tron()) {
                 _trace_lit("  seed", _mk_lit(vid, 1, var_lo64(ctx, &ctx->vars[vid])));
                 _trace_lit("  seed", _mk_lit(vid, 0, var_hi64(ctx, &ctx->vars[vid])));
@@ -1057,8 +1132,10 @@ static int _analyze(LCGCtx *lcg, dvs_ctx_t *ctx, Literal *out_lits, uint32_t *ou
          * literal the working set needs. */
         Propagator *p = (Propagator *)dvs_spool_ptr(&ctx->pool, e->prop_ref);
         if (!p->explain) { lcg_dbg_bail[7]++; return -1; }
-        /* No propagator explains a wide bound yet (explain takes int64). */
-        if (DVS_UNLIKELY(need.lflags & LIT_WIDE)) { lcg_dbg_bail[8]++; return -1; }
+        /* A wide bound: only explain_wide_bounds reads no int64 `need`. */
+        if (DVS_UNLIKELY(need.lflags & LIT_WIDE) && p->explain != explain_wide_bounds) {
+            lcg_dbg_bail[8]++; return -1;
+        }
         if (_rewind_before(lcg, ctx, &applied, e) != 0) { lcg_dbg_bail[14]++; return -1; }
         Explanation expl;
         int rc = p->explain(p, ctx, e->var_id, e_is_lb, need.bound, &expl);

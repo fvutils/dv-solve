@@ -21,6 +21,14 @@ const char *prop_fire_name(PropResult (*fire)(Propagator *, dvs_ctx_t *));
 /* Explanation functions for standard propagators.
  * Wire these into propagator constructors to enable LCG. */
 
+/* Any wide (tier-2) propagator: both current bounds of every watched
+ * variable. Valid because each wide fire derives its narrowing from those
+ * bounds only; conflict analysis rewinds to just before the entry first.
+ * Includes the narrowed variable's own bound. */
+int explain_wide_bounds(Propagator *self, dvs_ctx_t *ctx,
+                        uint32_t var_id, uint8_t is_lb,
+                        int64_t new_bound, struct Explanation *out);
+
 int explain_bounds_le(Propagator *self, dvs_ctx_t *ctx,
                        uint32_t var_id, uint8_t is_lb,
                        int64_t new_bound, struct Explanation *out);

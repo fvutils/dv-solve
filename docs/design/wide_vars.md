@@ -243,6 +243,20 @@ First milestone:
     sat-core geomean 0.970 (identical code measured 0.974 earlier), rand-core
     1.001. No regression. The Python binding now loads a library without
     `dvs_solver_get_value_wide` (pre-wide builds), so A/B tools can drive the base.
+  - 5.4 learning with wide vars: clause learning now stays on when a tier-2
+    var exists (the `has_wide` LCG-off line in dvs_search.c is gone; the
+    "no explanation / learning is off" remarks above are history).
+    `lcg_analyze_conflict` (dvs_lcg.c) keeps LIT_WIDE/LIT_STRICT through
+    ADD_EXPL_LIT, finds empty wide domains and seeds them with strict wide
+    literals, seeds propagator conflicts with wide bound literals, and
+    compacts ctx->wlit after each analysis (only the learnt clause's wide
+    literals stay). Every wide propagator explains with
+    `explain_wide_bounds` (both bounds of each watched var, after rewind).
+    Fuzz 300: fails=0, unknown=91 -- the same seeds as before. Learning fires
+    (~500 learnt clauses/s on them) but cannot help: the unknowns are
+    wrap-around add/sub (`v2 - K == v2`, `v1 == v2 + 10 && v0 == v2 && v0 >= v1`)
+    that arc bounds cannot refute, so the search enumerates. smt2 output
+    identical to base on 843 files; ctest 55/55; Python wide tests pass.
 
 
 Goal: CDCL handles variables of any width natively, instead of rejecting

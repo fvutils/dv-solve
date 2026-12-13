@@ -1399,6 +1399,32 @@ uint32_t prop_add_bounds_ne_64(dvs_ctx_t *ctx, uint32_t x_id, uint32_t y_id, uin
 /* WideNeConst:  x != K, x a tier-2 (65..128-bit) variable             */
 /*   ws.var_ids[0] = x; k = K's width-bit pattern, 2 words             */
 /* ------------------------------------------------------------------ */
+/* Explanation for every wide propagator below: both bounds of each
+ * watched variable (all tier-2), as wide literals. */
+int explain_wide_bounds(Propagator *self, dvs_ctx_t *ctx,
+                        uint32_t var_id, uint8_t is_lb,
+                        int64_t new_bound, Explanation *out) {
+    (void)var_id; (void)is_lb; (void)new_bound;
+    uint32_t nw;
+    const uint32_t *wv = prop_watched_vars(self, &nw);
+    out->n_lits = 0;
+    for (uint32_t i = 0; i < nw; i++) {
+        const Variable *v = &ctx->vars[wv[i]];
+        if (!VAR_IS_TIER2(v->flags) || out->n_lits + 2 > MAX_EXPLAIN_LITS) return -1;
+        if (dvs_wide_lit(ctx, wv[i], 1, 0, var_lo_wide(ctx, v), &out->lits[out->n_lits++]))
+            return -1;
+        if (dvs_wide_lit(ctx, wv[i], 0, 0, var_hi_wide(ctx, v), &out->lits[out->n_lits++]))
+            return -1;
+    }
+    return 0;
+}
+
+static uint32_t _wide_explained(dvs_ctx_t *ctx, uint32_t ref) {
+    if (ref != EXPR_NULL)
+        ((Propagator *)dvs_spool_ptr(&ctx->pool, ref))->explain = explain_wide_bounds;
+    return ref;
+}
+
 typedef struct { Propagator hdr; PropWatchSect ws; uint64_t k[2]; } WideNeConst_t;
 
 static PropResult _fire_wide_ne_const(Propagator *self, dvs_ctx_t *ctx) {
@@ -1423,8 +1449,8 @@ static PropResult _fire_wide_ne_const(Propagator *self, dvs_ctx_t *ctx) {
 uint32_t prop_add_wide_ne_const(dvs_ctx_t *ctx, uint32_t x_id, const uint64_t *k,
                                 uint8_t priority) {
     uint32_t ids[1] = { x_id };
-    uint32_t ref = _alloc_prop(ctx, _fire_wide_ne_const, priority, 1, ids,
-                               sizeof(WideNeConst_t));
+    uint32_t ref = _wide_explained(ctx, _alloc_prop(ctx, _fire_wide_ne_const, priority, 1, ids,
+                               sizeof(WideNeConst_t)));
     if (ref == EXPR_NULL) return EXPR_NULL;
     WideNeConst_t *p = (WideNeConst_t *)dvs_spool_ptr(&ctx->pool, ref);
     p->k[0] = k[0];
@@ -1482,7 +1508,7 @@ static PropResult _fire_wide_le(Propagator *self, dvs_ctx_t *ctx) {
 uint32_t prop_add_wide_le(dvs_ctx_t *ctx, uint32_t x_id, uint32_t y_id, int strict,
                           uint8_t priority) {
     uint32_t ids[2] = { x_id, y_id };
-    uint32_t ref = _alloc_prop(ctx, _fire_wide_le, priority, 2, ids, sizeof(WideLe_t));
+    uint32_t ref = _wide_explained(ctx, _alloc_prop(ctx, _fire_wide_le, priority, 2, ids, sizeof(WideLe_t)));
     if (ref == EXPR_NULL) return EXPR_NULL;
     ((WideLe_t *)dvs_spool_ptr(&ctx->pool, ref))->strict = strict ? 1 : 0;
     return ref;
@@ -1510,7 +1536,7 @@ static PropResult _fire_wide_eq(Propagator *self, dvs_ctx_t *ctx) {
 
 uint32_t prop_add_wide_eq(dvs_ctx_t *ctx, uint32_t x_id, uint32_t y_id, uint8_t priority) {
     uint32_t ids[2] = { x_id, y_id };
-    return _alloc_prop(ctx, _fire_wide_eq, priority, 2, ids, sizeof(WideEq_t));
+    return _wide_explained(ctx, _alloc_prop(ctx, _fire_wide_eq, priority, 2, ids, sizeof(WideEq_t)));
 }
 
 /* x != y: once one side is fixed, step the other's bound past that value
@@ -1539,7 +1565,7 @@ static PropResult _fire_wide_ne(Propagator *self, dvs_ctx_t *ctx) {
 
 uint32_t prop_add_wide_ne(dvs_ctx_t *ctx, uint32_t x_id, uint32_t y_id, uint8_t priority) {
     uint32_t ids[2] = { x_id, y_id };
-    return _alloc_prop(ctx, _fire_wide_ne, priority, 2, ids, sizeof(WideEq_t));
+    return _wide_explained(ctx, _alloc_prop(ctx, _fire_wide_ne, priority, 2, ids, sizeof(WideEq_t)));
 }
 
 /* ------------------------------------------------------------------ */
@@ -1551,7 +1577,7 @@ uint32_t prop_add_wide_ne(dvs_ctx_t *ctx, uint32_t x_id, uint32_t y_id, uint8_t 
 /* that length is below 2^w and the arc does not cross the end of the  */
 /* target's order (signed: the sign-bit boundary), it is the target's  */
 /* new range. Derived: r = a+b, a = r-b, b = r-a (sub: r = a-b,        */
-/* a = r+b, b = a-r). No explanation: learning is off with wide vars.  */
+/* a = r+b, b = a-r). Explained by explain_wide_bounds.               */
 /* ------------------------------------------------------------------ */
 typedef struct {
     Propagator hdr; PropWatchSect ws;
@@ -1640,8 +1666,8 @@ uint32_t prop_add_wide_arith(dvs_ctx_t *ctx, const uint32_t *sid,
         for (uint32_t j = 0; j < n; j++) if (ids[j] == sid[s]) dup = 1;
         if (!dup) ids[n++] = sid[s];
     }
-    uint32_t ref = _alloc_prop(ctx, _fire_wide_arith, priority, n, ids,
-                               sizeof(WideArith_t));
+    uint32_t ref = _wide_explained(ctx, _alloc_prop(ctx, _fire_wide_arith, priority, n, ids,
+                               sizeof(WideArith_t)));
     if (ref == EXPR_NULL) return EXPR_NULL;
     WideArith_t *p = (WideArith_t *)dvs_spool_ptr(&ctx->pool, ref);
     for (int s = 0; s < 3; s++) {
