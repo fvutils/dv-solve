@@ -4,9 +4,9 @@
  * With dvs_wide_accept off (on by default since 4.3b) every problem with a variable wider
  * than 64 bits is refused with DVS_COMPILE_UNSUPPORTED_WIDTH, as before.
  * With it on, dvs_solver_compile makes such a variable tier-2 (full declared
- * range) when nothing constrains it, and refuses the whole problem when a
- * constraint names it (no wide constraint is supported yet), when it is wider
- * than 128 bits, or when an incremental add declares it.
+ * range); compares with a constant (== < <= > >=) narrow its bounds (item
+ * 4.4). It refuses the whole problem when any other constraint names it,
+ * when it is wider than 128 bits, or when an incremental add declares it.
  */
 #include <stdio.h>
 #include <stdint.h>
@@ -146,6 +146,149 @@ static void _solve_many(uint16_t w, int sgn, int shape) {
     dvs_solver_free(ctx);
 }
 
+#ifdef __SIZEOF_INT128__
+typedef unsigned __int128 u128;
+typedef __int128 s128;
+
+/* Constraint i of a compare test: var 0 OP K, K given as a w-bit pattern,
+ * `kw` its width (0: a plain constant from k64), `ks` its signedness,
+ * `flip`: written K OP var 0. */
+typedef struct { dvs_binop_t op; u128 k; int64_t k64; uint32_t kw; int ks, flip; } Cmp;
+
+/* Var 0 is `w` bits (signed if sgn) with the compares in `c`; solve over 60
+ * seeds and check every value satisfies them (in var 0's order). Returns
+ * the compile code; *n_distinct gets the distinct values seen. */
+static int _cmp_solve(uint16_t w, int sgn, const Cmp *c, int nc, int *n_distinct) {
+    dvs_builder_t *b = dvs_builder_create(0, NULL);
+    dvs_builder_add_var(b, 0, w, sgn, sgn ? INT64_MIN : 0, INT64_MAX);
+    dvs_builder_add_var(b, 1, 8, 0, 0, 255);
+    dvs_builder_add_constraint(b, BIN(b, DVS_BIN_LT, V(b, 1), K(b, 9)));
+    for (int i = 0; i < nc; i++) {
+        dvs_expr_t k;
+        if (c[i].kw) {
+            uint64_t l[2] = { (uint64_t)c[i].k, (uint64_t)(c[i].k >> 64) };
+            k = dvs_builder_expr_const_wide(b, 2, l, c[i].kw, (uint8_t)c[i].ks);
+        } else {
+            k = dvs_builder_expr_const(b, c[i].k64, (uint8_t)c[i].ks);
+        }
+        dvs_builder_add_constraint(b, c[i].flip ? BIN(b, c[i].op, k, V(b, 0))
+                                                : BIN(b, c[i].op, V(b, 0), k));
+    }
+    size_t sz = 0;
+    dvs_problem_t *p = dvs_builder_finalize(b, &sz);
+    dvs_ctx_t *ctx = dvs_solver_new(NULL);
+    int rc = dvs_solver_compile(ctx, p);
+    dvs_builder_free_problem(b, p, sz);
+    dvs_builder_destroy(b);
+    u128 mask = w >= 128 ? ~(u128)0 : (((u128)1 << w) - 1);
+    u128 seen[60]; int ns = 0;
+    for (int s = 0; rc == DVS_COMPILE_OK && s < 60; s++) {
+        dvs_solve_opts_t o = {0};
+        o.seed = (uint64_t)s;
+        if (s % 3 == 1) o.fair_pick = 1;
+        if (s % 3 == 2) o.canonical = 1;
+        dvs_result_t r = dvs_solver_solve(ctx, &o);
+        if (r != DVS_SOLVE_OK) { rc = 1000 + (int)r; break; }
+        uint64_t g[2];
+        CHECK(dvs_solver_get_value_wide(ctx, 0, g, 2) == 0);
+        u128 x = ((u128)g[1] << 64) | g[0];
+        CHECK((x & ~mask) == 0);
+        for (int i = 0; i < nc; i++) {
+            u128 k;
+            if (c[i].kw) {
+                k = c[i].k & (c[i].kw >= 128 ? ~(u128)0 : (((u128)1 << c[i].kw) - 1));
+                if (c[i].ks && sgn && c[i].kw < 128 && ((k >> (c[i].kw - 1)) & 1))
+                    k |= ~(u128)0 << c[i].kw;
+            } else {
+                k = c[i].ks && sgn ? (u128)(s128)c[i].k64 : (u128)(uint64_t)c[i].k64;
+            }
+            k &= mask;
+            /* compare in var 0's order: flip the sign bit when signed */
+            u128 sb = sgn ? (u128)1 << (w - 1) : 0;
+            u128 a = x ^ sb, bk = k ^ sb;
+            if (c[i].flip) { u128 t = a; a = bk; bk = t; }
+            int ok = 0;
+            switch (c[i].op) {
+            case DVS_BIN_EQ:  ok = a == bk; break;
+            case DVS_BIN_LT:  ok = a <  bk; break;
+            case DVS_BIN_LTE: ok = a <= bk; break;
+            case DVS_BIN_GT:  ok = a >  bk; break;
+            case DVS_BIN_GTE: ok = a >= bk; break;
+            default: break;
+            }
+            if (!ok) {
+                fprintf(stderr, "w=%u sgn=%d seed=%d cmp %d violated: x=%016llx%016llx\n",
+                        w, sgn, s, i, (unsigned long long)(x >> 64),
+                        (unsigned long long)x);
+                failures++;
+            }
+        }
+        int dup = 0;
+        for (int j = 0; j < ns; j++) if (seen[j] == x) dup = 1;
+        if (!dup) seen[ns++] = x;
+        dvs_solver_reset(ctx);
+    }
+    dvs_solver_free(ctx);
+    if (n_distinct) *n_distinct = ns;
+    return rc;
+}
+
+static void _cmp_tests(void) {
+    const u128 K70 = ((u128)1 << 70) + 5;
+    int nd = 0;
+    /* each operator, both sides, unsigned 100-bit, wide constant */
+    dvs_binop_t ops[] = { DVS_BIN_LT, DVS_BIN_LTE, DVS_BIN_GT, DVS_BIN_GTE, DVS_BIN_EQ };
+    for (int i = 0; i < 5; i++)
+        for (int f = 0; f < 2; f++) {
+            Cmp c = { ops[i], K70, 0, 100, 0, f };
+            CHECK(_cmp_solve(100, 0, &c, 1, &nd) == DVS_COMPILE_OK);
+            CHECK(nd >= (ops[i] == DVS_BIN_EQ ? 1 : 30));
+        }
+    /* a narrow window over the top word: K70 < x <= K70 + 8 */
+    {
+        Cmp c[2] = { { DVS_BIN_GT, K70, 0, 100, 0, 0 }, { DVS_BIN_LTE, K70 + 8, 0, 100, 0, 0 } };
+        CHECK(_cmp_solve(100, 0, c, 2, &nd) == DVS_COMPILE_OK);
+        CHECK(nd == 8);
+    }
+    /* 128-bit unsigned under a plain constant; 65-bit at the top edge */
+    {
+        Cmp c = { DVS_BIN_LT, 0, 5, 0, 0, 0 };
+        CHECK(_cmp_solve(128, 0, &c, 1, &nd) == DVS_COMPILE_OK && nd == 5);
+        Cmp d = { DVS_BIN_GTE, ((u128)1 << 65) - 3, 0, 65, 0, 0 };
+        CHECK(_cmp_solve(65, 0, &d, 1, &nd) == DVS_COMPILE_OK && nd == 3);
+    }
+    /* signed: x < -5 (plain signed constant), x >= -2^100 (wide signed) */
+    {
+        Cmp c[2] = { { DVS_BIN_LT, 0, -5, 0, 1, 0 },
+                     { DVS_BIN_GTE, (u128)(-((s128)1 << 100)), 0, 128, 1, 0 } };
+        CHECK(_cmp_solve(128, 1, c, 2, &nd) == DVS_COMPILE_OK && nd >= 30);
+        Cmp d = { DVS_BIN_GT, 0, -3, 0, 1, 1 };     /* -3 > x, 72-bit */
+        CHECK(_cmp_solve(72, 1, &d, 1, &nd) == DVS_COMPILE_OK && nd >= 30);
+    }
+    /* empty: x < 0 unsigned; x > max; x == K and x != ... (contradiction) */
+    {
+        Cmp c = { DVS_BIN_LT, 0, 0, 0, 0, 0 };
+        CHECK(_cmp_solve(100, 0, &c, 1, &nd) != DVS_COMPILE_OK);
+        Cmp d = { DVS_BIN_GT, ((u128)1 << 100) - 1, 0, 100, 0, 0 };
+        CHECK(_cmp_solve(100, 0, &d, 1, &nd) != DVS_COMPILE_OK);
+        Cmp e[2] = { { DVS_BIN_EQ, K70, 0, 100, 0, 0 }, { DVS_BIN_GT, K70, 0, 100, 0, 0 } };
+        CHECK(_cmp_solve(100, 0, e, 2, &nd) != DVS_COMPILE_OK);
+    }
+    /* refused: a signed var under an unsigned compare; a constant wider than
+     * the var; != (item 4.4b) */
+    {
+        Cmp c = { DVS_BIN_LT, K70, 0, 100, 0, 0 };
+        CHECK(_cmp_solve(100, 1, &c, 1, &nd) == DVS_COMPILE_UNSUPPORTED_WIDTH);
+        Cmp d = { DVS_BIN_LT, K70, 0, 120, 0, 0 };
+        CHECK(_cmp_solve(100, 0, &d, 1, &nd) == DVS_COMPILE_UNSUPPORTED_WIDTH);
+        Cmp e = { DVS_BIN_NEQ, K70, 0, 100, 0, 0 };
+        CHECK(_cmp_solve(100, 0, &e, 1, &nd) == DVS_COMPILE_UNSUPPORTED_WIDTH);
+    }
+}
+#else
+static void _cmp_tests(void) {}
+#endif
+
 int main(void) {
     /* Off: unchanged. */
     dvs_wide_accept = 0;
@@ -191,8 +334,11 @@ int main(void) {
     _solve_many(100, 0, NARROW_HARD);
     _solve_many(128, 1, NARROW_HARD);
 
-    /* Any constraint naming a wide variable: refused (none supported yet). */
-    CHECK(_try(128, 0, WIDE_LT) == DVS_COMPILE_UNSUPPORTED_WIDTH);
+    /* A wide variable compared with a constant (item 4.4). */
+    CHECK(_try(128, 0, WIDE_LT) == DVS_COMPILE_OK);
+    _cmp_tests();
+
+    /* Other constraints naming a wide variable: refused. */
     CHECK(_try(100, 0, WIDE_EQ_WIDE) == DVS_COMPILE_UNSUPPORTED_WIDTH);
     CHECK(_try(70, 0, WIDE_IN_ITE) == DVS_COMPILE_UNSUPPORTED_WIDTH);
 

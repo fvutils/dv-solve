@@ -11,6 +11,7 @@
 #include "dvs_i128.h"
 #include "dvs_engine.h"
 #include "dvs_wide.h"
+#include "dvs_lcg.h"
 
 /* ------------------------------------------------------------------ */
 /* Internal helpers                                                    */
@@ -82,7 +83,7 @@ static int _init_const_singleton(dvs_ctx_t *ctx, Variable *v, int64_t cv,
  * is at most DVS_WIDE_SEARCH_MAX, and then only if _wide_gate finds every
  * constraint on the variable supported; otherwise, and on every add path,
  * the answer is DVS_COMPILE_UNSUPPORTED_WIDTH. */
-static int _wide_gate(const dvs_ctx_t *ctx, dvs_problem_t *sp);
+static int _wide_gate(const dvs_ctx_t *ctx, dvs_problem_t *sp, int strict);
 
 /* ------------------------------------------------------------------ */
 /* Helper: should a variable use 64-bit propagators?                   */
@@ -644,6 +645,146 @@ static void _alias_union(uint32_t *alias, uint32_t a, uint32_t b) {
 static inline uint32_t _resolve(const dvs_ctx_t *ctx, uint32_t vid) {
     if (ctx->var_alias == NULL) return vid;
     return _alias_find(ctx->var_alias, vid);
+}
+
+/* ---- A tier-2 variable compared with a constant (item 4.4) ----
+ * `x OP K` or `K OP x`, x a tier-2 variable (65..128 bits), OP one of
+ * == < <= > >=, K a constant (plain or wide, under SV casts). Matched in
+ * SV terms: the compare is signed only when both sides are; K is extended
+ * to x's width by that signedness. Refused (0) when the compare's order is
+ * not x's own (x signed, compare unsigned), K is wider than x, or a cast
+ * changes x. On a match: *vid, the op normalised to `x OP K`, and K as a
+ * width-bit pattern of x in kw[0..1]. */
+
+/* `w`-bit pattern in p[0..1]: mask the bits at and above w. */
+static void _w2_mask(uint64_t *p, uint32_t w) {
+    if (w >= 128u) return;
+    if (w <= 64u) { p[1] = 0; if (w < 64u) p[0] &= ((uint64_t)1 << w) - 1u; return; }
+    p[1] &= ((uint64_t)1 << (w - 64u)) - 1u;
+}
+/* Extend a `from`-bit pattern to `to` bits (to >= from), signed or not. */
+static void _w2_ext(uint64_t *p, uint32_t from, uint32_t to, int sx) {
+    int neg = sx && from && ((p[(from - 1u) / 64u] >> ((from - 1u) % 64u)) & 1u);
+    if (neg) {
+        if (from < 64u) { p[0] |= ~(uint64_t)0 << from; p[1] = ~(uint64_t)0; }
+        else if (from == 64u) p[1] = ~(uint64_t)0;
+        else if (from < 128u) p[1] |= ~(uint64_t)0 << (from - 64u);
+    }
+    _w2_mask(p, to);
+}
+
+/* The constant at `r` as (width, signed, pattern); 0 when not a constant
+ * this path reads. */
+static int _wide_const_val(dvs_problem_t *sp, dvs_expr_t r, uint32_t *w,
+                           int *sg, uint64_t *p) {
+    const void *n = dvs_pool_ptr(&sp->pool, r);
+    switch (*(const ExprKind *)n) {
+    case EXPR_CONST: {
+        const ExprConst *c = (const ExprConst *)n;
+        *w = c->width ? c->width : 64u;
+        if (*w > 64u) return 0;
+        *sg = c->is_signed != 0;
+        p[0] = (uint64_t)c->value; p[1] = 0;
+        _w2_mask(p, *w);
+        return 1;
+    }
+    case EXPR_CONST_WIDE: {
+        const ExprConstWide *c = (const ExprConstWide *)n;
+        if (c->width == 0 || c->width > 128u || c->n_limbs == 0) return 0;
+        *w = c->width; *sg = c->is_signed != 0;
+        p[0] = c->limbs[0]; p[1] = c->n_limbs > 1 ? c->limbs[1] : 0;
+        _w2_mask(p, *w);
+        return 1;
+    }
+    case EXPR_SV_CAST: {
+        const ExprSvCast *c = (const ExprSvCast *)n;
+        if (c->to_bits == 0 || c->to_bits > 128u) return 0;
+        if (!_wide_const_val(sp, c->operand, w, sg, p)) return 0;
+        if (c->from_bits != *w) return 0;
+        if (c->to_bits > *w) _w2_ext(p, *w, c->to_bits, c->sign_extend);
+        else _w2_mask(p, c->to_bits);
+        *w = c->to_bits; *sg = c->dst_signed != 0;
+        return 1;
+    }
+    default: return 0;
+    }
+}
+
+/* The tier-2 variable at `r` (through casts that keep its width and
+ * signedness), or UINT32_MAX. */
+static uint32_t _wide_var_at(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t r) {
+    for (;;) {
+        const void *n = dvs_pool_ptr(&sp->pool, r);
+        ExprKind k = *(const ExprKind *)n;
+        if (k == EXPR_VAR) {
+            uint32_t id = ((const ExprVar *)n)->var_id;
+            return (id < ctx->n_vars && VAR_IS_TIER2(ctx->vars[id].flags)) ? id : UINT32_MAX;
+        }
+        if (k != EXPR_SV_CAST) return UINT32_MAX;
+        const ExprSvCast *c = (const ExprSvCast *)n;
+        uint32_t id = _wide_var_at(ctx, sp, c->operand);
+        if (id == UINT32_MAX) return id;
+        const Variable *v = &ctx->vars[id];
+        if (c->from_bits != v->width || c->to_bits != v->width
+                || (c->dst_signed != 0) != ((v->flags & VAR_SIGNED) != 0))
+            return UINT32_MAX;
+        return id;
+    }
+}
+
+static int _wide_cmp_match(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t root,
+                           uint32_t *vid, dvs_binop_t *op, uint64_t *kw) {
+    const void *n = dvs_pool_ptr(&sp->pool, root);
+    if (*(const ExprKind *)n != EXPR_BINARY) return 0;
+    const ExprBinary *b = (const ExprBinary *)n;
+    dvs_binop_t o = (dvs_binop_t)b->op;
+    if (o != DVS_BIN_EQ && o != DVS_BIN_LT && o != DVS_BIN_LTE
+            && o != DVS_BIN_GT && o != DVS_BIN_GTE) return 0;
+    int flipped = 0;
+    uint32_t id = _wide_var_at(ctx, sp, b->lhs);
+    dvs_expr_t kr = b->rhs;
+    if (id == UINT32_MAX) {
+        id = _wide_var_at(ctx, sp, b->rhs);
+        kr = b->lhs;
+        flipped = 1;
+    }
+    if (id == UINT32_MAX) return 0;
+    const Variable *v = &ctx->vars[id];
+    uint32_t kwid; int ksg;
+    uint64_t p[2];
+    if (!_wide_const_val(sp, kr, &kwid, &ksg, p)) return 0;
+    if (kwid > v->width) return 0;
+    int vsg = (v->flags & VAR_SIGNED) != 0;
+    int csg = vsg && ksg;
+    if (vsg != csg) return 0;                 /* compare not in x's order */
+    _w2_ext(p, kwid, v->width, csg);
+    if (flipped) {
+        switch (o) {
+        case DVS_BIN_LT:  o = DVS_BIN_GT;  break;
+        case DVS_BIN_LTE: o = DVS_BIN_GTE; break;
+        case DVS_BIN_GT:  o = DVS_BIN_LT;  break;
+        case DVS_BIN_GTE: o = DVS_BIN_LTE; break;
+        default: break;
+        }
+    }
+    *vid = id; *op = o; kw[0] = p[0]; kw[1] = p[1];
+    return 1;
+}
+
+/* Enforce `x OP K` (from _wide_cmp_match) on x's bounds: 1 done, -1 the
+ * domain is empty (unsat), 0 out of memory (left uncompiled). */
+static int _compile_wide_var_const(dvs_ctx_t *ctx, uint32_t vid, dvs_binop_t op,
+                                   const uint64_t *kw) {
+    Literal L;
+    int strict = (op == DVS_BIN_LT || op == DVS_BIN_GT);
+    int lb = (op == DVS_BIN_GT || op == DVS_BIN_GTE || op == DVS_BIN_EQ);
+    if (dvs_wide_lit(ctx, vid, lb, strict, kw, &L)) return 0;
+    if (clause_tighten_wide(ctx, L) == PROP_CONFLICT) return -1;
+    if (op == DVS_BIN_EQ) {
+        L.is_lb = 0;
+        if (clause_tighten_wide(ctx, L) == PROP_CONFLICT) return -1;
+    }
+    return 1;
 }
 
 /* Helper: compile a constraint body in a guard-gated context.
@@ -2924,6 +3065,14 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
 
     ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, root);
 
+    /* A tier-2 variable against a constant: its wide bounds (item 4.4).
+     * The narrow paths below read 64-bit bounds and must not see it. */
+    if (k == EXPR_BINARY) {
+        uint32_t wv; dvs_binop_t wop; uint64_t kw[2];
+        if (_wide_cmp_match(ctx, sp, root, &wv, &wop, kw))
+            return _compile_wide_var_const(ctx, wv, wop, kw);
+    }
+
     /* (assert CONST): trivially decided at compile time. */
     if (k == EXPR_CONST) {
         ExprConst *ec = (ExprConst *)dvs_pool_ptr(&sp->pool, root);
@@ -5138,7 +5287,7 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
      * something the wide propagators enforce; else refuse the whole
      * problem (never compile it with a constraint left unenforced). */
     if (have_wide) {
-        int grc = _wide_gate(ctx, sp);
+        int grc = _wide_gate(ctx, sp, 0);
         if (grc != 0) return grc;
     }
 
@@ -5958,7 +6107,8 @@ typedef struct {
     dvs_expr_t      *st;
     uint32_t         n_st, st_cap;
     int              bad, oom;
-    int              wide;         /* _wide_gate: `bad` = names a tier-2 var */
+    int              wide;         /* _wide_gate: `bad` = names a tier-2 var
+                                    * (1: outside the supported set, 2: at all) */
 } KnownWalk;
 
 static void _kw_id(KnownWalk *w, uint32_t id) {
@@ -6073,7 +6223,9 @@ static void _kw_root(KnownWalk *w, dvs_expr_t root) {
 static void _kw_problem(KnownWalk *w, dvs_problem_t *sp) {
     for (dvs_expr_t c = sp->constraints_head; c != EXPR_NULL && !w->bad && !w->oom; ) {
         const ConstraintSpec *cs = (const ConstraintSpec *)dvs_pool_ptr(&sp->pool, c);
-        _kw_root(w, cs->root);
+        uint32_t wv; dvs_binop_t wop; uint64_t kw[2];
+        if (!(w->wide == 1 && _wide_cmp_match(w->ctx, sp, cs->root, &wv, &wop, kw)))
+            _kw_root(w, cs->root);
         c = cs->next;
     }
     for (dvs_expr_t c = sp->softs_head; c != EXPR_NULL && !w->bad && !w->oom; ) {
@@ -6106,13 +6258,14 @@ static void _kw_problem(KnownWalk *w, dvs_problem_t *sp) {
  * before anything reads a constraint. 0 when every constraint, soft,
  * alldiff, source and dist naming a tier-2 variable is one the wide
  * propagators enforce; DVS_COMPILE_UNSUPPORTED_WIDTH otherwise; -1 when
- * memory runs out. The supported set is empty so far: only unconstrained
- * wide variables pass. Items 4.4-4.6 add var-const compares, var-var
- * compares and add/sub, by skipping those roots before the walk. */
-static int _wide_gate(const dvs_ctx_t *ctx, dvs_problem_t *sp) {
+ * memory runs out. Supported so far: a hard constraint that is a tier-2
+ * variable compared (== < <= > >=) with a constant (_wide_cmp_match).
+ * Items 4.5-4.6 add var-var compares and add/sub the same way, by
+ * skipping those roots before the walk. */
+static int _wide_gate(const dvs_ctx_t *ctx, dvs_problem_t *sp, int strict) {
     KnownWalk w;
     memset(&w, 0, sizeof w);
-    w.ctx = ctx; w.sp = sp; w.wide = 1;
+    w.ctx = ctx; w.sp = sp; w.wide = strict ? 2 : 1;
     _kw_problem(&w, sp);
     if (w.seen) DVS_RELEASE(ctx->alloc, w.seen, (size_t)w.seen_cap * sizeof *w.seen);
     if (w.st)   DVS_RELEASE(ctx->alloc, w.st,   (size_t)w.st_cap * sizeof *w.st);
@@ -6178,6 +6331,15 @@ static int _solver_add_constraint_body(dvs_ctx_t *ctx, dvs_problem_t *aux_sp,
                 if (dd[k].var == vid) return DVS_COMPILE_ADD_UNSUPPORTED;
         }
         d = ds->next;
+    }
+
+    /* An add naming a tier-2 variable: only what the wide paths enforce,
+     * and nothing guarded (the guarded compile reads 64-bit bounds). */
+    for (uint32_t i = 0; i < ctx->n_vars; i++) {
+        if (!VAR_IS_TIER2(ctx->vars[i].flags)) continue;
+        int grc = _wide_gate(ctx, aux_sp, guard != EXPR_NULL);
+        if (grc != 0) return grc;
+        break;
     }
 
     /* ---- Add new variables ----
