@@ -258,6 +258,41 @@ First milestone:
     that arc bounds cannot refute, so the search enumerates. smt2 output
     identical to base on 843 files; ctest 55/55; Python wide tests pass.
 
+### Milestone 2 results and next steps (item 5.3)
+
+What works (65..128-bit, int128 tier): a wide variable is accepted by compile
+when every constraint on it is supported (`_wide_gate`), otherwise it keeps
+today's UNSUPPORTED_WIDTH refusal and falls back to the bit-blaster. Supported:
+compare with a constant or with another wide var of the same width and sign
+(== != < <= > >=), add and subtract modulo 2^width (`r == a +/- b`, vars or
+constants), decisions on wide vars, `dvs_solver_get_value_wide` (C, Python and
+smt2 get-value), and clause learning with wide bounds. Fuzz 300 vs the
+bit-blaster: no wrong answer, no bad model. Narrow problems are unchanged
+(output, seeded values and speed; numbers in the 5.2 bullet).
+
+Limit: 91 of 300 fuzz problems end "unknown" on forced CDCL (83 of them unsat).
+All are wrap-around add/sub that interval bounds cannot refute (`v2 - K == v2`,
+`v1 == v2 + 10 && v0 == v2 && v0 >= v1`): propagation creeps by K per round
+across 2^128, and learning does not help (5.4). Users do not see this today:
+normal routing sends problems with wide smt2 constants to the bit-blaster, and
+unknown is never a wrong answer.
+
+Recommendation: fix the add/sub weakness before adding operators.
+1. Compile-time rewrite of linear add/sub chains: fold `r == r +/- K` (K != 0
+   -> unsat, K == 0 -> drop), and more generally substitute var == var +/- K
+   offsets so cycles of offsets are summed and checked mod 2^width (an offset
+   graph, cheap and exact for the fuzz shapes).
+2. A safety net in the engine: when a solve with wide add/sub stalls (a
+   propagation-step or conflict budget), retry on the bit-blaster instead of
+   returning unknown. This also covers shapes (1) misses.
+3. Then new operators by user demand, suggested order: bitwise and/or/xor and shifts
+   by constant (bound propagation is simple), extract/concat (bridge wide to
+   narrow vars), then mul (hardest to propagate; bit-blast first). Each needs a
+   gate case, a propagator with `explain_wide_bounds`, fuzz shapes, and the
+   smt2 A/B identity check.
+Widths above 128 (multi-word DvsBv in the search) stay out until a user needs
+them; the dvs_bv library already supports them.
+
 
 Goal: CDCL handles variables of any width natively, instead of rejecting
 `width > 64` at compile time (`DVS_COMPILE_UNSUPPORTED_WIDTH`) and falling back
