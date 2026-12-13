@@ -148,6 +148,9 @@ static int h_lt_u(const int64_t *v, const Case *c) { (void)c; return (uint64_t)v
 static int h_reif_u(const int64_t *v, const Case *c) { (void)c; return v[0] == ((uint64_t)v[1] <= (uint64_t)v[2]); }
 static int h_add64(const int64_t *v, const Case *c) { (void)c; return (uint64_t)v[0] == (uint64_t)v[1] + (uint64_t)v[2]; }
 static int h_sub64(const int64_t *v, const Case *c) { (void)c; return (uint64_t)v[0] == (uint64_t)v[1] - (uint64_t)v[2]; }
+static int h_disj_ge_u(const int64_t *v, const Case *c) {
+    (void)c; return (uint64_t)v[1] >= (uint64_t)v[0] || v[2] == 3;
+}
 
 /* ---- constructors ---- */
 #define ADD2(fn) static uint32_t a_##fn(dvs_ctx_t *x, const Case *c) { (void)c; return prop_add_##fn(x, 0, 1, 0); }
@@ -223,6 +226,14 @@ static uint32_t a_disj4(dvs_ctx_t *x, const Case *c) {
     int64_t k[4] = { 0, 3, 0, 0 };
     uint32_t rhs[4] = { 1, UINT32_MAX, 3, UINT32_MAX };
     return prop_add_disj_clause(x, 4, vars, ops, k, 0, rhs);
+}
+/* y >= x || z == 3, the var-var disjunct as (|| (>= y x) ...) compiles. */
+static uint32_t a_disj_ge(dvs_ctx_t *x, const Case *c) {
+    (void)c;
+    uint32_t vars[2] = { 1, 2 }, ops[2] = { DVS_BIN_GTE, DVS_BIN_EQ };
+    int64_t k[2] = { 0, 3 };
+    uint32_t rhs[2] = { 0, UINT32_MAX };
+    return prop_add_disj_clause(x, 2, vars, ops, k, 0, rhs);
 }
 static uint32_t a_countones(dvs_ctx_t *x, const Case *c) { (void)c; return prop_add_countones_32(x, 0, 1, 0); }
 static uint32_t a_clog2(dvs_ctx_t *x, const Case *c)     { (void)c; return prop_add_clog2_32(x, 0, 1, 0); }
@@ -330,6 +341,32 @@ static const Case CASES[] = {
     { "bvsub w64 @2^63", 3, {U64}, {0}, a_bvsub_64, h_sub64, {64}, 0, 1, {AT63}, {TO63} },
     { "band u64 @2^63", 3, {U64}, {0}, a_bounds_band_64, h_band, {0}, 0, 1, {AT63}, {TO63} },
     { "bxor u64 @top", 3, {U64}, {0}, a_bounds_bxor_64, h_bxor, {0}, 0, 1, {-4, -4, 0}, {-1, -1, 3} },
+    /* Mixed widths: a u40/u63 operand against a u64 one. Only the u64 var
+     * orders its bounds as uint64, so 2^64-1 there is -1 to the narrower
+     * side; `y >= x` with x pinned to 1000 came back UNSAT. */
+#define M63L INT64_MAX - 3, INT64_MAX - 2
+#define M63H INT64_MAX, INT64_MIN + 2
+    { "le_64 u40<=u64 @top", 2, {40, 64}, {0}, a_bounds_le_64, h_le_u, {0}, 0, 1,
+      {997, -4}, {1000, -1} },
+    { "le_64 u63<=u64 @2^63", 2, {63, 64}, {0}, a_bounds_le_64, h_le_u, {0}, 0, 1, {M63L}, {M63H} },
+    { "le_64 u64<=u63 @2^63", 2, {64, 63}, {0}, a_bounds_le_64, h_le_u, {0}, 0, 1,
+      {INT64_MAX - 2, INT64_MAX - 3}, {INT64_MIN + 2, INT64_MAX} },
+    { "lt_64 u63<u64 @2^63", 2, {63, 64}, {0}, a_bounds_lt_64, h_lt_u, {0}, 0, 1, {M63L}, {M63H} },
+    { "lt_64 u64<u63 @2^63", 2, {64, 63}, {0}, a_bounds_lt_64, h_lt_u, {0}, 0, 1,
+      {INT64_MAX - 2, INT64_MAX - 3}, {INT64_MIN + 2, INT64_MAX} },
+    { "lt_64 u40<u64 @0", 2, {40, 64}, {0}, a_bounds_lt_64, h_lt_u, {0}, 0, 1, {0, 0}, {3, 3} },
+    { "eq_64 u63==u64 @2^63", 2, {63, 64}, {0}, a_bounds_eq_64, h_eq, {0}, 0, 1, {M63L}, {M63H} },
+    { "ne_64 u63!=u64 @2^63", 2, {63, 64}, {0}, a_bounds_ne_64, h_ne, {0}, 0, 1, {M63L}, {M63H} },
+    { "reif_64 u63<=u64 @2^63", 3, {1, 63, 64}, {0}, a_reification_64, h_reif_u, {0}, 0, 1,
+      {0, M63L}, {1, M63H} },
+    { "reif_64 u64<=u40 @top", 3, {1, 64, 40}, {0}, a_reification_64, h_reif_u, {0}, 0, 1,
+      {0, -4, 997}, {1, -1, 1000} },
+    { "reif_eq_64 u63==u64 @2^63", 3, {1, 63, 64}, {0}, a_reification_eq_64, h_reif_eq, {0}, 0, 1,
+      {0, M63L}, {1, M63H} },
+    { "disj u64>=u63|z==3 @2^63", 3, {63, 64, 2}, {0}, a_disj_ge, h_disj_ge_u, {0}, 0, 1,
+      {M63L, 0}, {M63H, 3} },
+    { "disj u64>=u40|z==3 @top", 3, {40, 64, 2}, {0}, a_disj_ge, h_disj_ge_u, {0}, 0, 1,
+      {997, -4, 0}, {1000, -1, 3} },
 };
 
 /* ---- harness ---- */

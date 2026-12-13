@@ -5225,9 +5225,14 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
                          * signedness is guaranteed (above), so tightening the
                          * root by the alias's bounds -- the sign-aware 64-bit
                          * tighteners order unsigned 64-bit patterns right -- is
-                         * the intersection. */
-                        if (ctx_tighten_lb64(ctx, root_id, var_lo64(ctx, iv)) == PROP_CONFLICT ||
-                            ctx_tighten_ub64(ctx, root_id, var_hi64(ctx, iv)) == PROP_CONFLICT)
+                         * the intersection. Across widths (u40 == u64) the
+                         * alias's bounds are first moved into the root's order. */
+                        int64_t lo, hi;
+                        int cl = var_bound_to_order(iv, rv, var_lo64(ctx, iv), &lo);
+                        int ch = var_bound_to_order(iv, rv, var_hi64(ctx, iv), &hi);
+                        if (cl > 0 || ch < 0
+                            || (cl == 0 && ctx_tighten_lb64(ctx, root_id, lo) == PROP_CONFLICT)
+                            || (ch == 0 && ctx_tighten_ub64(ctx, root_id, hi) == PROP_CONFLICT))
                             return -2;   /* UNSAT */
                     }
                     /* Mark aliased var as singleton pointing to root value.

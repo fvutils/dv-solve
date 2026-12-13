@@ -1197,15 +1197,24 @@ uint32_t prop_add_bit_slice_32(dvs_ctx_t *ctx, uint32_t r_id, uint32_t a_id,
 /* _64 variants                                                       */
 /* ================================================================== */
 
+/* x <= y. Each bound is moved into the other side's order first (see
+ * var_bound_to_order): x.hi from y.hi, none when y.hi is above all of x;
+ * y.lo from x.lo, none when x.lo is below all of y. */
+static PropResult _bounds_le_64(dvs_ctx_t *ctx, uint32_t xid, uint32_t yid) {
+    const Variable *xv = &ctx->vars[xid], *yv = &ctx->vars[yid];
+    int64_t b;
+    int c;
+    PropResult r;
+    if ((c = var_bound_to_order(yv, xv, var_hi64(ctx, yv), &b)) < 0) return PROP_CONFLICT;
+    if (c == 0 && (r = ctx_tighten_ub64(ctx, xid, b)) != PROP_OK) return r;
+    if ((c = var_bound_to_order(xv, yv, var_lo64(ctx, xv), &b)) > 0) return PROP_CONFLICT;
+    if (c == 0 && (r = ctx_tighten_lb64(ctx, yid, b)) != PROP_OK) return r;
+    return PROP_OK;
+}
+
 static PropResult _fire_bounds_le_64(Propagator *self, dvs_ctx_t *ctx) {
     PropWatchSect *ws  = PROP_WS(self);
-    uint32_t       xid = ws->var_ids[0];
-    uint32_t       yid = ws->var_ids[1];
-
-    PropResult r;
-    if ((r = ctx_tighten_ub64(ctx, xid, var_hi64(ctx, &ctx->vars[yid]))) != PROP_OK) return r;
-    if ((r = ctx_tighten_lb64(ctx, yid, var_lo64(ctx, &ctx->vars[xid]))) != PROP_OK) return r;
-    return PROP_OK;
+    return _bounds_le_64(ctx, ws->var_ids[0], ws->var_ids[1]);
 }
 /* Explain: x <= y. We tighten x.hi from y.hi and y.lo from x.lo. */
 static int _explain_bounds_le_64(Propagator *self, dvs_ctx_t *ctx,
@@ -1244,32 +1253,30 @@ uint32_t prop_add_bounds_le_64(dvs_ctx_t *ctx, uint32_t x_id, uint32_t y_id, uin
     return ref;
 }
 
-static PropResult _fire_bounds_lt_64(Propagator *self, dvs_ctx_t *ctx) {
-    PropWatchSect *ws  = PROP_WS(self);
-    uint32_t       xid = ws->var_ids[0];
-    uint32_t       yid = ws->var_ids[1];
+/* x < y. */
+static PropResult _bounds_lt_64(dvs_ctx_t *ctx, uint32_t xid, uint32_t yid) {
     if (xid == yid) return PROP_CONFLICT;   /* x < x: see _fire_bounds_lt_32 */
 
     PropResult r;
-    /* `y.hi - 1` is applied in x's order and `x.lo + 1` in y's. Each wraps
-     * when the operand is the minimum (maximum) of THAT order -- INT64_MIN /
-     * INT64_MAX signed, 0 / UINT64_MAX for an unsigned 64-bit var -- and the
-     * wrapped bound is a no-op where it should be a conflict. */
-    {
-        const Variable *xv = &ctx->vars[xid], *yv = &ctx->vars[yid];
-        int64_t yhi = var_hi64(ctx, yv), xlo = var_lo64(ctx, xv);
-        int xs = (xv->flags & VAR_SIGNED) || xv->width < 64;
-        int ys = (yv->flags & VAR_SIGNED) || yv->width < 64;
-        /* Only when both are read in the same order: across orders the raw
-         * pattern means a different number on each side. */
-        if (xs == ys) {
-            if (yhi == (xs ? INT64_MIN : 0)) return PROP_CONFLICT;
-            if (xlo == (ys ? INT64_MAX : -1)) return PROP_CONFLICT;
-        }
-    }
-    if ((r = ctx_tighten_ub64(ctx, xid, var_hi64(ctx, &ctx->vars[yid]) - 1)) != PROP_OK) return r;
-    if ((r = ctx_tighten_lb64(ctx, yid, var_lo64(ctx, &ctx->vars[xid]) + 1)) != PROP_OK) return r;
+    const Variable *xv = &ctx->vars[xid], *yv = &ctx->vars[yid];
+    int64_t yhi, xlo;
+    /* Each bound is first moved into the other side's order (see
+     * var_bound_to_order), then `y.hi - 1` / `x.lo + 1` applied there. That
+     * wraps when the operand is the minimum (maximum) of the order --
+     * INT64_MIN / INT64_MAX signed, 0 / UINT64_MAX for an unsigned 64-bit
+     * var -- and the wrapped bound is a no-op where it should be a conflict. */
+    int cy = var_bound_to_order(yv, xv, var_hi64(ctx, yv), &yhi);
+    int cx = var_bound_to_order(xv, yv, var_lo64(ctx, xv), &xlo);
+    if (cy < 0 || (cy == 0 && yhi == (var_u64_order(xv) ? 0 : INT64_MIN))) return PROP_CONFLICT;
+    if (cx > 0 || (cx == 0 && xlo == (var_u64_order(yv) ? -1 : INT64_MAX))) return PROP_CONFLICT;
+    if (cy == 0 && (r = ctx_tighten_ub64(ctx, xid, yhi - 1)) != PROP_OK) return r;
+    if (cx == 0 && (r = ctx_tighten_lb64(ctx, yid, xlo + 1)) != PROP_OK) return r;
     return PROP_OK;
+}
+
+static PropResult _fire_bounds_lt_64(Propagator *self, dvs_ctx_t *ctx) {
+    PropWatchSect *ws  = PROP_WS(self);
+    return _bounds_lt_64(ctx, ws->var_ids[0], ws->var_ids[1]);
 }
 /* Explain: x < y. x.hi = y.hi - 1 ⇒ (y >= new_bound+1).
  *          y.lo = x.lo + 1 ⇒ (x <= new_bound-1). */
@@ -1313,19 +1320,11 @@ static PropResult _fire_bounds_eq_64(Propagator *self, dvs_ctx_t *ctx) {
     uint32_t       xid = ws->var_ids[0];
     uint32_t       yid = ws->var_ids[1];
 
-    /* Sign-aware intersection: unsigned upper-half bounds must order as
-     * unsigned (x and y share the field's signedness). */
-    const Variable *vx = &ctx->vars[xid];
-    int64_t lo = var_b_max(vx, var_lo64(ctx, &ctx->vars[xid]), var_lo64(ctx, &ctx->vars[yid]));
-    int64_t hi = var_b_min(vx, var_hi64(ctx, &ctx->vars[xid]), var_hi64(ctx, &ctx->vars[yid]));
-    if (var_b_gt(vx, lo, hi)) return PROP_CONFLICT;
-
+    /* The intersection, as x <= y and y <= x: each side's bounds in the
+     * other's order, so a u40 x == u64 y does not read y's 2^64-1 as -1. */
     PropResult r;
-    if ((r = ctx_tighten_lb64(ctx, xid, lo)) != PROP_OK) return r;
-    if ((r = ctx_tighten_ub64(ctx, xid, hi)) != PROP_OK) return r;
-    if ((r = ctx_tighten_lb64(ctx, yid, lo)) != PROP_OK) return r;
-    if ((r = ctx_tighten_ub64(ctx, yid, hi)) != PROP_OK) return r;
-    return PROP_OK;
+    if ((r = _bounds_le_64(ctx, xid, yid)) != PROP_OK) return r;
+    return _bounds_le_64(ctx, yid, xid);
 }
 /* Explain: x == y. Whichever bound was tightened on one side came
  * from the same-direction bound on the other side. */
@@ -1371,14 +1370,19 @@ static PropResult _fire_bounds_ne_64(Propagator *self, dvs_ctx_t *ctx) {
     /* Both pinned to the same value: violated. Handled up front because the
      * `v+1` / `v-1` exclusion below wraps at the ends of the var's order
      * (INT64_MAX, or UINT64_MAX for an unsigned 64-bit var) into a no-op
-     * bound. With one side non-singleton the exclusion cannot wrap. */
-    if (xlo == xhi && ylo == yhi && xlo == ylo) return PROP_CONFLICT;
-    if (xlo == xhi) {
+     * bound. With one side non-singleton the exclusion cannot wrap. A pinned
+     * pattern is the same number on the other side only when
+     * var_bound_to_order says so (a s40 -1 is not a u64 2^64-1). */
+    int64_t t;
+    int xsame = !var_bound_to_order(&ctx->vars[xid], &ctx->vars[yid], xlo, &t);
+    int ysame = !var_bound_to_order(&ctx->vars[yid], &ctx->vars[xid], ylo, &t);
+    if (xlo == xhi && ylo == yhi && xlo == ylo && xsame) return PROP_CONFLICT;
+    if (xlo == xhi && xsame) {
         int64_t v = xlo;
         if (ylo == v) { if ((r = ctx_tighten_lb64(ctx, yid, v+1)) != PROP_OK) return r; }
         else if (yhi == v) { if ((r = ctx_tighten_ub64(ctx, yid, v-1)) != PROP_OK) return r; }
     }
-    if (ylo == yhi) {
+    if (ylo == yhi && ysame) {
         int64_t v = ylo;
         if (xlo == v) { if ((r = ctx_tighten_lb64(ctx, xid, v+1)) != PROP_OK) return r; }
         else if (xhi == v) { if ((r = ctx_tighten_ub64(ctx, xid, v-1)) != PROP_OK) return r; }
@@ -3299,11 +3303,11 @@ static PropResult _fire_reification_64(Propagator *self, dvs_ctx_t *ctx) {
         if (g->lo != g->hi) return ctx_tighten_lb64(ctx, gid, 1);
         return PROP_OK;
     }
-    /* guard=1 -> enforce x <= y */
+    /* guard=1 -> enforce x <= y (each bound in the other side's order: a
+     * u40 x against a u64 y, see _bounds_le_64) */
     if (g->lo == 1) {
         PropResult r;
-        if ((r = ctx_tighten_ub64(ctx, xid, yhi)) != PROP_OK) return r;
-        if ((r = ctx_tighten_lb64(ctx, yid, xlo)) != PROP_OK) return r;
+        if ((r = _bounds_le_64(ctx, xid, yid)) != PROP_OK) return r;
     }
     /* guard=0 -> x > y. BOTH directions, or the branch is half a propagator:
      * x.lb above y.lo, and y.ub below x.hi. Each is edge-guarded (y.lo < x's
@@ -3323,20 +3327,16 @@ static PropResult _fire_reification_64(Propagator *self, dvs_ctx_t *ctx) {
      * were ranges, e.g. the reified `x < (y | 1)` (B31). */
     if (g->hi == 0) {
         /* At the edge there is no x > y at all: conflict, not "nothing to
-         * add" (B55, see _fire_reification_32). */
+         * add" (B55, see _fire_reification_32). _bounds_lt_64 does both. */
         PropResult r;
-        if (!var_b_lt(x, ylo, var_repr_max(x))) return PROP_CONFLICT;
-        if ((r = ctx_tighten_lb64(ctx, xid, ylo + 1)) != PROP_OK) return r;
-        int64_t xhi_now = var_hi64(ctx, x);
-        if (!var_b_gt(y, xhi_now, var_repr_min(y))) return PROP_CONFLICT;
-        if ((r = ctx_tighten_ub64(ctx, yid, xhi_now - 1)) != PROP_OK) return r;
+        if ((r = _bounds_lt_64(ctx, yid, xid)) != PROP_OK) return r;
     }
     /* Backward: if the domains prove x <= y (or x > y) unconditionally, pin g. */
     if (g->lo != g->hi) {
-        if (!var_b_gt(x, xhi, ylo)) {            /* x.hi <= y.lo */
+        if (!var_val_lt(y, ylo, x, xhi)) {       /* x.hi <= y.lo */
             PropResult r;
             if ((r = ctx_tighten_lb64(ctx, gid, 1)) != PROP_OK) return r;
-        } else if (var_b_gt(x, xlo, yhi)) {      /* x.lo >  y.hi */
+        } else if (var_val_lt(y, yhi, x, xlo)) { /* x.lo >  y.hi */
             PropResult r;
             if ((r = ctx_tighten_ub64(ctx, gid, 0)) != PROP_OK) return r;
         }
@@ -3372,26 +3372,28 @@ static PropResult _fire_reification_eq_64(Propagator *self, dvs_ctx_t *ctx) {
     int64_t xlo = var_lo64(ctx, x), xhi = var_hi64(ctx, x);
     int64_t ylo = var_lo64(ctx, y), yhi = var_hi64(ctx, y);
 
-    /* Forward: guard=1 -> enforce x == y (intersect bounds). */
+    /* A pinned pattern is the same number on the other side only when
+     * var_bound_to_order says so (see _fire_bounds_ne_64). */
+    int64_t t;
+    int xsame = !var_bound_to_order(x, y, xlo, &t);
+
+    /* Forward: guard=1 -> enforce x == y (intersect bounds, as x <= y and
+     * y <= x: see _fire_bounds_eq_64). */
     if (g->lo == 1) {
-        int64_t lo = var_b_max(x, xlo, ylo);
-        int64_t hi = var_b_min(x, xhi, yhi);
-        if (var_b_gt(x, lo, hi)) return PROP_CONFLICT;
         PropResult r;
-        if ((r = ctx_tighten_lb64(ctx, xid, lo)) != PROP_OK) return r;
-        if ((r = ctx_tighten_ub64(ctx, xid, hi)) != PROP_OK) return r;
-        if ((r = ctx_tighten_lb64(ctx, yid, lo)) != PROP_OK) return r;
-        if ((r = ctx_tighten_ub64(ctx, yid, hi)) != PROP_OK) return r;
+        if ((r = _bounds_le_64(ctx, xid, yid)) != PROP_OK) return r;
+        if ((r = _bounds_le_64(ctx, yid, xid)) != PROP_OK) return r;
     }
     /* Forward: guard=0 -> x != y. Only propagates when one side is singleton. */
     if (g->hi == 0) {
-        if (xlo == xhi && ylo == xlo && yhi == xhi) return PROP_CONFLICT;
-        if (xlo == xhi) {
+        int ysame = !var_bound_to_order(y, x, ylo, &t);
+        if (xlo == xhi && ylo == xlo && yhi == xhi && xsame) return PROP_CONFLICT;
+        if (xlo == xhi && xsame) {
             int64_t v = xlo; PropResult r;
             if (ylo == v) { if ((r = ctx_tighten_lb64(ctx, yid, v + 1)) != PROP_OK) return r; }
             else if (yhi == v) { if ((r = ctx_tighten_ub64(ctx, yid, v - 1)) != PROP_OK) return r; }
         }
-        if (ylo == yhi) {
+        if (ylo == yhi && ysame) {
             int64_t v = ylo; PropResult r;
             if (xlo == v) { if ((r = ctx_tighten_lb64(ctx, xid, v + 1)) != PROP_OK) return r; }
             else if (xhi == v) { if ((r = ctx_tighten_ub64(ctx, xid, v - 1)) != PROP_OK) return r; }
@@ -3401,12 +3403,12 @@ static PropResult _fire_reification_eq_64(Propagator *self, dvs_ctx_t *ctx) {
     xlo = var_lo64(ctx, x); xhi = var_hi64(ctx, x);
     ylo = var_lo64(ctx, y); yhi = var_hi64(ctx, y);
     /* Backward: both singleton at the same value -> guard=1. */
-    if (xlo == xhi && ylo == yhi && xlo == ylo) {
+    if (xlo == xhi && ylo == yhi && xlo == ylo && !var_bound_to_order(x, y, xlo, &t)) {
         PropResult r;
         if ((r = ctx_tighten_lb64(ctx, gid, 1)) != PROP_OK) return r;
     }
     /* Backward: disjoint domains -> guard=0. */
-    if (var_b_gt(x, xlo, yhi) || var_b_gt(x, ylo, xhi)) {
+    if (var_val_lt(y, yhi, x, xlo) || var_val_lt(x, xhi, y, ylo)) {
         PropResult r;
         if ((r = ctx_tighten_ub64(ctx, gid, 0)) != PROP_OK) return r;
     }
@@ -4705,9 +4707,12 @@ static int _disj_var_range(const dvs_ctx_t *ctx, const DisjClause_t *dc,
     }
 
     if (lhs == v && rhs != UINT32_MAX) {
-        /* v op rhs */
-        int64_t r_lo = var_lo64(ctx, &ctx->vars[rhs]);
-        int64_t r_hi = var_hi64(ctx, &ctx->vars[rhs]);
+        /* v op rhs. Across orders (u40 v, u64 rhs) a bound with no value in
+         * v's order claims nothing (see var_bound_to_order). */
+        const Variable *rv = &ctx->vars[rhs];
+        int64_t r_lo, r_hi;
+        if (var_bound_to_order(rv, vv, var_lo64(ctx, rv), &r_lo)
+            || var_bound_to_order(rv, vv, var_hi64(ctx, rv), &r_hi)) return 1;
         switch (op) {
         case DVS_BIN_EQ:  *lo = r_lo; *hi = r_hi;     return 1;
         case DVS_BIN_LT:  *hi = _bnd_dec(vv, r_hi);   return 1;
@@ -4720,8 +4725,10 @@ static int _disj_var_range(const dvs_ctx_t *ctx, const DisjClause_t *dc,
 
     if (rhs == v && lhs != UINT32_MAX) {
         /* lhs op v  ->  mirror the operator onto v */
-        int64_t l_lo = var_lo64(ctx, &ctx->vars[lhs]);
-        int64_t l_hi = var_hi64(ctx, &ctx->vars[lhs]);
+        const Variable *lv = &ctx->vars[lhs];
+        int64_t l_lo, l_hi;
+        if (var_bound_to_order(lv, vv, var_lo64(ctx, lv), &l_lo)
+            || var_bound_to_order(lv, vv, var_hi64(ctx, lv), &l_hi)) return 1;
         switch (op) {
         case DVS_BIN_EQ:  *lo = l_lo; *hi = l_hi;     return 1;
         case DVS_BIN_LT:  *lo = _bnd_inc(vv, l_lo);   return 1;  /* lhs <  v */
@@ -4837,36 +4844,19 @@ static PropResult _fire_disj_clause(Propagator *self, dvs_ctx_t *ctx) {
                                dc->clauses[survivor].op,
                                dc->clauses[survivor].constant);
     } else {
-        /* var-var survivor: tighten both sides */
+        /* var-var survivor: tighten both sides, each bound in the other
+         * side's order (the bounds_le/lt_64 rules). */
         uint32_t lv = dc->clauses[survivor].var_id;
         uint32_t rv = dc->clauses[survivor].rhs_var_id;
-        int64_t l_lo = var_lo64(ctx, &ctx->vars[lv]);
-        int64_t r_hi = var_hi64(ctx, &ctx->vars[rv]);
-        int64_t r_lo = var_lo64(ctx, &ctx->vars[rv]);
-        int64_t l_hi = var_hi64(ctx, &ctx->vars[lv]);
+        PropResult r;
         switch (dc->clauses[survivor].op) {
-        case DVS_BIN_GTE:
-            if (ctx_tighten_lb64(ctx, lv, r_lo) == PROP_CONFLICT) return PROP_CONFLICT;
-            if (ctx_tighten_ub64(ctx, rv, l_hi) == PROP_CONFLICT) return PROP_CONFLICT;
-            return PROP_OK;
-        case DVS_BIN_LTE:
-            if (ctx_tighten_ub64(ctx, lv, r_hi) == PROP_CONFLICT) return PROP_CONFLICT;
-            if (ctx_tighten_lb64(ctx, rv, l_lo) == PROP_CONFLICT) return PROP_CONFLICT;
-            return PROP_OK;
-        case DVS_BIN_GT:
-            if (ctx_tighten_lb64(ctx, lv, r_lo + 1) == PROP_CONFLICT) return PROP_CONFLICT;
-            if (ctx_tighten_ub64(ctx, rv, l_hi - 1) == PROP_CONFLICT) return PROP_CONFLICT;
-            return PROP_OK;
-        case DVS_BIN_LT:
-            if (ctx_tighten_ub64(ctx, lv, r_hi - 1) == PROP_CONFLICT) return PROP_CONFLICT;
-            if (ctx_tighten_lb64(ctx, rv, l_lo + 1) == PROP_CONFLICT) return PROP_CONFLICT;
-            return PROP_OK;
+        case DVS_BIN_GTE: return _bounds_le_64(ctx, rv, lv);
+        case DVS_BIN_LTE: return _bounds_le_64(ctx, lv, rv);
+        case DVS_BIN_GT:  return _bounds_lt_64(ctx, rv, lv);
+        case DVS_BIN_LT:  return _bounds_lt_64(ctx, lv, rv);
         case DVS_BIN_EQ:
-            if (ctx_tighten_lb64(ctx, lv, r_lo) == PROP_CONFLICT) return PROP_CONFLICT;
-            if (ctx_tighten_ub64(ctx, lv, r_hi) == PROP_CONFLICT) return PROP_CONFLICT;
-            if (ctx_tighten_lb64(ctx, rv, l_lo) == PROP_CONFLICT) return PROP_CONFLICT;
-            if (ctx_tighten_ub64(ctx, rv, l_hi) == PROP_CONFLICT) return PROP_CONFLICT;
-            return PROP_OK;
+            if ((r = _bounds_le_64(ctx, lv, rv)) != PROP_OK) return r;
+            return _bounds_le_64(ctx, rv, lv);
         default:
             return PROP_OK;
         }

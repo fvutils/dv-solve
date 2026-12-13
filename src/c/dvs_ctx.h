@@ -813,6 +813,27 @@ static inline int64_t var_b_max(const Variable *v, int64_t a, int64_t b) {
     return var_b_lt(v, a, b) ? b : a;
 }
 
+/* A variable's bounds are read unsigned (uint64 patterns) only for an
+ * unsigned 64-bit var, signed otherwise (see var_b_lt). */
+static inline int var_u64_order(const Variable *v) {
+    return !(v->flags & VAR_SIGNED) && v->width >= 64;
+}
+/* Bound `b` of `from` as a bound in `to`'s order, into *out: 0, or +1 / -1
+ * when its value lies above / below every value of `to`'s order. Across
+ * orders a negative pattern is a different number on each side: 2^64-1 of
+ * a u64 var is -1 to a u40 var, which `x <= y` then read as `x <= -1`. */
+static inline int var_bound_to_order(const Variable *from, const Variable *to, int64_t b,
+                                     int64_t *out) {
+    *out = b;
+    if (b >= 0 || var_u64_order(from) == var_u64_order(to)) return 0;
+    return var_u64_order(from) ? 1 : -1;
+}
+/* Bound `a` of `av` below bound `b` of `bv`, comparing the values. */
+static inline int var_val_lt(const Variable *av, int64_t a, const Variable *bv, int64_t b) {
+    int c = var_bound_to_order(bv, av, b, &b);
+    return c ? c > 0 : var_b_lt(av, a, b);
+}
+
 /* ------------------------------------------------------------------ */
 /* Representable range of a variable, from its width and signedness.    */
 /* Used to guard bound tightening against edge-crossing constants       */

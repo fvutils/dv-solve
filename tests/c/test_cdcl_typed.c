@@ -200,6 +200,74 @@ static void run_ashr(uint32_t w) {
     dvs_builder_destroy(b);
 }
 
+/* Compares across widths, a u40/u63 var against a u64 one, in the text form.
+ * Only the u64 var orders its bounds as uint64, so its 2^64-1 is -1 to the
+ * narrower side: `y >= x` with x pinned to 1000 came back UNSAT. Each model
+ * (x, y = vars 0, 1) must satisfy `ok`. */
+static int ok_ge(const uint64_t *v)  { return v[0] == 1000 && v[1] >= 1000; }
+static int ok_gt(const uint64_t *v)  { return v[0] == 1000 && v[1] > 1000; }
+static int ok_eq(const uint64_t *v)  { return v[0] == 1000 && v[1] == 1000; }
+static int ok_ne(const uint64_t *v)  { return v[0] == 1000 && v[1] != 1000; }
+static int ok_top(const uint64_t *v) { return v[0] == INT64_MAX && v[1] > (uint64_t)INT64_MAX; }
+static int ok_max(const uint64_t *v) { return v[1] == UINT64_MAX && v[0] <= 1000; }
+
+static void run_mixed(const char *text, int sat, int (*ok)(const uint64_t *)) {
+    dvs_builder_t *b = dvs_builder_create(0, NULL);
+    size_t sz = 0;
+    char why[128] = "";
+    dvs_problem_t *p = dvs_problem_parse_text(b, text, strlen(text), &sz, NULL, why, sizeof why);
+    dvs_ctx_t *ctx = dvs_solver_new(NULL);
+    int bad = !p, nsat = 0;
+    if (p) {
+        dvs_solver_set_engine(ctx, DVS_ENGINE_CDCL);
+        int crc = dvs_solver_compile(ctx, p);
+        for (uint64_t seed = 1; seed <= (sat ? 10u : 1u) && !bad; seed++) {
+            dvs_solver_reset(ctx);
+            dvs_solve_opts_t o = opts(seed);
+            int rc = crc == DVS_COMPILE_OK ? (int)dvs_solver_solve(ctx, &o) : -1;
+            if ((rc == DVS_SOLVE_OK) != sat) { bad++; break; }
+            if (!sat) break;
+            nsat++;
+            uint64_t v[2];
+            for (uint32_t i = 0; i < 2; i++) v[i] = (uint64_t)dvs_solver_get_value(ctx, i);
+            if (!ok(v) || dvs_solver_validate_model(ctx, p, NULL) != 0) {
+                fprintf(stderr, "  x=%" PRIu64 " y=%" PRIu64 "\n", v[0], v[1]);
+                bad++;
+            }
+        }
+    }
+    if (bad) { fprintf(stderr, "FAIL mixed %s %s\n", text, why); failures++; }
+    else printf("PASS mixed %s: %s, %d models\n", text, sat ? "sat" : "unsat", nsat);
+    dvs_solver_free(ctx);
+    if (p) dvs_builder_free_problem(b, p, sz);
+    dvs_builder_destroy(b);
+}
+
+static void run_mixed_all(void) {
+#define X1000 "(dvs 1 (var x u40) (var y u64) (var z u8) (hard (== x 1000)) "
+    run_mixed(X1000 "(hard (>= y x)))", 1, ok_ge);
+    run_mixed(X1000 "(hard (<= x y)))", 1, ok_ge);
+    run_mixed(X1000 "(hard (> y x)))", 1, ok_gt);
+    run_mixed(X1000 "(hard (< x y)))", 1, ok_gt);
+    run_mixed(X1000 "(hard (== y x)))", 1, ok_eq);
+    run_mixed(X1000 "(hard (!= y x)))", 1, ok_ne);
+    run_mixed(X1000 "(hard (|| (!= z 3) (>= y x))) (hard (== z 3)))", 1, ok_ge);
+    run_mixed(X1000 "(hard (|| (&& (> y x) (== z 1)) (== z 3))) (hard (!= z 3)))", 1, ok_gt);
+    run_mixed(X1000 "(hard (== z (>= y x))) (hard (== z 1)))", 1, ok_ge);
+    run_mixed(X1000 "(hard (== z (< y x))) (hard (== z 0)))", 1, ok_ge);
+#undef X1000
+    /* Near 2^63 and 2^64-1. */
+    run_mixed("(dvs 1 (var x u63) (var y u64) (hard (> x 9223372036854775806)) (hard (> y x)))",
+              1, ok_top);
+    run_mixed("(dvs 1 (var x u40) (var y u64) (hard (<= x 1000)) (hard (>= y (~ 0)))"
+              " (hard (<= x y)))", 1, ok_max);
+    run_mixed("(dvs 1 (var x u64) (var y u40) (hard (> x 9223372036854775807)) (hard (<= x y)))",
+              0, NULL);
+    run_mixed("(dvs 1 (var x u64) (var y u63) (hard (> x 9223372036854775807)) (hard (< x y)))",
+              0, NULL);
+    run_mixed("(dvs 1 (var x u40) (var y u64) (hard (>= y (~ 0))) (hard (>= x y)))", 0, NULL);
+}
+
 int main(void) {
     static const int ops[] = {
         DVS_BIN_UDIV, DVS_BIN_UREM, DVS_BIN_SDIV, DVS_BIN_SREM, DVS_BIN_SMOD, DVS_BIN_LSHR,
@@ -224,6 +292,7 @@ int main(void) {
         }
     static const uint32_t ashr_w[] = { 8, 32, 63, 64 };
     for (size_t j = 0; j < 4; j++) run_ashr(ashr_w[j]);
+    run_mixed_all();
     printf("%d failure(s)\n", failures);
     return failures ? 1 : 0;
 }
