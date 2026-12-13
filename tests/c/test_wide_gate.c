@@ -26,19 +26,27 @@ static dvs_expr_t BIN(dvs_builder_t *b, dvs_binop_t op, dvs_expr_t l, dvs_expr_t
     return dvs_builder_expr_binary(b, op, l, r);
 }
 
-enum { NONE, NARROW_ONLY, WIDE_LT, WIDE_EQ_WIDE, WIDE_IN_ITE };
+enum { NONE, NARROW_ONLY, NARROW_HARD, WIDE_LT, WIDE_EQ_WIDE, WIDE_IN_ITE };
 
 /* var 0: `w`-bit wide var (signed if `sgn`), var 1: 100-bit, var 2: 8-bit.
- * `shape` picks the constraints. Compiles into a new context; returns the
+ * var 3: 8-bit. `shape` picks the constraints. Compiles into a new context; returns the
  * code and leaves the context in *out (caller frees). */
 static int _compile(uint16_t w, int sgn, int shape, dvs_ctx_t **out) {
     dvs_builder_t *b = dvs_builder_create(0, NULL);
     dvs_builder_add_var(b, 0, w, sgn, 0, INT64_MAX);
     dvs_builder_add_var(b, 1, 100, 0, 0, INT64_MAX);
     dvs_builder_add_var(b, 2, 8, 0, 0, 255);
+    dvs_builder_add_var(b, 3, 8, 0, 0, 255);
     switch (shape) {
     case NARROW_ONLY:
         dvs_builder_add_constraint(b, BIN(b, DVS_BIN_LT, V(b, 2), K(b, 5)));
+        break;
+    case NARROW_HARD:   /* (v2 * v3) % 7 == 3 && v2 + v3 > 300: conflicts */
+        dvs_builder_add_constraint(b, BIN(b, DVS_BIN_EQ,
+            BIN(b, DVS_BIN_MOD, BIN(b, DVS_BIN_MUL, V(b, 2), V(b, 3)), K(b, 7)),
+            K(b, 3)));
+        dvs_builder_add_constraint(b, BIN(b, DVS_BIN_GT,
+            BIN(b, DVS_BIN_ADD, V(b, 2), V(b, 3)), K(b, 300)));
         break;
     case WIDE_LT:
         dvs_builder_add_constraint(b, BIN(b, DVS_BIN_LT, V(b, 0), K(b, 5)));
@@ -68,6 +76,68 @@ static int _try(uint16_t w, int sgn, int shape) {
     int rc = _compile(w, sgn, shape, &ctx);
     dvs_solver_free(ctx);
     return rc;
+}
+
+/* Solve an unconstrained `w`-bit var 0 (plus the 100-bit var 1 and the 8-bit
+ * var 2) under seed 0 and seeds 1..200, resetting between solves. Each solve
+ * must fix every variable to a value inside its width; the top word of var 0
+ * must take many distinct values, and the same seed must give the same value. */
+static void _solve_many(uint16_t w, int sgn, int shape) {
+    dvs_ctx_t *ctx = NULL;
+    CHECK(_compile(w, sgn, shape, &ctx) == DVS_COMPILE_OK);
+    const Variable *v0 = &ctx->vars[0], *v1 = &ctx->vars[1], *v2 = &ctx->vars[2];
+    const Variable *v3 = &ctx->vars[3];
+    uint64_t topmask = (w >= 128) ? UINT64_MAX : ((1ULL << (w - 64)) - 1);
+    uint64_t tops[201]; int ntop = 0, nlow = 0;
+    uint64_t lows[201];
+    uint64_t first[2] = {0, 0};
+    for (int s = 0; s <= 200; s++) {
+        dvs_solve_opts_t o = {0};
+        o.seed = (uint64_t)s;
+        /* Vary the search paths: plain, fair, fair+seq, canonical. */
+        if (s % 4 == 1) o.fair_pick = 1;
+        if (s % 4 == 2) { o.fair_pick = 1; o.seq_pick = 1; }
+        if (s % 4 == 3) o.canonical = 1;
+        dvs_result_t r = dvs_solver_solve(ctx, &o);
+        CHECK(r == DVS_SOLVE_OK);
+        if (r != DVS_SOLVE_OK) { dvs_solver_reset(ctx); continue; }
+        const uint64_t *lo = var_lo_wide_mut(ctx, v0), *hi = var_hi_wide_mut(ctx, v0);
+        CHECK(lo[0] == hi[0] && lo[1] == hi[1]);
+        CHECK((lo[1] & ~topmask) == 0);
+        const uint64_t *l1 = var_lo_wide_mut(ctx, v1), *h1 = var_hi_wide_mut(ctx, v1);
+        CHECK(l1[0] == h1[0] && l1[1] == h1[1]);
+        CHECK((l1[1] >> 36) == 0);
+        CHECK(var_lo64(ctx, v2) == var_hi64(ctx, v2) && var_lo64(ctx, v2) <= 255);
+        CHECK(var_lo64(ctx, v3) == var_hi64(ctx, v3) && var_lo64(ctx, v3) <= 255);
+        if (shape == NARROW_HARD) {
+            int64_t a = var_lo64(ctx, v2), c = var_lo64(ctx, v3);
+            /* Either expression width (8-bit or wider) must hold. */
+            CHECK((a * c) % 7 == 3 || ((a * c) & 255) % 7 == 3);
+            CHECK(a + c > 300 || ((a + c) & 255) > 44);
+        }
+        if (s == 1) { first[0] = lo[0]; first[1] = lo[1]; }
+        int seen = 0;
+        for (int i = 0; i < ntop; i++) if (tops[i] == lo[1]) { seen = 1; break; }
+        if (!seen) tops[ntop++] = lo[1];
+        seen = 0;
+        for (int i = 0; i < nlow; i++) if (lows[i] == lo[0]) { seen = 1; break; }
+        if (!seen) lows[nlow++] = lo[0];
+        dvs_solver_reset(ctx);
+    }
+    /* 65 bits: the top word is one bit, both values must show up. */
+    if (w == 65) CHECK(ntop == 2);
+    else CHECK(ntop > 150);
+    CHECK(nlow > 150);
+    /* Reset, then the same seed again: the same value. */
+    {
+        dvs_solve_opts_t o = {0};
+        o.seed = 1;
+        o.fair_pick = 1;
+        CHECK(dvs_solver_solve(ctx, &o) == DVS_SOLVE_OK);
+        const uint64_t *lo = var_lo_wide_mut(ctx, v0);
+        CHECK(lo[0] == first[0] && lo[1] == first[1]);
+    }
+    dvs_solver_free(ctx);
 }
 
 int main(void) {
@@ -104,6 +174,16 @@ int main(void) {
         CHECK(hi[0] == UINT64_MAX && hi[1] == 0);     /* 2^64 - 1 */
         dvs_solver_free(ctx);
     }
+
+    /* Unconstrained wide variables solve: fixed, in range, spread out. */
+    _solve_many(65, 0, NONE);
+    _solve_many(65, 1, NONE);
+    _solve_many(100, 0, NONE);
+    _solve_many(100, 1, NONE);
+    _solve_many(128, 0, NONE);
+    _solve_many(128, 1, NONE);
+    _solve_many(100, 0, NARROW_HARD);
+    _solve_many(128, 1, NARROW_HARD);
 
     /* Any constraint naming a wide variable: refused (none supported yet). */
     CHECK(_try(128, 0, WIDE_LT) == DVS_COMPILE_UNSUPPORTED_WIDTH);

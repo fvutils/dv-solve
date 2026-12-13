@@ -2022,6 +2022,9 @@ static WBox _wpick_box(dvs_ctx_t *ctx, uint32_t omit) {
         const Variable *v = &ctx->vars[i];
         if (i == omit || (v->flags & VAR_AUX) || (ctx->var_alias && ctx->var_alias[i] != i)
                 || _is_defined(ctx, i)) continue;
+        /* A tier-2 (wide) variable shares no counted constraint with a
+         * narrow one: it scales every bucket alike, so leave it out. */
+        if (VAR_IS_TIER2(v->flags)) continue;
         int64_t lo = var_lo64(ctx, v), hi = var_hi64(ctx, v);
         if (lo == hi) continue;
         PdFacts F;
@@ -2048,7 +2051,8 @@ static WBox _wpick_box(dvs_ctx_t *ctx, uint32_t omit) {
             if (ctx->var_alias) i = ctx->var_alias[i];
             if (i >= n) continue;
             const Variable *v = &ctx->vars[i];
-            if ((v->flags & VAR_AUX) || _is_defined(ctx, i)) continue;
+            if ((v->flags & VAR_AUX) || _is_defined(ctx, i)
+                    || VAR_IS_TIER2(v->flags)) continue;
             int64_t lo = var_lo64(ctx, v), hi = var_hi64(ctx, v);
             if (lo == hi) continue;
             uint32_t k = j;  /* count a merged variable once */
@@ -2360,6 +2364,8 @@ static int _pick_value_weighted(dvs_ctx_t *ctx, uint32_t x, int64_t lo, int64_t 
             const Variable *v = &ctx->vars[i];
             if (i == x || (v->flags & VAR_AUX) || (ctx->var_alias && ctx->var_alias[i] != i)
                     || _is_defined(ctx, i)) continue;
+            /* A tier-2 (wide) variable is never counted by the weighting. */
+            if (VAR_IS_TIER2(v->flags)) continue;
             if (var_lo64(ctx, v) != var_hi64(ctx, v)) break;
         }
         if (i == nd) return 0;

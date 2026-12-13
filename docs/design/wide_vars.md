@@ -161,6 +161,18 @@ First milestone:
     dist names it. Wider than 128 bits and incremental adds still refuse.
     Tier-2 vars are excluded from eq/CSE aliasing (64-bit domain merge).
     Test: tests/c/test_wide_gate.c. Users see no change yet.
+  - 4.3a search: dvs_search.c `_decide_wide` (lo when seed=0, else a
+    uniform draw in [lo,hi]) and `_undecide_wide` (chronological fallback);
+    selection uses `var_fixed`/`_var_dom`; shave, canon and box/enum are off
+    while a tier-2 var exists; the weighted fair pick (`_pick_value_weighted`,
+    `_wpick_box`) leaves tier-2 vars out. Reset and the compile snapshot copy
+    WideBoundsN (`dvs_wide_clone/copy`). test_wide_gate solves unconstrained
+    65/100/128-bit vars (signed and unsigned, plain/fair/seq/canonical) over
+    201 seeds next to narrow constraints. A trap in `var_lo64` found the two
+    stray reads above; `dvs_var_lo64` (by id) was not trapped.
+    Known gaps: `ctx->wlit` gains one entry per wide decision and is never
+    trimmed; a `dvs_wide_lit` allocation failure in a decision returns
+    TIMEOUT.
 
 
 Goal: CDCL handles variables of any width natively, instead of rejecting
