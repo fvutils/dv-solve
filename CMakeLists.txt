@@ -225,6 +225,7 @@ set(DVS_SOURCES
     src/c/dvs_prop_templates.c
     src/c/dvs_search.c
     src/c/dvs_shave.c
+    src/c/dvs_analysis.c
     src/c/dvs_numth.c
     src/c/dvs_stack.c
     src/c/dvs_checkpoint.c
@@ -665,6 +666,11 @@ add_executable(test_signed_slice tests/c/test_signed_slice.c)
 target_link_libraries(test_signed_slice PRIVATE dv_solve)
 target_include_directories(test_signed_slice PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
 add_test(NAME test_signed_slice COMMAND test_signed_slice)
+
+add_executable(test_analysis_bounds tests/c/test_analysis_bounds.c)
+target_link_libraries(test_analysis_bounds PRIVATE dv_solve)
+target_include_directories(test_analysis_bounds PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
+add_test(NAME test_analysis_bounds COMMAND test_analysis_bounds)
 
 # The text form over a corpus of captured images (*.bin): set DVS_TEXT_CORPUS
 # to the directory to make it a test.

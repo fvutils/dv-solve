@@ -4056,25 +4056,7 @@ static dvs_result_t _solver_solve_core(dvs_ctx_t *ctx, const dvs_solve_opts_t *o
      * Sealing the mark here (level_marks[0] starts zeroed, trail_top=NULL)
      * also keeps compile-time narrowings, such as (assert cond) forcing cond
      * to [1,1], out of reach of a restart. */
-    const uint32_t base = ctx->decision_level;
-    ctx->search_base = base;
-    /* The search may decide one level per variable plus MAX_DECISION_DEPTH
-     * more (for splits) above its root. A fixed 256 made any problem with
-     * more decision variables bail (a 300-element array freed by a symbolic
-     * select). A growable context grows its level arrays to that; a fixed
-     * pool keeps the room its checkpoints reserved. */
-    {
-        uint32_t want = base + MAX_DECISION_DEPTH + ctx->n_vars + 2u;
-        if (want > 0xFFFFu) want = 0xFFFFu;
-        if (want > ctx->level_cap) (void)dvs_ctx_reserve_levels(ctx, want);
-        uint32_t room = ctx->level_cap - 2u;
-        ctx->max_depth = want - 2u < room ? want - 2u : room;
-    }
-    ctx->level_marks[base].trail_top   = ctx->trail_top;
-    ctx->level_marks[base].trail_count = ctx->trail_count;
-    ctx->level_marks[base].entail_top  = ctx->entail_top;
-    ctx->level_marks[base].stack_mark  = dvs_stack_push(ctx->dynamic);
-    ctx->search_sealed = 1;
+    const uint32_t base = dvs_search_seal_root(ctx);
 
     /* Pre-search bounds shaving (L2): tighten domains beyond what
      * individual propagator fixed-point can achieve. */
@@ -4566,6 +4548,29 @@ dvs_result_t dvs_solver_solve(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts) {
     }
     if (ctx && ctx->oracle) dvs_oracle_on_solve(ctx, opts, r, dvs_oracle_clock_ms() - t0);
     return r;
+}
+
+uint32_t dvs_search_seal_root(dvs_ctx_t *ctx) {
+    const uint32_t base = ctx->decision_level;
+    ctx->search_base = base;
+    /* The search may decide one level per variable plus MAX_DECISION_DEPTH
+     * more (for splits) above its root. A fixed 256 made any problem with
+     * more decision variables bail (a 300-element array freed by a symbolic
+     * select). A growable context grows its level arrays to that; a fixed
+     * pool keeps the room its checkpoints reserved. */
+    {
+        uint32_t want = base + MAX_DECISION_DEPTH + ctx->n_vars + 2u;
+        if (want > 0xFFFFu) want = 0xFFFFu;
+        if (want > ctx->level_cap) (void)dvs_ctx_reserve_levels(ctx, want);
+        uint32_t room = ctx->level_cap - 2u;
+        ctx->max_depth = want - 2u < room ? want - 2u : room;
+    }
+    ctx->level_marks[base].trail_top   = ctx->trail_top;
+    ctx->level_marks[base].trail_count = ctx->trail_count;
+    ctx->level_marks[base].entail_top  = ctx->entail_top;
+    ctx->level_marks[base].stack_mark  = dvs_stack_push(ctx->dynamic);
+    ctx->search_sealed = 1;
+    return base;
 }
 
 void dvs_search_discard(dvs_ctx_t *ctx) {

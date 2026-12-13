@@ -243,3 +243,4 @@ perf-out/
 
 # Private working notes (may reference internal tool paths / licensed-tool results); never committed
 docs/notes/
+/node_modules

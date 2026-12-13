@@ -1,0 +1,5 @@
+(dvs 1
+  (var v0 u33)
+  (var v1 u5)
+  (hard (<= v0 (zext 33 v1)))
+  (hard (< v1 5'd20)))

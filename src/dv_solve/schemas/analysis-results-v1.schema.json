@@ -1,0 +1,467 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/fvutils/dv-solve/schemas/analysis-results-v1.schema.json",
+  "title": "dv-solve analysis results, version 1",
+  "description": "See docs/analysis/results_schema.md. Unknown keys are allowed and ignored.",
+  "type": "object",
+  "required": [
+    "format",
+    "version",
+    "problemHash",
+    "tool",
+    "vars",
+    "groups",
+    "constraints",
+    "count"
+  ],
+  "properties": {
+    "format": {
+      "const": "dv-solve-analysis"
+    },
+    "version": {
+      "const": 1
+    },
+    "problemHash": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "tool": {
+      "type": "object",
+      "required": [
+        "name",
+        "version"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      }
+    },
+    "budget": {
+      "type": "object",
+      "properties": {
+        "maxRestarts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "timeLimitMs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "segments": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "enumLimit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "samples": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "vars": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/var"
+      }
+    },
+    "groups": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/group"
+      }
+    },
+    "constraints": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/constraint"
+      }
+    },
+    "count": {
+      "$ref": "#/$defs/count"
+    },
+    "crosses": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/cross"
+      }
+    }
+  },
+  "$defs": {
+    "value": {
+      "description": "Integer below 2^53 in magnitude, else a decimal string.",
+      "oneOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "string",
+          "pattern": "^-?[0-9]+$"
+        }
+      ]
+    },
+    "precision": {
+      "enum": [
+        "exact",
+        "over",
+        "unknown",
+        "approx"
+      ],
+      "description": "approx is reserved (an estimate with no bound); not produced yet."
+    },
+    "countPrecision": {
+      "enum": [
+        "exact",
+        "over",
+        "lower",
+        "unknown",
+        "approx"
+      ],
+      "description": "lower (a lower bound) and approx are reserved; not produced yet."
+    },
+    "count": {
+      "type": "object",
+      "required": [
+        "precision"
+      ],
+      "properties": {
+        "value": {
+          "$ref": "#/$defs/value"
+        },
+        "log2": {
+          "type": "number",
+          "minimum": 0
+        },
+        "precision": {
+          "$ref": "#/$defs/countPrecision"
+        }
+      }
+    },
+    "var": {
+      "type": "object",
+      "required": [
+        "name",
+        "width",
+        "signed",
+        "precision"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "id": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "signed": {
+          "type": "boolean"
+        },
+        "lo": {
+          "$ref": "#/$defs/value"
+        },
+        "hi": {
+          "$ref": "#/$defs/value"
+        },
+        "precision": {
+          "$ref": "#/$defs/precision"
+        },
+        "mode": {
+          "enum": [
+            "hull",
+            "shave",
+            "exact"
+          ]
+        },
+        "intervals": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "$ref": "#/$defs/value"
+              },
+              {
+                "$ref": "#/$defs/value"
+              }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "intervalsPrecision": {
+          "$ref": "#/$defs/precision"
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/value"
+          }
+        },
+        "knownBits": {
+          "type": "object",
+          "required": [
+            "mask",
+            "value"
+          ],
+          "properties": {
+            "mask": {
+              "$ref": "#/$defs/value"
+            },
+            "value": {
+              "$ref": "#/$defs/value"
+            }
+          }
+        },
+        "group": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "count": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "group": {
+      "type": "object",
+      "required": [
+        "vars"
+      ],
+      "properties": {
+        "vars": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "constraints": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "count": {
+          "$ref": "#/$defs/count"
+        }
+      }
+    },
+    "constraint": {
+      "type": "object",
+      "required": [
+        "id",
+        "precision"
+      ],
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "soft": {
+          "type": "boolean"
+        },
+        "file": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer"
+        },
+        "source": {
+          "type": "string"
+        },
+        "canHold": {
+          "type": "boolean"
+        },
+        "canFail": {
+          "type": "boolean"
+        },
+        "precision": {
+          "$ref": "#/$defs/precision"
+        }
+      }
+    },
+    "cross": {
+      "type": "object",
+      "required": [
+        "vars",
+        "edges",
+        "cells"
+      ],
+      "properties": {
+        "vars": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 2,
+          "maxItems": 3
+        },
+        "coupled": {
+          "type": "boolean"
+        },
+        "edges": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/value"
+            },
+            "minItems": 2
+          }
+        },
+        "nSamples": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "cells": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/cell"
+          }
+        },
+        "forbidden": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/forbidden"
+          }
+        },
+        "derived": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/derived"
+          }
+        }
+      }
+    },
+    "cell": {
+      "type": "object",
+      "required": [
+        "bins",
+        "status"
+      ],
+      "properties": {
+        "bins": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "minItems": 2,
+          "maxItems": 3
+        },
+        "status": {
+          "enum": [
+            "reachable",
+            "unreachable",
+            "unknown"
+          ]
+        },
+        "witness": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/value"
+          }
+        },
+        "count": {
+          "$ref": "#/$defs/value"
+        },
+        "countPrecision": {
+          "$ref": "#/$defs/countPrecision"
+        },
+        "hits": {
+          "description": "Draws of the default sampler (of the cross's nSamples) that land in the cell: the sampler's distribution, not the cell's share of solutions.",
+          "type": "integer",
+          "minimum": 0
+        },
+        "nSamples": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "blockingConstraints": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "forbidden": {
+      "type": "object",
+      "required": [
+        "bins"
+      ],
+      "properties": {
+        "bins": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "prefixItems": [
+              {
+                "type": "integer",
+                "minimum": 0
+              },
+              {
+                "type": "integer",
+                "minimum": 0
+              }
+            ],
+            "minItems": 2,
+            "maxItems": 2
+          }
+        },
+        "blockingConstraints": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "derived": {
+      "type": "object",
+      "required": [
+        "expr",
+        "precision"
+      ],
+      "properties": {
+        "expr": {
+          "type": "string"
+        },
+        "lo": {
+          "$ref": "#/$defs/value"
+        },
+        "hi": {
+          "$ref": "#/$defs/value"
+        },
+        "precision": {
+          "$ref": "#/$defs/precision"
+        },
+        "impliedLo": {
+          "$ref": "#/$defs/value"
+        },
+        "impliedHi": {
+          "$ref": "#/$defs/value"
+        },
+        "on": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/value"
+          }
+        },
+        "off": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/value"
+          }
+        }
+      }
+    }
+  }
+}

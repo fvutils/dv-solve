@@ -1,0 +1,184 @@
+{
+  "format": "dv-solve-analysis",
+  "version": 1,
+  "problemHash": "sha256:bfc826e798b39a2f1a9db092b43c16571f275b59ae41018d5a1539b21bd985ac",
+  "tool": {
+    "name": "dv-solve",
+    "version": "0.7.0"
+  },
+  "budget": {
+    "enumLimit": 4096,
+    "maxRestarts": 1000,
+    "segments": 64
+  },
+  "vars": [
+    {
+      "name": "len",
+      "id": 0,
+      "width": 16,
+      "signed": false,
+      "lo": 1,
+      "hi": 512,
+      "precision": "exact",
+      "mode": "exact",
+      "knownBits": {
+        "mask": 0,
+        "value": 0
+      },
+      "intervals": [
+        [
+          1,
+          16
+        ],
+        [
+          57,
+          512
+        ]
+      ],
+      "intervalsPrecision": "exact",
+      "group": 0
+    },
+    {
+      "name": "kind",
+      "id": 1,
+      "width": 2,
+      "signed": false,
+      "lo": 0,
+      "hi": 2,
+      "precision": "exact",
+      "mode": "exact",
+      "knownBits": {
+        "mask": 0,
+        "value": 0
+      },
+      "intervals": [
+        [
+          0,
+          2
+        ]
+      ],
+      "intervalsPrecision": "exact",
+      "group": 1
+    },
+    {
+      "name": "off",
+      "id": 2,
+      "width": 8,
+      "signed": true,
+      "lo": -16,
+      "hi": 15,
+      "precision": "exact",
+      "mode": "exact",
+      "knownBits": {
+        "mask": 0,
+        "value": 0
+      },
+      "intervals": [
+        [
+          -16,
+          15
+        ]
+      ],
+      "intervalsPrecision": "exact",
+      "group": 2
+    }
+  ],
+  "groups": [
+    {
+      "vars": [
+        "len"
+      ],
+      "constraints": [
+        "c1",
+        "c2",
+        "#2"
+      ],
+      "count": {
+        "value": 464,
+        "precision": "exact"
+      }
+    },
+    {
+      "vars": [
+        "kind"
+      ],
+      "constraints": [
+        "#3",
+        "#5"
+      ],
+      "count": {
+        "value": 3,
+        "precision": "exact"
+      }
+    },
+    {
+      "vars": [
+        "off"
+      ],
+      "constraints": [
+        "#4"
+      ],
+      "count": {
+        "value": 32,
+        "precision": "exact"
+      }
+    }
+  ],
+  "constraints": [
+    {
+      "id": "c1",
+      "soft": false,
+      "file": "pkt.sv",
+      "line": 14,
+      "source": "len inside {[1:512]};",
+      "canHold": true,
+      "canFail": true,
+      "precision": "exact"
+    },
+    {
+      "id": "c2",
+      "soft": false,
+      "file": "pkt.sv",
+      "line": 15,
+      "source": "len < 1024;",
+      "canHold": true,
+      "canFail": false,
+      "precision": "exact"
+    },
+    {
+      "id": "#2",
+      "soft": false,
+      "file": "pkt.sv",
+      "line": 16,
+      "source": "gap;",
+      "canHold": true,
+      "canFail": true,
+      "precision": "exact"
+    },
+    {
+      "id": "#3",
+      "soft": false,
+      "canHold": true,
+      "canFail": true,
+      "precision": "exact"
+    },
+    {
+      "id": "#4",
+      "soft": false,
+      "canHold": true,
+      "canFail": true,
+      "precision": "exact"
+    },
+    {
+      "id": "#5",
+      "soft": true,
+      "canHold": false,
+      "canFail": true,
+      "precision": "exact"
+    }
+  ],
+  "count": {
+    "value": 44544,
+    "precision": "exact"
+  }
+}

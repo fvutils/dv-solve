@@ -1,0 +1,12 @@
+(dvs 1
+  (file "pkt.sv" 10)
+  (var len u16)
+  (var kind u2)
+  (var off s8)
+  (var st u4 state)
+  (hard (&& (>= len 16'd1) (<= len 16'd512)) @14 "len inside {[1:512]};" (id 1))
+  (hard (< len 16'd1024) @15 "len < 1024;" (id 2))
+  (hard (|| (< len 16'd16) (>= len 16'd64)) @16 "gap;")
+  (hard (!= kind 2'd3))
+  (hard (&& (>= off -16) (<= off 15)))
+  (soft (> kind 2'd3)))

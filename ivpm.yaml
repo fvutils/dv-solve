@@ -48,6 +48,9 @@ package:
       dep-set: default-dev
     - name: scipy
       src: pypi
+    # tests/unit/test_analysis_schema.py validates analysis results with it
+    - name: jsonschema
+      src: pypi
     # Build-time requirements. pyproject.toml declares these under
     # build-system.requires / get_requires_for_build_wheel, but ivpm installs
     # with --no-build-isolation, so PEP 517 never provisions them -- they have

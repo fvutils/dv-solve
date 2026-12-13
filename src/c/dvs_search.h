@@ -162,6 +162,12 @@ int dvs_search_import_tiers(dvs_ctx_t *ctx, const int64_t *buf, size_t n);
  */
 int dvs_solver_soft_active(const dvs_ctx_t *ctx, uint32_t assumption_idx);
 
+/* Seal the current state as the search's root: ctx->search_base becomes the
+ * current decision level, the level arrays get room for a search above it,
+ * and the level's mark is set to the trail as it is now. Returns the level.
+ * Solve calls it before shaving; dvs_analysis_bounds (SHAVE) too. */
+uint32_t dvs_search_seal_root(dvs_ctx_t *ctx);
+
 /* Undo what the last solve's search left above its root (ctx->search_sealed):
  * the caller's state as it was when that solve started. A no-op otherwise. */
 void dvs_search_discard(dvs_ctx_t *ctx);

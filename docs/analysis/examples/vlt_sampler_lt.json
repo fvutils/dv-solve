@@ -1,0 +1,81 @@
+{
+  "format": "dv-solve-analysis",
+  "version": 1,
+  "problemHash": "sha256:d928cdbe32a6b4d77095d917c368a8abb614617c0f1a6e7c6579572d3d64bc0a",
+  "tool": {
+    "name": "dv-solve",
+    "version": "0.7.0"
+  },
+  "budget": {
+    "enumLimit": 4096,
+    "maxRestarts": 1000
+  },
+  "vars": [
+    {
+      "name": "v0",
+      "id": 0,
+      "width": 7,
+      "signed": false,
+      "lo": 0,
+      "hi": 99,
+      "precision": "exact",
+      "mode": "exact",
+      "knownBits": {
+        "mask": 0,
+        "value": 0
+      },
+      "group": 0
+    },
+    {
+      "name": "v1",
+      "id": 1,
+      "width": 15,
+      "signed": false,
+      "lo": 1,
+      "hi": 32767,
+      "precision": "exact",
+      "mode": "exact",
+      "knownBits": {
+        "mask": 0,
+        "value": 0
+      },
+      "group": 0
+    }
+  ],
+  "groups": [
+    {
+      "vars": [
+        "v0",
+        "v1"
+      ],
+      "constraints": [
+        "#0",
+        "#1"
+      ],
+      "count": {
+        "value": 3276700,
+        "precision": "over"
+      }
+    }
+  ],
+  "constraints": [
+    {
+      "id": "#0",
+      "soft": false,
+      "canHold": true,
+      "canFail": true,
+      "precision": "exact"
+    },
+    {
+      "id": "#1",
+      "soft": false,
+      "canHold": true,
+      "canFail": true,
+      "precision": "exact"
+    }
+  ],
+  "count": {
+    "value": 3276700,
+    "precision": "over"
+  }
+}

@@ -35,9 +35,15 @@ zuspec = [
 dev = [
     "dv-solve[zuspec]",
     "pytest>=6.0",
+    "jsonschema>=4",   # tests/unit/test_analysis_schema.py (skips without it)
     "dv-flow-mgr",
     "dv-flow-libhdlsim",
 ]
+
+[project.scripts]
+# Space analysis of one problem (text form) -> analysis-results JSON
+# (docs/analysis/results_schema.md).
+dvs-analyze = "dv_solve.analysis:main"
 
 [tool.setuptools]
 packages = ["dv_solve"]
@@ -46,7 +52,8 @@ package-dir = {"" = "src"}
 [tool.setuptools.package-data]
 # Native libs + headers + SV package, staged into the package by the build.
 dv_solve = ["*.so", "*.so.*", "*.dll", "*.dylib", "*.lib",
-            "share/include/**/*.h", "share/sv/*.sv"]
+            "share/include/**/*.h", "share/sv/*.sv",
+            "schemas/*.json"]
 
 [tool.ivpm-build]
 cmake = true
