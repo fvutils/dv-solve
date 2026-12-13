@@ -95,10 +95,6 @@ fuzz_w289_unsat
 fuzz_w298_sat
 s03_knob_fixed_sat
 s03_knob_fixed_unsat
-s08_align_sat
-s08_align_unsat
-s13_strobe_sat
-s13_strobe_unsat
 s14_no_wrap_sat
 s14_no_wrap_unsat
 s14_wrap_sat

@@ -2641,6 +2641,53 @@ static int _split_cmp_match(const DvsCatScan *cs, dvs_problem_t *sp, dvs_expr_t 
     return 1;
 }
 
+/* Width of v if it is split (scanning: splittable) unsigned, else 0. */
+static uint32_t _split_width(const DvsCatScan *cs, uint32_t id) {
+    if (cs->wid) {
+        if (id >= cs->n || !cs->cand[id] || (cs->wid[id] >> 31)) return 0;
+        return cs->wid[id];
+    }
+    const DvsWideSplit *s = _wide_split_of(cs->ctx, id);
+    return s ? s->width : 0;
+}
+
+/* Item B3: `t == (a & m)` or `t == ~a` (either order), t, a, m split (scanning:
+ * splittable) variables of one width. The frontend writes a wide
+ * `x & K == K2` this way, K and K2 as aux vars fixed by concat leaves.
+ * _compile_constraint lowers it as one 64-bit AND (NOT) per limb; for
+ * ~a, ids[2] is UINT32_MAX. */
+static int _split_and_match(const DvsCatScan *cs, dvs_problem_t *sp, dvs_expr_t root,
+                            uint32_t ids[3]) {
+    if (root == EXPR_NULL || *(ExprKind *)dvs_pool_ptr(&sp->pool, root) != EXPR_BINARY)
+        return 0;
+    const ExprBinary *b = (const ExprBinary *)dvs_pool_ptr(&sp->pool, root);
+    if (b->op != DVS_BIN_EQ || b->lhs == EXPR_NULL || b->rhs == EXPR_NULL) return 0;
+    for (int side = 0; side < 2; side++) {
+        dvs_expr_t t = side ? b->rhs : b->lhs, e = side ? b->lhs : b->rhs;
+        ExprKind ek = *(ExprKind *)dvs_pool_ptr(&sp->pool, e);
+        if (ek == EXPR_UNARY) {
+            /* t == ~a: ids[2] = UINT32_MAX. */
+            const ExprUnary *u = (const ExprUnary *)dvs_pool_ptr(&sp->pool, e);
+            if (u->op != DVS_UN_INVERT || u->operand == EXPR_NULL
+                    || !_is_var(sp, t, &ids[0]) || !_is_var(sp, u->operand, &ids[1]))
+                continue;
+            ids[2] = UINT32_MAX;
+            uint32_t w = _split_width(cs, ids[0]);
+            if (w && _split_width(cs, ids[1]) == w) return 1;
+            continue;
+        }
+        if (ek != EXPR_BINARY) continue;
+        const ExprBinary *a = (const ExprBinary *)dvs_pool_ptr(&sp->pool, e);
+        if (a->op != DVS_BIN_BAND || a->lhs == EXPR_NULL || a->rhs == EXPR_NULL) continue;
+        if (!_is_var(sp, t, &ids[0]) || !_is_var(sp, a->lhs, &ids[1])
+                || !_is_var(sp, a->rhs, &ids[2]))
+            continue;
+        uint32_t w = _split_width(cs, ids[0]);
+        if (w && _split_width(cs, ids[1]) == w && _split_width(cs, ids[2]) == w) return 1;
+    }
+    return 0;
+}
+
 /* A one-value aux var holding limb value kv at the width of `limb`. */
 static uint32_t _split_kvar(dvs_ctx_t *ctx, uint32_t limb, uint64_t kv) {
     if (!dvs_ctx_room(ctx, 1)) return EXPR_NULL;
@@ -3490,6 +3537,25 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
                     }
                     b += seg;
                 }
+            }
+            return 1;
+        }
+        /* t == a & m or t == ~a, all split (item B3): per limb. */
+        uint32_t aid[3];
+        DvsCatScan as = { .ctx = ctx };
+        if (_split_and_match(&as, sp, root, aid)) {
+            const DvsWideSplit *st = _wide_split_of(ctx, aid[0]);
+            const DvsWideSplit *sa = _wide_split_of(ctx, aid[1]);
+            const DvsWideSplit *sm = aid[2] == UINT32_MAX ? NULL : _wide_split_of(ctx, aid[2]);
+            for (uint32_t i = 0; i < st->n_limbs; i++) {
+                uint32_t tl = i ? st->first + i - 1 : st->var;
+                uint32_t al = i ? sa->first + i - 1 : sa->var;
+                if (!sm) {
+                    if (prop_add_bounds_bnot_64(ctx, tl, al, 0) == EXPR_NULL) return 0;
+                    continue;
+                }
+                uint32_t ml = i ? sm->first + i - 1 : sm->var;
+                if (prop_add_bounds_band_64(ctx, tl, al, ml, 0) == EXPR_NULL) return 0;
             }
             return 1;
         }
@@ -6805,6 +6871,9 @@ static void _kw_top(KnownWalk *w, dvs_problem_t *sp, dvs_expr_t root) {
     uint64_t skv[DVS_SPLIT_K_MAX];
     if (!is_cat && (w->wide == 1 || w->wide == 3))
         is_cat = _split_cmp_match(&cat, sp, root, &wv, &wy, &wop, skv);
+    uint32_t aid[3];
+    if (!is_cat && (w->wide == 1 || w->wide == 3))
+        is_cat = _split_and_match(&cat, sp, root, aid);
     if (!is_cat
             && !(w->wide == 1 && (_wide_cmp_match(w->ctx, sp, root, &wv, &wop, kw)
                            || _wide_vv_match(w->ctx, sp, root, &wv, &wy, &wop)
