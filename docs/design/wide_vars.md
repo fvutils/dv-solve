@@ -11,7 +11,7 @@ flow, tagged wide values) first and decide with the A/B data below.
 
 First milestone:
 
-- [ ] 1. Baseline for A/B. Worktree of `32138b2` (the `widevar` head before any
+- [x] 1. Baseline for A/B. Worktree of `32138b2` (the `widevar` head before any
   wide-var work) at `../dv-solve-widevar-base`, Release build in its `build/`.
   `32138b2` rather than the merge base `7c010cf`, so that the A/B measures only
   the wide-var changes, not the three earlier commits on this branch (one of
@@ -45,7 +45,37 @@ First milestone:
     single fixtures or benches. rand-core geomeans are within 0.5%. So a
     sat-core change under about 3%, or a single-item change under 10%, is not
     a signal.
-  - [ ] ab_compare, simbench and in-process bench numbers.
+  - [x] ab_compare, simbench and in-process bench numbers (base vs head0).
+
+    `tests/perf/ab_compare.py` (defaults: reps 5, n 200; the two builds are
+    interleaved), about 70 s:
+
+    | surface  | items | base total | head0 total | head0/base |
+    |----------|------:|-----------:|------------:|-----------:|
+    | swizzle  |    20 | 6320.9 ms  | 6304.0 ms   | 0.997 |
+    | api      |    20 |   46.3 ms  |   46.5 ms   | 1.003 |
+    | fixtures |    98 |  147.8 ms  |  145.6 ms   | 0.985 |
+    | field    |    24 |    0.1 ms  |    0.1 ms   | 1.005 |
+
+    Noise is within 1.5%. This is the main gate for item 3.
+
+    simbench `dvs-standalone` (N=200, seed 1; packaged Verilator 5.055 with
+    sampler control), replay µs/call, in the order base, head0, base again:
+
+    | bench            | base  | head0 | base (2nd) |
+    |------------------|------:|------:|-----------:|
+    | arith.wide_add_64 |  14.1 |  13.9 |  13.8 |
+    | arith.mul_div_64  | 298.2 | 352.5 | 320.9 |
+    | hard.unique_64    | 215.3 | 215.0 | 214.2 |
+
+    mul_div_64 swings by about 18% between runs, so it needs repeated runs
+    before any conclusion. The other two vary by about 2%.
+
+    `bench_inproc` (200k rediversify on the bit-blast engine):
+    `wide/w128_range_sat.smt2` gives 0.01443/0.01439 ms (base) and
+    0.01435/0.01431 ms (head0) per randomize. This is the bit-blast fallback
+    that wide CDCL would replace for this fixture. `tier1/alignedaddr.smt2`
+    does not go to the bit-blast engine, so bench_inproc cannot measure it.
 - [ ] 2. `dvs_bv` library + randomized differential tests (Python ints).
 - [ ] 3. Tag prototype + narrow bit-identity check + A/B. Decision point.
 
