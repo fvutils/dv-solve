@@ -293,6 +293,43 @@ Recommendation: fix the add/sub weakness before adding operators.
 Widths above 128 (multi-word DvsBv in the search) stay out until a user needs
 them; the dvs_bv library already supports them.
 
+### Milestone 3 plan: corpus, cheap wide problems, add/sub fixes
+
+Status legend: [ ] open, [x] done (with commit). Updated as each item finishes.
+
+A. Wide-variable test and benchmark corpus
+- [ ] A1 Survey real SystemVerilog constraints with >64-bit rand vars (crypto
+  keys/IVs/nonces, AXI/CHI/PCIe/Ethernet data and address, IPv6, ECC/CRC,
+  UVM RAL wide registers, OpenTitan and other open UVM testbenches, forum
+  examples, CRV papers). Sources (URL, license) and the constraint shapes,
+  restated in our own words, go in `docs/design/wide_vars_corpus.md`.
+- [ ] A2 Classify the shapes by operator (compare, add/sub, bitwise, shifts,
+  extract/concat, mul, inside/dist, unique, arrays of wide) -> operator priority.
+- [ ] A3 Corpus as tests: smt2 files and Python/API cases with expected
+  sat/unsat, models checked against the bit-blaster or Python; the 91
+  wrap-around fuzz unknowns as regression cases.
+- [ ] A4 Perf suite running every corpus case on CDCL and on the bit-blaster
+  (A/B-able), with a baseline record.
+
+B. What makes wide problems cheap (driven by the corpus)
+- [ ] B1 Effective-range narrowing: a wide var bounded to a range that fits in
+  64 bits (or fixed high bits + narrow low part, `x inside [BASE:BASE+N]`)
+  becomes a narrow var plus offset at compile time.
+- [ ] B2 Slices: a wide var touched only through slices/fields is split into
+  narrow vars per used slice; untouched bits randomized freely.
+- [ ] B3 Other corpus patterns (constant high bits, alignment masks, equality to
+  another var); findings, proposal and measured gains on the corpus here.
+
+C. Add/sub fixes and routing
+- [ ] C1 Compile-time rewrite of linear add/sub chains (offset graph) so the
+  wrap-around unknowns are decided.
+- [ ] C2 Engine fallback to the bit-blaster when a wide add/sub solve stalls
+  (step/conflict budget) instead of returning unknown.
+- [ ] C3 Benchmark CDCL vs bit-blaster on the corpus; recommend whether normal
+  routing should send wide problems to CDCL.
+- [ ] C4 Narrow problems unchanged vs base 32138b2 (repeat the 5.2 checks:
+  smt2 output identity, seeded values, A/B speed); -DDVS_NO_INT128 path tested.
+
 
 Goal: CDCL handles variables of any width natively, instead of rejecting
 `width > 64` at compile time (`DVS_COMPILE_UNSUPPORTED_WIDTH`) and falling back
