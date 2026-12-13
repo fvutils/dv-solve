@@ -381,8 +381,43 @@ B. What makes wide problems cheap (driven by the corpus)
   base on all 843 tree files; ctest 55/55.
   Not done (left for B3): s07_prefix_unsat (a full-width `bvult addr C` on
   the same var blocks the split), s08/s13 (`bvand` with a constant mask).
-- [ ] B3 Other corpus patterns (constant high bits, alignment masks, equality to
+- [x] B3 Other corpus patterns (constant high bits, alignment masks, equality to
   another var); findings, proposal and measured gains on the corpus here.
+  Done (commits b7d61d9, 868e283, 92892c9, 13dde4b, 7e2f7b4). Finding: the
+  smt2 frontend writes a wide literal as an aux var `aux == concat(<=64-bit
+  consts)` (or `zext[64->W] K`) and then `v OP aux`; an n-ary `distinct` as
+  an AND of `!=`; `x & K == K2` as `t == (x & m)`, `m == K`, `t == K2`;
+  `bvnot s` as `t == ~s`. What was added to the split (all in
+  dvs_compile.c; the scan skips each shape in `_kw_top`, and
+  `_compile_constraint` lowers it per limb):
+  - Constant concat leaves (`_cat_leaves`, incl. zext of a <=64-bit const):
+    the split var's pieces become one-value aux vars (<=32-bit slices).
+  - Full-width compares `v OP K` / `v OP y` (y a split var of v's width;
+    == != < <= > >=, unsigned; `_split_cmp_match`): a guard over the limbs
+    (eq: AND of limb eqs, neq: OR, order: lexicographic from the top limb)
+    forced true, plus direct limb bounds from the top limb down while the
+    limbs above are fixed to K's. A wide const must have the var's width.
+  - The scan walks each constraint's AND spine (`_kw_top`).
+  - `t == a & m` and `t == ~a`, all split of one width
+    (`_split_and_match`): one 64-bit `band`/`bnot` propagator per limb. A
+    mask need not be constant; with constant m the limb bounds do the rest.
+  Regression found and fixed: the first compare change (b7d61d9) failed
+  ctest test_wide_gate: windows `B <= v <= T` on 100/128-bit vars timed
+  out, because the lexicographic guard alone gave the 64-bit limbs no
+  bounds (search over free limbs), and a 120-bit const vs a 100-bit var
+  was accepted. 868e283 adds the direct limb bounds and the width check.
+  Results (shapes bench, 24 s* files, CDCL arm decided): A4 2, B2 8, B3
+  part 1 11 (s06 x2, s07_prefix_unsat), part 2 15 (s02 x2, s17 x2), part 3
+  19 (s08_align x2, s13_strobe x2). Bit-blast and default arms 24/24
+  throughout. Times: each shapes file runs in ~2 ms and is dominated by
+  process start-up, so geomean ratios between runs (0.8-1.2, including on
+  the untouched bit-blast arm) are host noise; no speed claim is made.
+  After each commit: ctest 55/55; smt2 output identical to base on all 843
+  tree files; corpus test 0 fail (now 19 pass / 96 xfail).
+  Still unknown on CDCL: s03_knob_fixed x2 (a wide `key == K` under `=>`:
+  the split compare is only lowered as a top-level root, not as a
+  reifiable sub-expression; the next step would compile `_split_cmp_guard`
+  for a non-root compare), s14 x3 (wrap-around add/sub, item C1).
 
 C. Add/sub fixes and routing
 - [ ] C1 Compile-time rewrite of linear add/sub chains (offset graph) so the
