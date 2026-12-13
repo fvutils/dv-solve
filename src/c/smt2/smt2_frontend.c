@@ -6064,16 +6064,20 @@ static int64_t _fe_get_var_value(Smt2Frontend *fe, uint32_t var_id) {
 }
 
 /* Read back the full (possibly >64-bit) model value of `var_id` into
- * little-endian 64-bit limbs. Only meaningful on the bitblast engine, which is
- * the only path that solves wide (>64-bit) variables; returns 0 on success. */
+ * little-endian 64-bit limbs, from the bitblast engine or from CDCL (which
+ * solves 65..128-bit variables); returns 0 on success. */
 static int _fe_get_var_value_wide(Smt2Frontend *fe, uint32_t var_id,
                                   uint64_t *limbs, uint32_t n_limbs) {
     for (uint32_t i = 0; i < n_limbs; i++) limbs[i] = 0;
     if (fe->bb_solver && fe->bb_model_valid &&
         dvs_bbsolver_value_wide(fe->bb_solver, var_id, limbs, n_limbs) == 0)
         return 0;
-    /* Fallback: the low 64 bits from the scalar reader (wide vars never reach
-     * the CDCL engine, so this is only hit if the bbsolver lookup missed). */
+    /* CDCL engine: a 65..128-bit variable solved there carries all its words;
+     * dvs_solver_get_value_wide reads them. Narrow values keep the scalar
+     * reader so their output is unchanged. */
+    if (n_limbs > 1 && fe->ctx &&
+        dvs_solver_get_value_wide(fe->ctx, var_id, limbs, n_limbs) == 0)
+        return 0;
     limbs[0] = (uint64_t)_fe_get_var_value(fe, var_id);
     return 0;
 }

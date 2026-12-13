@@ -223,6 +223,19 @@ First milestone:
     check clean; smt2 output identical to base on 231 files. Known limit
     (guess, untested): bound creep such as `a == b + 1 && b == a + 1` may
     narrow one step per firing before failing.
+  - 5.1 random wide problems: tests/formal/fuzz_wide_cdcl.py runs CDCL
+    (forced, `DV_NO_BITBLAST=1 --engine=cdcl`) and the bit-blaster on random
+    65..128-bit problems of the shapes above and checks CDCL's model in
+    Python. The smt2 front end reads constants in the forms it builds (sized
+    >64, extend, concat: `_wide_const_val`, dvs_compile.c) and reads wide
+    CDCL values in full (`_fe_get_var_value_wide` -> dvs_solver_get_value_wide)
+    for get-value and its model check. 300 problems: no wrong answer and no
+    bad model; 209 answered, 91 unknown (83 of them unsat by the bit-blaster),
+    nearly all "propagation ran past the deadline": the bound creep above,
+    e.g. `v0 - 12 == v1 && v0 - (-3) == v1` narrows by 15 per round across
+    2^128. Unknown is sound, and normal routing sends these to the bit-blaster;
+    learning on wide bounds (5.4) is the fix. `--strict` counts unknowns as
+    failures.
 
 
 Goal: CDCL handles variables of any width natively, instead of rejecting
