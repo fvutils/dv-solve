@@ -2454,6 +2454,84 @@ static uint32_t _split_limb(const dvs_ctx_t *ctx, dvs_problem_t *sp,
     return i ? s->first + i - 1 : s->var;
 }
 
+/* Item B2: `v == concat(...)` root support. DvsCatScan carries the widths:
+ * wid[id] (bit 31: signed) and cand[] during the split scan, which runs
+ * before the variables are initialised; wid NULL afterwards (ctx's widths,
+ * v split). */
+#define DVS_SPLIT_CAT_MAX 128u
+typedef struct {
+    const dvs_ctx_t *ctx;
+    const uint32_t  *wid;
+    const uint8_t   *cand;
+    uint32_t         n, n_leaf;
+    uint32_t        *leaf, *off;   /* optional outputs */
+} DvsCatScan;
+
+/* Leaves of concat tree e placed from bit o: the tree's width, 0 when a
+ * leaf is not an unsigned variable that is at most 64 bits or a split
+ * (scanning: splittable) wide variable. The smt2 frontend writes an n-ary
+ * concat as a chain through wide aux variables, so leaves may be wide and
+ * may straddle limbs; _compile_constraint cuts them at limb edges. */
+static uint32_t _cat_leaves(DvsCatScan *cs, dvs_problem_t *sp, dvs_expr_t e, uint32_t o) {
+    if (e == EXPR_NULL) return 0;
+    ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, e);
+    if (k == EXPR_CONCAT) {
+        const ExprConcat *c = (const ExprConcat *)dvs_pool_ptr(&sp->pool, e);
+        uint32_t wl = _cat_leaves(cs, sp, c->lo, o);
+        if (!wl || wl != c->lo_width) return 0;
+        uint32_t wh = _cat_leaves(cs, sp, c->hi, o + wl);
+        return wh ? wl + wh : 0;
+    }
+    uint32_t id, w;
+    if (k != EXPR_VAR || cs->n_leaf >= DVS_SPLIT_CAT_MAX) return 0;
+    id = ((const ExprVar *)dvs_pool_ptr(&sp->pool, e))->var_id;
+    if (cs->wid) {
+        if (id >= cs->n || (cs->wid[id] >> 31)) return 0;
+        w = cs->wid[id];
+        if (w > 64 && !cs->cand[id]) return 0;
+    } else {
+        if (id >= cs->ctx->n_vars || (cs->ctx->vars[id].flags & VAR_SIGNED)) return 0;
+        const DvsWideSplit *ls = _wide_split_of(cs->ctx, id);
+        w = ls ? ls->width : cs->ctx->vars[id].width;
+        if (!ls && (w > 64 || VAR_IS_TIER2(cs->ctx->vars[id].flags))) return 0;
+    }
+    if (w == 0) return 0;
+    if (cs->leaf) { cs->leaf[cs->n_leaf] = id; cs->off[cs->n_leaf] = o; }
+    cs->n_leaf++;
+    return w;
+}
+
+/* `v == concat(...)` (either order) with v a wide variable (split, or
+ * when scanning a candidate) the concat fills exactly, its leaves as in
+ * _cat_leaves. The leaf count (sets *v), or 0. */
+static uint32_t _split_cat_match(DvsCatScan *cs, dvs_problem_t *sp, dvs_expr_t root,
+                                 uint32_t *v) {
+    if (root == EXPR_NULL || *(ExprKind *)dvs_pool_ptr(&sp->pool, root) != EXPR_BINARY)
+        return 0;
+    const ExprBinary *b = (const ExprBinary *)dvs_pool_ptr(&sp->pool, root);
+    if (b->op != DVS_BIN_EQ || b->lhs == EXPR_NULL || b->rhs == EXPR_NULL) return 0;
+    /* A plain `v == u` (the frontend's `reg == aux`, aux the concat) is a
+     * concat of one leaf. */
+    dvs_expr_t vs = b->lhs, cat = b->rhs;
+    ExprKind ck = *(ExprKind *)dvs_pool_ptr(&sp->pool, cat);
+    if (ck != EXPR_CONCAT && ck != EXPR_VAR) { vs = b->rhs; cat = b->lhs; }
+    ck = *(ExprKind *)dvs_pool_ptr(&sp->pool, cat);
+    uint32_t id, w;
+    if ((ck != EXPR_CONCAT && ck != EXPR_VAR) || !_is_var(sp, vs, &id)) return 0;
+    if (cs->wid) {
+        if (id >= cs->n || !cs->cand[id] || (cs->wid[id] >> 31)) return 0;
+        w = cs->wid[id];
+    } else {
+        const DvsWideSplit *s = _wide_split_of(cs->ctx, id);
+        if (!s) return 0;
+        w = s->width;
+    }
+    cs->n_leaf = 0;
+    if (_cat_leaves(cs, sp, cat, 0) != w) return 0;
+    *v = id;
+    return cs->n_leaf;
+}
+
 /* r == a[hi:lo], at 64 bits when either needs it. Returns the
  * propagator's id, or EXPR_NULL. */
 static uint32_t _add_slice(dvs_ctx_t *ctx, uint32_t r, uint32_t a,
@@ -3207,6 +3285,43 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
     if (dvs_stack_low(&ctx->stack_guard)) return 0;
 
     ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, root);
+
+    /* ---- v == concat(...), v a split wide variable (item B2): each
+     * leaf, cut at the limb edges of v and of the leaf, is a select of a
+     * limb of v ---- */
+    if (k == EXPR_BINARY && ctx->n_wide_split) {
+        uint32_t leaf[DVS_SPLIT_CAT_MAX], off[DVS_SPLIT_CAT_MAX], v;
+        DvsCatScan cs = { .ctx = ctx, .leaf = leaf, .off = off };
+        uint32_t nl = _split_cat_match(&cs, sp, root, &v);
+        if (nl) {
+            const DvsWideSplit *s = _wide_split_of(ctx, v);
+            for (uint32_t i = 0; i < nl; i++) {
+                const DvsWideSplit *ls = _wide_split_of(ctx, leaf[i]);
+                uint32_t lid = ls ? leaf[i] : _resolve(ctx, leaf[i]);
+                uint32_t w = ls ? ls->width : ctx->vars[lid].width;
+                for (uint32_t b = 0; b < w; ) {
+                    uint32_t vb = off[i] + b, vli = vb / 64, vlo = vb % 64;
+                    uint32_t lli = ls ? b / 64 : 0, llo = b - 64 * lli;
+                    uint32_t lv = lli ? ls->first + lli - 1 : lid;
+                    /* At most 32 bits: a 64-bit slice reads its value as
+                     * int64 (prop_add_bit_slice_64 caps r at INT64_MAX). */
+                    uint32_t seg = 32 - vlo % 32;
+                    if (32 - llo % 32 < seg) seg = 32 - llo % 32;
+                    if (w - b < seg) seg = w - b;
+                    uint32_t vl = vli ? s->first + vli - 1 : s->var;
+                    if (llo == 0 && ctx->vars[lv].width == seg
+                            && !(ctx->vars[lv].flags & VAR_SIGNED)) {
+                        _slice_var(ctx, vl, vlo + seg - 1, vlo, lv);
+                    } else {
+                        uint32_t m = _slice_var(ctx, lv, llo + seg - 1, llo, EXPR_NULL);
+                        if (m != EXPR_NULL) _slice_var(ctx, vl, vlo + seg - 1, vlo, m);
+                    }
+                    b += seg;
+                }
+            }
+            return 1;
+        }
+    }
 
     /* A tier-2 variable against a constant: its wide bounds (item 4.4).
      * The narrow paths below read 64-bit bounds and must not see it. */
@@ -4654,7 +4769,9 @@ static void _collect_eq_aliases(const dvs_ctx_t *ctx, uint32_t *alias,
             lid < ctx->n_vars && rid < ctx->n_vars &&
             (ctx->vars[lid].flags & VAR_SIGNED) == (ctx->vars[rid].flags & VAR_SIGNED) &&
             /* The domain merge below is 64-bit: no wide intersection yet. */
-            !VAR_IS_TIER2(ctx->vars[lid].flags) && !VAR_IS_TIER2(ctx->vars[rid].flags))
+            !VAR_IS_TIER2(ctx->vars[lid].flags) && !VAR_IS_TIER2(ctx->vars[rid].flags) &&
+            /* A split var's slot is only its limb 0 (item B2). */
+            !_wide_split_of(ctx, lid) && !_wide_split_of(ctx, rid))
             _alias_union(alias, lid, rid);
     }
 }
@@ -4877,7 +4994,8 @@ static void _cse_definitions(dvs_ctx_t *ctx, dvs_problem_t *sp) {
                     const Variable *x = &ctx->vars[va], *y = &ctx->vars[vb];
                     if (va == vb || x->width != y->width
                             || (x->flags & VAR_SIGNED) != (y->flags & VAR_SIGNED)
-                            || VAR_IS_TIER2(x->flags))   /* 64-bit domain merge */
+                            || VAR_IS_TIER2(x->flags)    /* 64-bit domain merge */
+                            || _wide_split_of(ctx, va) || _wide_split_of(ctx, vb))
                         continue;
                     if (!_cse_same(sp, alias, ctx->n_vars, defs[a].e, defs[b].e, 0))
                         continue;
@@ -6319,6 +6437,7 @@ typedef struct {
                                     * (1: outside the supported set, 2: at all);
                                     * 3: _wide_split_scan (clears cand[id]) */
     uint8_t         *cand;         /* wide == 3: cand[id], id < hi: may split */
+    const uint32_t  *wid;          /* wide == 3: declared widths (DvsCatScan) */
     int              in_source;    /* walking a SourceSpec's ids */
 } KnownWalk;
 
@@ -6456,7 +6575,13 @@ static void _kw_problem(KnownWalk *w, dvs_problem_t *sp) {
         const ConstraintSpec *cs = (const ConstraintSpec *)dvs_pool_ptr(&sp->pool, c);
         uint32_t wv, wy; dvs_binop_t wop; uint64_t kw[2];
         uint32_t sid[3]; uint64_t ak[3][2]; int sub;
-        if (!(w->wide == 1 && (_wide_cmp_match(w->ctx, sp, cs->root, &wv, &wop, kw)
+        /* `v == concat(...)` of a split (scanning: splittable) v names only
+         * narrow leaves; _compile_constraint lowers it per limb. */
+        DvsCatScan cat = { .ctx = w->ctx, .wid = w->wid, .cand = w->cand, .n = w->hi };
+        int is_cat = (w->wide == 1 || w->wide == 3)
+            && _split_cat_match(&cat, sp, cs->root, &wv) != 0;
+        if (!is_cat
+                && !(w->wide == 1 && (_wide_cmp_match(w->ctx, sp, cs->root, &wv, &wop, kw)
                                || _wide_vv_match(w->ctx, sp, cs->root, &wv, &wy, &wop)
                                || _wide_arith_match(w->ctx, sp, cs->root, sid, ak, &sub))))
             _kw_root(w, cs->root);
@@ -6516,7 +6641,28 @@ static int _wide_split_scan(const dvs_ctx_t *ctx, dvs_problem_t *sp, uint8_t *ca
     KnownWalk w;
     memset(&w, 0, sizeof w);
     w.ctx = ctx; w.sp = sp; w.wide = 3; w.cand = cand; w.hi = n;
-    _kw_problem(&w, sp);
+    uint32_t *wid = (uint32_t *)DVS_ALLOC(ctx->alloc, (size_t)n * sizeof *wid);
+    if (!wid) return -1;
+    memset(wid, 0, (size_t)n * sizeof *wid);
+    for (dvs_expr_t r = sp->vars_head; r != EXPR_NULL; ) {
+        const VarSpec *vs = (const VarSpec *)dvs_pool_ptr(&sp->pool, r);
+        if (vs->var_id < n)
+            wid[vs->var_id] = (vs->width & 0x7fffffffu) | (vs->is_signed ? 0x80000000u : 0);
+        r = vs->next;
+    }
+    w.wid = wid;
+    /* A concat root accepted with a splittable leaf is void once a later
+     * use clears that leaf: walk again until nothing changes. */
+    for (uint32_t before = 0, after = 1; before != after && !w.oom; ) {
+        before = 0;
+        for (uint32_t i = 0; i < n; i++) before += cand[i];
+        if (w.seen) memset(w.seen, 0, (size_t)w.seen_cap * sizeof *w.seen);
+        w.n_seen = 0; w.n_st = 0;
+        _kw_problem(&w, sp);
+        after = 0;
+        for (uint32_t i = 0; i < n; i++) after += cand[i];
+    }
+    DVS_RELEASE(ctx->alloc, wid, (size_t)n * sizeof *wid);
     if (w.seen) DVS_RELEASE(ctx->alloc, w.seen, (size_t)w.seen_cap * sizeof *w.seen);
     if (w.st)   DVS_RELEASE(ctx->alloc, w.st,   (size_t)w.st_cap * sizeof *w.st);
     return w.oom ? -1 : 0;
