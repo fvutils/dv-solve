@@ -8,6 +8,7 @@
 
 #include "smt2/smt2_eval.h"
 #include "dvs_stackinfo.h"
+#include "dvs_bv.h"
 
 #include <stdarg.h>
 #include <stdlib.h>
@@ -188,116 +189,62 @@ static int _has_sort(const Smt2Value *v, const ESort *s) {
 /* Bit-vector arithmetic on limb vectors                               */
 /* ------------------------------------------------------------------ */
 
-static void _mask(Smt2Value *v) {
-    uint32_t r = v->width % 64u;
-    if (r) v->u.limbs[NL(v->width) - 1] &= (~0ull) >> (64u - r);
-}
+/* Thin wrappers over the shared dvs_bv kernels (src/c/dvs_bv.h). Limbs
+ * above `width` are kept zero, the invariant dvs_bv also keeps. */
 
-static int _bit(const Smt2Value *v, uint32_t i) {
-    return (int)((v->u.limbs[i / 64u] >> (i % 64u)) & 1u);
-}
+static void _mask(Smt2Value *v) { dvs_bv_mask(v->u.limbs, v->width); }
 
-static void _set_bit(Smt2Value *v, uint32_t i, int b) {
-    uint64_t m = 1ull << (i % 64u);
-    if (b) v->u.limbs[i / 64u] |= m;
-    else   v->u.limbs[i / 64u] &= ~m;
-}
+static int _bit(const Smt2Value *v, uint32_t i) { return dvs_bv_bit(v->u.limbs, i); }
 
-static int _msb(const Smt2Value *v) { return _bit(v, v->width - 1); }
+static void _set_bit(Smt2Value *v, uint32_t i, int b) { dvs_bv_set_bit(v->u.limbs, i, b); }
 
-static int _is_zero(const Smt2Value *v) {
-    for (uint32_t i = 0; i < NL(v->width); i++) if (v->u.limbs[i]) return 0;
-    return 1;
-}
+static int _msb(const Smt2Value *v) { return dvs_bv_msb(v->u.limbs, v->width); }
+
+static int _is_zero(const Smt2Value *v) { return dvs_bv_is_zero(v->u.limbs, v->width); }
 
 static int _ucmp(const Smt2Value *a, const Smt2Value *b) {
-    for (uint32_t i = NL(a->width); i-- > 0;) {
-        if (a->u.limbs[i] != b->u.limbs[i]) return a->u.limbs[i] < b->u.limbs[i] ? -1 : 1;
-    }
-    return 0;
+    return dvs_bv_ucmp(a->u.limbs, b->u.limbs, a->width);
 }
 
 static int _scmp(const Smt2Value *a, const Smt2Value *b) {
-    int sa = _msb(a), sb = _msb(b);
-    if (sa != sb) return sa ? -1 : 1;
-    return _ucmp(a, b);
+    return dvs_bv_scmp(a->u.limbs, b->u.limbs, a->width);
 }
 
-static Smt2Value *_copy(Smt2Eval *ev, const Smt2Value *a) {
+typedef void (*BvBin)(uint64_t *, const uint64_t *, const uint64_t *, uint32_t);
+
+static Smt2Value *_binop(Smt2Eval *ev, BvBin fn, const Smt2Value *a, const Smt2Value *b) {
     Smt2Value *r = _bv_new(ev, a->width);
     if (!r) return NULL;
-    memcpy(r->u.limbs, a->u.limbs, NL(a->width) * sizeof(uint64_t));
-    r->arb = a->arb;
+    fn(r->u.limbs, a->u.limbs, b->u.limbs, a->width);
+    r->arb = (uint8_t)(a->arb | b->arb);
     return r;
 }
 
 static Smt2Value *_add(Smt2Eval *ev, const Smt2Value *a, const Smt2Value *b) {
-    Smt2Value *r = _bv_new(ev, a->width);
-    if (!r) return NULL;
-    uint64_t c = 0;
-    for (uint32_t i = 0; i < NL(a->width); i++) {
-        uint64_t s = a->u.limbs[i] + c;
-        uint64_t c1 = s < c;
-        s += b->u.limbs[i];
-        c1 += s < b->u.limbs[i];
-        r->u.limbs[i] = s;
-        c = c1;
-    }
-    _mask(r);
-    r->arb = a->arb | b->arb;
-    return r;
+    return _binop(ev, dvs_bv_add, a, b);
+}
+
+static Smt2Value *_sub(Smt2Eval *ev, const Smt2Value *a, const Smt2Value *b) {
+    return _binop(ev, dvs_bv_sub, a, b);
+}
+
+static Smt2Value *_mul(Smt2Eval *ev, const Smt2Value *a, const Smt2Value *b) {
+    return _binop(ev, dvs_bv_mul, a, b);
 }
 
 static Smt2Value *_not(Smt2Eval *ev, const Smt2Value *a) {
     Smt2Value *r = _bv_new(ev, a->width);
     if (!r) return NULL;
-    for (uint32_t i = 0; i < NL(a->width); i++) r->u.limbs[i] = ~a->u.limbs[i];
-    _mask(r);
+    dvs_bv_not(r->u.limbs, a->u.limbs, a->width);
     r->arb = a->arb;
     return r;
 }
 
 static Smt2Value *_neg(Smt2Eval *ev, const Smt2Value *a) {
-    Smt2Value *r = _not(ev, a);
-    if (!r) return NULL;
-    for (uint32_t i = 0; i < NL(a->width); i++) if (++r->u.limbs[i]) break;
-    _mask(r);
-    return r;
-}
-
-static Smt2Value *_sub(Smt2Eval *ev, const Smt2Value *a, const Smt2Value *b) {
-    Smt2Value *nb = _neg(ev, b);
-    return nb ? _add(ev, a, nb) : NULL;
-}
-
-static void _mul64(uint64_t a, uint64_t b, uint64_t *lo, uint64_t *hi) {
-    uint64_t a0 = a & 0xFFFFFFFFu, a1 = a >> 32, b0 = b & 0xFFFFFFFFu, b1 = b >> 32;
-    uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
-    uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFu) + (p10 & 0xFFFFFFFFu);
-    *lo = (mid << 32) | (p00 & 0xFFFFFFFFu);
-    *hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
-}
-
-static Smt2Value *_mul(Smt2Eval *ev, const Smt2Value *a, const Smt2Value *b) {
     Smt2Value *r = _bv_new(ev, a->width);
     if (!r) return NULL;
-    uint32_t n = NL(a->width);
-    for (uint32_t i = 0; i < n; i++) {
-        uint64_t carry = 0;
-        if (!a->u.limbs[i]) continue;
-        for (uint32_t j = 0; i + j < n; j++) {
-            uint64_t lo, hi;
-            _mul64(a->u.limbs[i], b->u.limbs[j], &lo, &hi);
-            uint64_t t = r->u.limbs[i + j] + lo;
-            uint64_t c1 = t < lo;
-            t += carry;
-            c1 += t < carry;
-            r->u.limbs[i + j] = t;
-            carry = hi + c1;   /* fits: the column sum is below 2^128 */
-        }
-    }
-    _mask(r);
-    r->arb = a->arb | b->arb;
+    dvs_bv_neg(r->u.limbs, a->u.limbs, a->width);
+    r->arb = a->arb;
     return r;
 }
 
@@ -308,37 +255,7 @@ static int _udivrem(Smt2Eval *ev, const Smt2Value *a, const Smt2Value *b,
     uint32_t w = a->width;
     Smt2Value *qq = _bv_new(ev, w), *r = _bv_new(ev, w);
     if (!qq || !r) return 0;
-    if (_is_zero(b)) {
-        for (uint32_t i = 0; i < NL(w); i++) qq->u.limbs[i] = ~0ull;
-        _mask(qq);
-        memcpy(r->u.limbs, a->u.limbs, NL(w) * sizeof(uint64_t));
-    } else {
-        uint32_t n = NL(w);
-        for (uint32_t i = w; i-- > 0;) {
-            /* r = (r << 1) | a[i], kept in w+1 bits via the shifted-out bit. */
-            uint64_t out = r->u.limbs[n - 1] >> 63;
-            if (w % 64u) out = (r->u.limbs[n - 1] >> ((w % 64u) - 1)) & 1u;
-            for (uint32_t k = n; k-- > 0;) {
-                r->u.limbs[k] <<= 1;
-                if (k) r->u.limbs[k] |= r->u.limbs[k - 1] >> 63;
-            }
-            r->u.limbs[0] |= (uint64_t)_bit(a, i);
-            _mask(r);
-            if (out || _ucmp(r, b) >= 0) {
-                uint64_t br = 0;
-                for (uint32_t k = 0; k < n; k++) {
-                    uint64_t d = r->u.limbs[k] - b->u.limbs[k];
-                    uint64_t b1 = r->u.limbs[k] < b->u.limbs[k];
-                    uint64_t d2 = d - br;
-                    b1 |= d < br;
-                    r->u.limbs[k] = d2;
-                    br = b1;
-                }
-                _mask(r);
-                _set_bit(qq, i, 1);
-            }
-        }
-    }
+    dvs_bv_udivrem(qq->u.limbs, r->u.limbs, a->u.limbs, b->u.limbs, w);
     qq->arb = r->arb = a->arb | b->arb;
     if (q) *q = qq;
     if (rem) *rem = r;
@@ -347,8 +264,7 @@ static int _udivrem(Smt2Eval *ev, const Smt2Value *a, const Smt2Value *b,
 
 /* The shift amount of `b` for a `w`-bit shift, saturated at w. */
 static uint32_t _shift_amount(const Smt2Value *b, uint32_t w) {
-    for (uint32_t i = 1; i < NL(b->width); i++) if (b->u.limbs[i]) return w;
-    return b->u.limbs[0] >= w ? w : (uint32_t)b->u.limbs[0];
+    return dvs_bv_shamt(b->u.limbs, b->width, w);
 }
 
 /* kind: 0 shl, 1 lshr, 2 ashr. */
@@ -356,18 +272,14 @@ static Smt2Value *_shift(Smt2Eval *ev, const Smt2Value *a, uint32_t s, int kind)
     uint32_t w = a->width;
     Smt2Value *r = _bv_new(ev, w);
     if (!r) return NULL;
-    int fill = kind == 2 ? _msb(a) : 0;
-    for (uint32_t i = 0; i < w; i++) {
-        int bit;
-        if (kind == 0) bit = i >= s ? _bit(a, i - s) : 0;
-        else           bit = (uint64_t)i + s < w ? _bit(a, i + s) : fill;
-        if (bit) _set_bit(r, i, 1);
-    }
+    if (kind == 0)      dvs_bv_shl(r->u.limbs, a->u.limbs, s, w);
+    else if (kind == 1) dvs_bv_lshr(r->u.limbs, a->u.limbs, s, w);
+    else                dvs_bv_ashr(r->u.limbs, a->u.limbs, s, w);
     r->arb = a->arb;
     return r;
 }
 
-/* r[dst_off .. dst_off+n) = a[src_off .. src_off+n). */
+/* r[dst_off .. dst_off+n) |= a[src_off .. src_off+n) (r starts zeroed). */
 static void _copy_bits(Smt2Value *r, uint32_t dst_off, const Smt2Value *a,
                        uint32_t src_off, uint32_t n) {
     for (uint32_t i = 0; i < n; i++)
@@ -377,9 +289,8 @@ static void _copy_bits(Smt2Value *r, uint32_t dst_off, const Smt2Value *a,
 static Smt2Value *_extend(Smt2Eval *ev, const Smt2Value *a, uint32_t w, int sign) {
     Smt2Value *r = _bv_new(ev, w);
     if (!r) return NULL;
-    _copy_bits(r, 0, a, 0, a->width);
-    if (sign && _msb(a))
-        for (uint32_t i = a->width; i < w; i++) _set_bit(r, i, 1);
+    if (sign) dvs_bv_sext(r->u.limbs, w, a->u.limbs, a->width);
+    else      dvs_bv_zext(r->u.limbs, w, a->u.limbs, a->width);
     r->arb = a->arb;
     return r;
 }
@@ -666,6 +577,14 @@ static const ESort *_parse_sort(Smt2Eval *ev, const Sexpr *s, uint32_t depth) {
     return NULL;
 }
 
+static void _mul64(uint64_t a, uint64_t b, uint64_t *lo, uint64_t *hi) {
+    uint64_t a0 = a & 0xFFFFFFFFu, a1 = a >> 32, b0 = b & 0xFFFFFFFFu, b1 = b >> 32;
+    uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;
+    uint64_t mid = (p00 >> 32) + (p01 & 0xFFFFFFFFu) + (p10 & 0xFFFFFFFFu);
+    *lo = (mid << 32) | (p00 & 0xFFFFFFFFu);
+    *hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+}
+
 /* (_ bvN W): N in decimal, reduced mod 2^W. */
 static const Smt2Value *_bv_decimal(Smt2Eval *ev, const Sexpr *sym, uint64_t w) {
     if (w == 0 || w > EVAL_MAX_WIDTH) return _fail(ev, "bit-vector width out of range");
@@ -900,7 +819,7 @@ static const Smt2Value *_indexed(Smt2Eval *ev, const Sexpr *head, const Sexpr *s
         if (i0 < lo || i0 >= w) return _fail(ev, "extract: bad indices");
         r = _bv_new(ev, (uint32_t)(i0 - lo + 1));
         if (!r) return NULL;
-        _copy_bits(r, 0, a, (uint32_t)lo, r->width);
+        dvs_bv_extract(r->u.limbs, a->u.limbs, w, (uint32_t)i0, (uint32_t)lo);
     } else if (head->list.count != 3) {
         return _fail(ev, "unknown indexed operator");
     } else if (sexpr_is_symbol(op, "zero_extend") || sexpr_is_symbol(op, "sign_extend")) {
@@ -1092,14 +1011,8 @@ static const Smt2Value *_op(Smt2Eval *ev, const Sexpr *h, const Smt2Value *const
             if (IS("bvadd")) { acc = _add(ev, acc, a[i]); continue; }
             if (IS("bvsub")) { acc = _sub(ev, acc, a[i]); continue; }
             if (IS("bvmul")) { acc = _mul(ev, acc, a[i]); continue; }
-            Smt2Value *r = _bv_new(ev, w);
-            if (!r) return NULL;
-            for (uint32_t k = 0; k < NL(w); k++) {
-                uint64_t x = acc->u.limbs[k], y = a[i]->u.limbs[k];
-                r->u.limbs[k] = IS("bvand") ? (x & y) : IS("bvor") ? (x | y) : (x ^ y);
-            }
-            r->arb = (uint8_t)(acc->arb | a[i]->arb);
-            acc = r;
+            acc = _binop(ev, IS("bvand") ? dvs_bv_and : IS("bvor") ? dvs_bv_or : dvs_bv_xor,
+                         acc, a[i]);
         }
         return acc;
     }
@@ -1142,20 +1055,9 @@ static const Smt2Value *_op(Smt2Eval *ev, const Sexpr *h, const Smt2Value *const
         if (!_udivrem(ev, x, y, &q, &r)) return NULL;
         return IS("bvudiv") ? q : r;
     }
-    if (IS("bvsdiv") || IS("bvsrem") || IS("bvsmod")) {
-        int sx = _msb(x), sy = _msb(y);
-        const Smt2Value *ax = sx ? _neg(ev, x) : x, *ay = sy ? _neg(ev, y) : y;
-        if (!ax || !ay) return NULL;
-        Smt2Value *q, *r;
-        if (!_udivrem(ev, ax, ay, &q, &r)) return NULL;
-        if (IS("bvsdiv")) return sx != sy ? _neg(ev, q) : q;
-        if (IS("bvsrem")) return sx ? _neg(ev, r) : r;
-        /* bvsmod: the remainder takes the divisor's sign. */
-        if (_is_zero(r) || sx == sy) return sx ? _neg(ev, r) : r;
-        if (!sx) return _add(ev, r, y);
-        Smt2Value *nr = _neg(ev, r);
-        return nr ? _add(ev, nr, y) : NULL;
-    }
+    if (IS("bvsdiv")) return _binop(ev, dvs_bv_sdiv, x, y);
+    if (IS("bvsrem")) return _binop(ev, dvs_bv_srem, x, y);
+    if (IS("bvsmod")) return _binop(ev, dvs_bv_smod, x, y);
     if (IS("bvuaddo")) {
         Smt2Value *s = _add(ev, x, y);
         return s ? _bool(ev, _ucmp(s, x) < 0, arb) : NULL;

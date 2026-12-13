@@ -76,7 +76,7 @@ First milestone:
     0.01435/0.01431 ms (head0) per randomize. This is the bit-blast fallback
     that wide CDCL would replace for this fixture. `tier1/alignedaddr.smt2`
     does not go to the bit-blast engine, so bench_inproc cannot measure it.
-- [ ] 2. `dvs_bv` library + randomized differential tests (Python ints).
+- [x] 2. `dvs_bv` library + randomized differential tests (Python ints).
   - [x] `src/c/dvs_bv.{h,c}`: mpn-style kernels over `uint64_t *` words
     (add/sub/neg/mul, udivrem/sdiv/srem/smod with SMT-LIB total semantics,
     shl/lshr/ashr, and/or/xor/not, ucmp/scmp/eq, extract/concat/zext/sext,
@@ -94,7 +94,29 @@ First milestone:
     division by 0, signed overflow). Pass on both builds, also under
     ASan/UBSan and other seeds (`DVS_BV_DIFF_SEED`). Drivers found via
     `$DVS_BV_DRIVER_DIR`, else `build/`, `build-dev/`; skip if not built.
-  - [ ] SMT2 evaluator switched to `dvs_bv`; micro-benchmark.
+  - [x] SMT2 evaluator switched to `dvs_bv`: `smt2/smt2_eval.c` limb
+    helpers (`_add`/`_sub`/`_mul`/`_udivrem`/`_shift`/`_extend`, compares,
+    bitwise, extract, bvsdiv/srem/smod) are thin wrappers over `dvs_bv`.
+    All 53 ctest tests pass; `dv-solve-smt2` (model check on, so every
+    assertion is evaluated) prints identical output to the baseline on 650
+    SMT2 files (tests/formal/smt2/{wide,tier2,verilator,fw_hdl}, conformance,
+    uniformity corpus).
+  - [x] Micro-benchmark `bench_dvs_bv` / `bench_dvs_bv_noint128`
+    (tests/c/bench_dvs_bv.c), ns/op, old evaluator loops vs `dvs_bv`
+    (int128 build; noint128 in brackets):
+
+    | op | 65 | 128 | 256 | 1024 |
+    |---|---|---|---|---|
+    | add | 1.2 -> 1.0 (1.4) | 1.0 -> 0.9 (1.2) | 1.8 -> 2.2 (1.9) | 6.0 -> 6.2 (6.1) |
+    | mul | 5.5 -> 1.9 (6.3) | 6.7 -> 1.9 (7.7) | 15.6 -> 11.4 (15.3) | 178 -> 93 (166) |
+    | udiv, wide divisor | 153 -> 3.0 (144) | 365 -> 3.0 (292) | 834 -> 840 (831) | 7685 -> 7899 (9056) |
+    | udiv, 1-word divisor | 169 -> 3.0 (146) | 359 -> 3.9 (324) | 1242 -> 11.8 (1196) | 18825 -> 49 (17442) |
+    | shl by 13 | 54 -> 1.3 (2.0) | 80 -> 1.2 (1.8) | 154 -> 3.5 (2.6) | 564 -> 12 (8.9) |
+
+    65..128 bits run as one `unsigned __int128` op (the fast path a 2-word
+    variable gets); above that, add/sub are on par, multi-word-divisor
+    division is still bit-serial (Knuth D would fix it), and the
+    `DVS_NO_INT128` build lacks the short-division path.
 - [ ] 3. Tag prototype + narrow bit-identity check + A/B. Decision point.
 
 

@@ -818,6 +818,13 @@ add_executable(dvs_bv_driver_noint128 tests/c/dvs_bv_driver.c src/c/dvs_bv.c)
 target_compile_definitions(dvs_bv_driver_noint128 PRIVATE DVS_NO_INT128)
 target_include_directories(dvs_bv_driver_noint128 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
 
+# ns/op micro-benchmark of dvs_bv vs the old smt2_eval.c limb loops.
+add_executable(bench_dvs_bv tests/c/bench_dvs_bv.c src/c/dvs_bv.c)
+target_include_directories(bench_dvs_bv PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
+add_executable(bench_dvs_bv_noint128 tests/c/bench_dvs_bv.c src/c/dvs_bv.c)
+target_compile_definitions(bench_dvs_bv_noint128 PRIVATE DVS_NO_INT128)
+target_include_directories(bench_dvs_bv_noint128 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
+
 add_executable(test_prop_exhaustive tests/c/test_prop_exhaustive.c)
 target_link_libraries(test_prop_exhaustive PRIVATE dv_solve)
 target_include_directories(test_prop_exhaustive PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
