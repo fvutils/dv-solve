@@ -242,7 +242,8 @@ Steps:
    fall back to bit-blast for groups/reach); bit-blast EXACT bounds are
    feasible later (`dvs_bbsolver` `sess_push/sess_add/sess_pop`,
    `solve_assuming`, `value_wide`; incremental CaDiCaL only) but need a wide
-   value path through `dvs_bounds_t` and Python. Follow-up, not in this plan.
+   value path through `dvs_bounds_t` and Python. Per-variable fallback done
+   (see Status, 2026-12-13); bit-blast bounds for wide vars still open.
 3. **Image "analysis section".** `verilator_problem_buffer.md:137-160` plans
    an optional versioned section (ignored on version mismatch, never needed
    for correctness, re-derived and compared in debug builds) holding groups,
@@ -423,8 +424,25 @@ Steps:
   added to the `dev` extra and ivpm.yaml. Open questions answered below
   (findings only). Committed in two parts: the u64 compare fix, then the
   analysis work.
-- Next (not in this plan): wide-var fallback so one >64-bit var does not
-  blank the whole result (open question 2).
+- 2026-12-13: wide-var fallback (follow-up to open question 2), Python
+  only. `_split_wide` (analysis.py) links top-level items by the variables
+  and `%N` labels they name; every item linked to a declaration over 64 bits
+  is dropped and its variables tainted, and wide declarations become 1-bit
+  placeholders (ids kept). The CDCL analyses run on that narrowed problem;
+  tainted vars and dropped constraints are `unknown` with `reason: "wide"`,
+  the problem count `unknown`. `_wide_check` runs `BVSatCtx` on the dropped
+  part alone (declarations + dropped items): SAT -> narrow results exact
+  (the parts share no variable); UNSAT -> problem UNSAT, kept constraints
+  canHold/canFail false; undecided (`unique`/`source` in the dropped part,
+  or the engine gives up) -> `_unproven` turns exact into over and drops
+  reachability claims. Explicit `--cross` with a tainted var -> ValueError;
+  `auto` skips them. `reason` added to the schema (var, constraint) and to
+  results_schema.md/README. Tests: `test_wide_vars_split` (7 problems, each
+  checked equal to its narrow part analysed alone, incl. a label-numbering
+  gap, a narrow `unique`, a `dist` on a signed wide var with bounds),
+  `test_wide_part_unsat`, `test_wide_part_unproven`, `test_wide_crosses`;
+  analysis pytest 57/57. No budget on the bit-blast check (kissat runs to
+  the end).
 
 ## Notes
 

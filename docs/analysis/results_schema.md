@@ -70,6 +70,7 @@ level.
 | `knownBits` | `{mask, value}` | optional: bits fixed in every solution (mask bit 1 = known), from propagation; values as above, unsigned |
 | `group` | integer | index into `groups` |
 | `count` | count | optional: number of distinct values the variable takes |
+| `reason` | string | optional, with `unknown`: why. `"wide"`: the variable is over 64 bits, or linked to one (see below) |
 
 `intervals` are only as fine as the segments asked for: a segment is kept
 if *some* value in it is reachable, so a gap narrower than a segment is not
@@ -78,6 +79,20 @@ segments hold a solution, and every dropped segment holds none.
 
 State (non-random) variables are not listed in `vars`; results hold for
 any state value (the union over states), which is sound.
+
+**Variables over 64 bits.** The range analyses take variables up to 64
+bits. A wider variable, and every variable and constraint linked to it
+(through constraints, other items, or shared `%N` nodes, transitively), is
+reported `unknown` with `reason: "wide"`: such variables have no `group`,
+such constraints no `canHold`/`canFail`, and the problem `count` is
+`unknown`. Everything else is analysed as usual. That is exact because the
+two parts share no variable, once a bit-blast check shows the wide part has
+a solution. If that check finds none, the problem is UNSAT (`count` 0, and
+every other constraint `canHold`/`canFail` false). If it cannot decide (the
+wide part has a `unique` or `source`, or the engine gives up), the rest is
+reported as an upper bound: `exact` becomes `over`, and claims that
+something is reachable (`canHold`/`canFail` true, `reachable` cells) are
+dropped.
 
 ## `groups[]`
 
@@ -100,6 +115,7 @@ combines with any solution of another.
 | `canHold` | bool | some solution of the other hard constraints satisfies it |
 | `canFail` | bool | some solution of the other hard constraints violates it; `false` means it is implied (redundant) |
 | `precision` | precision | `exact`, or `unknown` (then `canHold`/`canFail` are absent or individually missing) |
+| `reason` | string | optional, with `unknown`: `"wide"` when the constraint reads a variable over 64 bits, or one linked to it |
 
 "The other hard constraints" means: all hard constraints except this one;
 soft constraints are left out. A hard constraint with `canHold: false`

@@ -46,6 +46,10 @@ Every result is sound and carries a `precision`:
   when a group is too large to enumerate.
 - `unknown`: nothing could be established; ignore that result's values.
 
+Variables over 64 bits, and whatever is linked to them, come out `unknown`
+with `"reason": "wide"`; the rest of the problem is still analysed (see
+"Variables over 64 bits" in [results_schema.md](results_schema.md)).
+
 A value reported unreachable is unreachable. Intervals are only as fine as
 the segments asked for: a segment is kept if any value in it is reachable,
 so a gap narrower than one segment does not show.

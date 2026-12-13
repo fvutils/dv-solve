@@ -20,6 +20,7 @@ import bisect
 import ctypes
 import hashlib
 import json
+import re
 import sys
 from typing import Any, Dict, List, Optional
 
@@ -247,15 +248,9 @@ def _sexpr(text: str) -> list:
     return stack[0][0]
 
 
-def _drop_softs(text: str) -> str:
-    """``text`` without its top-level ``(soft ...)`` items.
-
-    A compiled context keeps soft constraints in its search, so an
-    unsatisfiable soft would make the range and count analyses report UNSAT;
-    the space is that of the hard constraints alone.
-    """
-    out, i, n, depth, start = [], 0, len(text), 0, None
-    last = 0
+def _top_items(text: str) -> List[tuple]:
+    """``(start, end)`` spans of the top-level items of ``(dvs ...)``."""
+    spans, i, n, depth, start = [], 0, len(text), 0, 0
     while i < n:
         ch = text[i]
         if ch in "\"|":
@@ -267,21 +262,202 @@ def _drop_softs(text: str) -> str:
             continue
         if ch == "(":
             depth += 1
-            if depth == 2 and text.startswith("soft", i + 1) \
-                    and text[i + 5:i + 6] in (" ", "\t", "\n", "\r", "("):
+            if depth == 2:
                 start = i
             i += 1
             while i < n and text[i] not in " \t\r\n()":
                 i += 1  # the head, which may be | or ||
             continue
-        elif ch == ")":
-            if depth == 2 and start is not None:
-                out.append(text[last:start])
-                last, start = i + 1, None
+        if ch == ")":
+            if depth == 2:
+                spans.append((start, i + 1))
             depth -= 1
         i += 1
+    return spans
+
+
+def _head(text: str, start: int) -> str:
+    """The head of the item that opens at ``start``."""
+    j = start + 1
+    while j < len(text) and text[j] not in " \t\r\n()":
+        j += 1
+    return text[start + 1:j]
+
+
+def _cut(text: str, drop) -> str:
+    """``text`` without the top-level items whose span ``drop`` selects."""
+    out, last = [], 0
+    for sp in _top_items(text):
+        if drop(sp):
+            out.append(text[last:sp[0]])
+            last = sp[1]
     out.append(text[last:])
     return "".join(out)
+
+
+def _drop_softs(text: str) -> str:
+    """``text`` without its top-level ``(soft ...)`` items.
+
+    A compiled context keeps soft constraints in its search, so an
+    unsatisfiable soft would make the range and count analyses report UNSAT;
+    the space is that of the hard constraints alone.
+    """
+    return _cut(text, lambda sp: _head(text, sp[0]) == "soft")
+
+
+_MAX_NARROW = 64
+_DECL_TYPE = re.compile(r"^(\(\s*(?:var|array)\s+(?:\|(?:\\.|[^|\\])*\||[^\s()|]+)\s+)"
+                        r"[us]\d+")
+_DECL_BOUNDS = re.compile(r"\(bounds\s+[^()]*\)")
+
+
+def _n_cons(items) -> int:
+    """Hard and soft constraints in ``items``, foreach bodies included (the
+    order and nesting _read_problem walks)."""
+    n = 0
+    for it in items:
+        if isinstance(it, list) and it:
+            if it[0] in ("hard", "soft"):
+                n += 1
+            elif it[0] == "foreach":
+                n += _n_cons(it[3:])
+    return n
+
+
+def _split_wide(text: str) -> Optional[Dict[str, Any]]:
+    """The part of the problem the CDCL analyses can take, when a variable
+    or array is wider than 64 bits (None when none is).
+
+    Items (constraints, dists, foreach, ...) are linked by the variables and
+    shared ``%N`` labels they name. Every item linked, directly or through
+    others, to a wide declaration is dropped, and the variables it names are
+    *tainted*; each wide declaration becomes a 1-bit placeholder (ids are
+    kept). What is left reads no tainted variable, so its solutions are
+    exactly those of the untainted variables -- provided the dropped part has
+    a solution at all (``_wide_check``). The two parts share no variable, so
+    the whole problem has a solution exactly when both do.
+
+    Returns ``text`` (the narrowed problem), ``wide_text`` (the declarations
+    and the dropped items), ``tainted`` (names), ``con_dropped`` (per
+    constraint, in _read_problem order) and ``heads`` (the dropped items'
+    heads, foreach bodies included).
+    """
+    spans = _top_items(text)
+    forms = [_sexpr(text[a:b]) for a, b in spans]
+    decls, wide = set(), set()
+    for f in forms:
+        if len(f) > 2 and f[0] in ("var", "array"):
+            decls.add(str(f[1]))
+            t = f[2]
+            if isinstance(t, str) and t[:1] in "us" and t[1:].isdigit() \
+                    and int(t[1:]) > _MAX_NARROW:
+                wide.add(str(f[1]))
+    if not wide:
+        return None
+
+    parent: Dict[str, str] = {}
+
+    def find(k: str) -> str:
+        while parent.setdefault(k, k) != k:
+            parent[k] = parent[parent[k]]
+            k = parent[k]
+        return k
+
+    keys_of = []
+    for f in forms:
+        keys = set()
+        if f and f[0] not in ("var", "array", "flags", "file"):
+            for a in _atoms(f):
+                if a in decls:
+                    keys.add(a)
+                elif a.startswith("%"):
+                    keys.add(a.rstrip("="))
+        keys_of.append(keys)
+        ks = sorted(keys)
+        for k in ks[1:]:
+            parent[find(k)] = find(ks[0])
+    roots = {find(w) for w in wide}
+    drop = [bool(k) and find(min(k)) in roots for k in keys_of]
+    tainted = {d for d in decls if find(d) in roots}
+
+    con_dropped: List[bool] = []
+    heads = set()
+
+    def walk_heads(items):
+        for it in items:
+            if isinstance(it, list) and it:
+                heads.add(str(it[0]))
+                if it[0] == "foreach":
+                    walk_heads(it[3:])
+
+    out, last = [], 0
+    wide_out, wlast = [], 0
+    for (a, b), f, d in zip(spans, forms, drop):
+        con_dropped.extend([d] * _n_cons([f]))
+        if d:
+            walk_heads([f])
+        elif not f or f[0] not in ("var", "array", "flags", "file"):
+            wide_out.append(text[wlast:a])
+            wlast = b
+        if d:
+            out.append(text[last:a])
+            last = b
+        elif len(f) > 2 and f[0] in ("var", "array") and str(f[1]) in wide:
+            item = _DECL_BOUNDS.sub("", _DECL_TYPE.sub(r"\g<1>u1", text[a:b], 1))
+            out.append(text[last:a] + item)
+            last = b
+    out.append(text[last:])
+    wide_out.append(text[wlast:])
+    return {"text": "".join(out), "wide_text": "".join(wide_out), "tainted": tainted,
+            "con_dropped": con_dropped, "heads": heads}
+
+
+def _wide_check(lib, split: Dict[str, Any]) -> str:
+    """``sat``, ``unsat`` or ``unknown``: whether the dropped part of a
+    split (soft constraints aside) has a solution, by the bit-blast engine,
+    which takes wide variables. It does not model ``unique`` or ``source``
+    items, so a part with them is ``unknown``."""
+    if split["heads"] & {"unique", "source"}:
+        return "unknown"
+    from .bvsat import BVSatCtx, BVSAT_SAT, BVSAT_UNSAT
+    b, p, size, meta = _parse_c(lib, split["wide_text"].encode())
+    try:
+        with BVSatCtx(ctypes.c_void_p(p)) as bb:
+            rc = bb.check()
+    except Exception:
+        return "unknown"
+    finally:
+        lib.dvs_text_meta_free(meta)
+        lib.dvs_builder_free_problem(b, p, size)
+        lib.dvs_builder_destroy(b)
+    return {BVSAT_SAT: "sat", BVSAT_UNSAT: "unsat"}.get(rc, "unknown")
+
+
+def _unproven(out_vars, out_groups, out_cons, out_crosses) -> None:
+    """Results of the narrowed problem when the dropped part was not shown
+    satisfiable: the real solutions are those, or none. Exact sets become
+    upper bounds (over); claims that something is reachable are dropped."""
+    def over(d, key):
+        if d.get(key) == "exact":
+            d[key] = "over"
+    for v in out_vars:
+        over(v, "precision")
+        over(v, "intervalsPrecision")
+    for g in out_groups:
+        over(g.get("count", {}), "precision")
+    for c in out_cons:
+        for key in ("canHold", "canFail"):
+            if c.get(key) is True:
+                del c[key]
+                c["precision"] = "unknown"
+    for x in out_crosses:
+        for d in x.get("derived", []):
+            over(d, "precision")
+        for cell in x.get("cells", []):
+            over(cell, "countPrecision")
+            if cell.get("status") == "reachable":
+                cell["status"] = "unknown"
+                cell.pop("witness", None)
 
 
 def _atoms(form) -> set:
@@ -481,7 +657,14 @@ def analyze(text: str, mode: str = "exact", segments: int = 0,
     if segments:
         budget["segments"] = segments
 
+    # A variable over 64 bits: analyse the part not linked to one (see
+    # _split_wide); `pn` is that part, `p` the whole problem.
+    split = _split_wide(text)
+    tainted = split["tainted"] if split else set()
+    work = split["text"] if split else text
+
     b, p, size, meta = _parse_c(lib, text.encode())
+    nb = npn = nsize = None
     ctx = None
     try:
         phash = _canonical_hash(lib, p, size, meta)
@@ -493,15 +676,22 @@ def analyze(text: str, mode: str = "exact", segments: int = 0,
                 id_of[nm.decode()] = vid
         n_decl = m.n_var_names
 
-        hb, hp, hsize, hmeta = _parse_c(lib, _drop_softs(text).encode())
+        pn = p
+        wide = None
+        if split:
+            nb, npn, nsize, nmeta = _parse_c(lib, work.encode())
+            lib.dvs_text_meta_free(nmeta)
+            pn = npn
+            wide = _wide_check(lib, split)
+        hb, hp, hsize, hmeta = _parse_c(lib, _drop_softs(work).encode())
         lib.dvs_text_meta_free(hmeta)
         ctx = lib.dvs_solver_new(None)
         lib.dvs_solver_set_engine(ctx, _ENGINE_CDCL)
         crc = lib.dvs_solver_compile(ctx, hp)
         lib.dvs_builder_free_problem(hb, hp, hsize)
         lib.dvs_builder_destroy(hb)
-        unsat = crc == _COMPILE_UNSAT
-        usable = crc == 0
+        unsat = crc == _COMPILE_UNSAT or wide == "unsat"
+        usable = crc == 0 and not unsat
 
         # Groups (C numbering), then the ones holding a random variable.
         group_of = (ctypes.c_uint32 * max(n_decl, 1))()
@@ -516,6 +706,8 @@ def analyze(text: str, mode: str = "exact", segments: int = 0,
         gmap: Dict[int, int] = {}     # C group -> index in "groups"
         if usable:
             for v in rand_vars:
+                if v["name"] in tainted:
+                    continue
                 g = group_of[id_of[v["name"]]]
                 gmap.setdefault(g, len(gmap))
 
@@ -525,7 +717,10 @@ def analyze(text: str, mode: str = "exact", segments: int = 0,
             vid = id_of[v["name"]]
             ent: Dict[str, Any] = {"name": v["name"], "id": vid,
                                    "width": v["width"], "signed": v["signed"]}
-            if usable:
+            if usable and v["name"] in tainted:
+                ent["precision"] = "unknown"
+                ent["reason"] = "wide"
+            elif usable:
                 raw[vid] = _Bounds()
                 ent.update(_var_bounds(lib, ctx, vid, v["signed"], mode,
                                        segments, opts, raw[vid]))
@@ -537,6 +732,7 @@ def analyze(text: str, mode: str = "exact", segments: int = 0,
         # Constraints: ids, and reachability for the top-level ones.
         out_cons, cons_ids = [], []
         k_hard = k_soft = 0
+        con_dropped = split["con_dropped"] if split else [False] * len(info["cons"])
         for k, c in enumerate(info["cons"]):
             cid = "c%d" % c["cid"] if c["cid"] else "#%d" % k
             cons_ids.append(cid)
@@ -546,13 +742,20 @@ def analyze(text: str, mode: str = "exact", segments: int = 0,
                     ent[key] = c[key]
             if c["nested"]:
                 ent["precision"] = "unknown"
+            elif con_dropped[k]:
+                ent["precision"] = "unknown"
+                ent["reason"] = "wide"
+            elif wide == "unsat":
+                # The other hard constraints include the dropped part, which
+                # has no solution: c can neither hold nor fail with them.
+                ent.update({"canHold": False, "canFail": False, "precision": "exact"})
             else:
                 kk = k_soft if c["soft"] else k_hard
                 if c["soft"]:
                     k_soft += 1
                 else:
                     k_hard += 1
-                ent.update(_reach(lib, p, c["soft"], kk, opts) if constraints
+                ent.update(_reach(lib, pn, c["soft"], kk, opts) if constraints
                            else {"precision": "unknown"})
             out_cons.append(ent)
 
@@ -570,17 +773,22 @@ def analyze(text: str, mode: str = "exact", segments: int = 0,
                     break
         out_crosses = []
         if crosses and usable and not unsat:
-            pairs = (_linked_pairs(info, id_of, group_of, rand_vars)
+            pairs = (_linked_pairs(info, id_of, group_of,
+                                   [v for v in rand_vars if v["name"] not in tainted])
                      if crosses == "auto" else [tuple(c) for c in crosses])
             for xn, yn in pairs:
                 if xn not in id_of or yn not in id_of:
                     raise ValueError("crosses: unknown variable in %s,%s" % (xn, yn))
+                for vn in (xn, yn):
+                    if vn in tainted:
+                        raise ValueError("crosses: %s is over 64 bits or linked to "
+                                         "a variable that is" % vn)
                 out_crosses.append(_cross(lib, ctx, info, id_of, raw, xn, yn, opts))
             _cell_counts(lib, ctx, info, id_of, group_of, n_decl, out_crosses,
                          enum_limit, opts)
             if out_crosses and samples > 0:
                 budget["samples"] = samples
-                _cell_hits(lib, p, info, id_of, out_crosses, samples, opts)
+                _cell_hits(lib, pn, info, id_of, out_crosses, samples, opts)
         counts = (_Count * max(len(gmap), 1))()
         for cg, gi in gmap.items():
             if lib.dvs_analysis_count(ctx, group_of, max(n_decl, 1), cg,
@@ -590,15 +798,26 @@ def analyze(text: str, mode: str = "exact", segments: int = 0,
             out_groups[gi]["count"] = _count_dict(counts[gi])
         if unsat:
             total = {"value": 0, "precision": "exact"}
+        elif usable and any(v["name"] in tainted for v in rand_vars):
+            total = {"precision": "unknown"}
         elif usable:
             prod = _Count()
             lib.dvs_analysis_count_product(counts, len(gmap), ctypes.byref(prod))
             total = _count_dict(prod)
         else:
             total = {"precision": "unknown"}
+        if wide == "unknown":
+            # Also when the narrow part is UNSAT: its canHold/canFail answers
+            # still assume the dropped part has a solution.
+            _unproven(out_vars, out_groups, out_cons, out_crosses)
+            if usable and total.get("precision") == "exact":
+                total["precision"] = "over"
     finally:
         if ctx:
             lib.dvs_solver_free(ctx)
+        if npn:
+            lib.dvs_builder_free_problem(nb, npn, nsize)
+            lib.dvs_builder_destroy(nb)
         lib.dvs_text_meta_free(meta)
         lib.dvs_builder_free_problem(b, p, size)
         lib.dvs_builder_destroy(b)

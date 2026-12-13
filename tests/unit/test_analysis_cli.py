@@ -295,3 +295,118 @@ def test_saved_verilator_examples_are_current(tmp_path, name):
         saved = json.load(f)
     assert _errors(saved) == []
     assert json.loads(out.read_text()) == saved
+
+
+# ------------------------------------------------------------------ #
+# Variables over 64 bits: the part not linked to one is still analysed #
+# ------------------------------------------------------------------ #
+
+def _by_name(doc):
+    return {v["name"]: v for v in doc["vars"]}
+
+
+def _same_var(a, b):
+    keys = ("lo", "hi", "precision", "intervals", "intervalsPrecision")
+    return {k: a.get(k) for k in keys} == {k: b.get(k) for k in keys}
+
+
+# (problem with wide vars, the same problem's narrow part alone, tainted names,
+#  constraint ids dropped)
+_WIDE = [
+    # An unconstrained wide var: nothing else is affected.
+    ("(dvs 1 (var x u4) (var w u80) (hard (< x 5)))",
+     "(dvs 1 (var x u4) (hard (< x 5)))", {"w"}, set()),
+    # y is linked to w and goes with it; x is analysed.
+    ("(dvs 1 (var x u4) (var y u4) (var w u80) (hard (< x 5)) (hard (< y 9))"
+     " (hard (== (zext 80 y) w)))",
+     "(dvs 1 (var x u4) (hard (< x 5)))", {"y", "w"}, {"#1", "#2"}),
+    # A shared label links #2 to #0 (and so y to w); x's #1 sits between.
+    ("(dvs 1 (var x u4) (var y u4) (var w u80) (hard (< %0=(zext 80 y) w))"
+     " (hard (< x 5)) (hard (> %0 80'h2)))",
+     "(dvs 1 (var x u4) (hard (< x 5)))", {"y", "w"}, {"#0", "#2"}),
+    # Label %1 is kept after the dropped %0 (numbering gap in the narrow part).
+    ("(dvs 1 (var x u4) (var y u4) (var w u80) (hard (< %0=(zext 80 y) w))"
+     " (hard (> %0 80'h2)) (hard (< %1=x 5)) (hard (!= %1 2)))",
+     "(dvs 1 (var x u4) (hard (< %0=x 5)) (hard (!= %0 2)))", {"y", "w"}, {"#0", "#1"}),
+    # Softs: x's are kept (and do not narrow), w's is dropped.
+    ("(dvs 1 (var x u4) (var w u80) (hard (< x 5)) (soft (> x 2)) (soft (== w 80'h1)))",
+     "(dvs 1 (var x u4) (hard (< x 5)) (soft (> x 2)))", {"w"}, {"#2"}),
+    # A unique in the narrow part (the bit-blast check never sees it), a
+    # dist on the wide var, a signed wide var with (bounds).
+    ("(dvs 1 (var x u4) (var y u4) (var w s70 (bounds -5 5)) (hard (< x 5))"
+     " (hard (< y 5)) (unique x y) (dist w (:= 1 1) (:= 2 3)))",
+     "(dvs 1 (var x u4) (var y u4) (hard (< x 5)) (hard (< y 5)) (unique x y))",
+     {"w"}, set()),
+    # A chain of narrow vars through a third var reaching the wide one.
+    ("(dvs 1 (var a u4) (var b u4) (var c u4) (var w u128) (hard (< a b))"
+     " (hard (< b c)) (hard (== (zext 128 c) w)) (hard (< c 9)))",
+     None, {"a", "b", "c", "w"}, {"#0", "#1", "#2", "#3"}),
+]
+
+
+@pytest.mark.parametrize("text, narrow, tainted, dropped", _WIDE)
+def test_wide_vars_split(text, narrow, tainted, dropped):
+    doc = analysis.analyze(text, segments=16)
+    assert _errors(doc) == []
+    vs = _by_name(doc)
+    for n in tainted:
+        assert vs[n]["precision"] == "unknown" and vs[n]["reason"] == "wide"
+        assert "group" not in vs[n] and "lo" not in vs[n]
+    cons = {c["id"]: c for c in doc["constraints"]}
+    for cid in dropped:
+        assert cons[cid] == {"id": cid, "soft": cons[cid]["soft"],
+                             "precision": "unknown", "reason": "wide"}
+    assert doc["count"] == {"precision": "unknown"}   # w is random: no total
+    if narrow is None:
+        assert doc["groups"] == []
+        return
+    # The rest is exactly what the narrow part alone gives.
+    ref = analysis.analyze(narrow, segments=16)
+    rv = _by_name(ref)
+    for n, v in vs.items():
+        if n not in tainted:
+            assert _same_var(v, rv[n]), n
+    assert [g["count"] for g in doc["groups"]] == [g["count"] for g in ref["groups"]]
+    assert [g["vars"] for g in doc["groups"]] == [g["vars"] for g in ref["groups"]]
+    kept = [c for c in doc["constraints"] if c["id"] not in dropped]
+    assert [(c.get("canHold"), c.get("canFail"), c["precision"]) for c in kept] == \
+        [(c.get("canHold"), c.get("canFail"), c["precision"]) for c in ref["constraints"]]
+
+
+def test_wide_part_unsat():
+    # w has no value: the whole problem has none, whatever x does.
+    doc = analysis.analyze("(dvs 1 (var x u4) (var w u80) (hard (< x 5))"
+                           " (hard (> w 80'h5)) (hard (< w 80'h3)))")
+    assert _errors(doc) == []
+    assert doc["count"] == {"value": 0, "precision": "exact"}
+    c0 = doc["constraints"][0]
+    assert (c0["canHold"], c0["canFail"], c0["precision"]) == (False, False, "exact")
+
+
+def test_wide_part_unproven():
+    # The bit-blast check cannot decide a part with a unique: the narrow
+    # results become upper bounds and no reachability claim is made.
+    doc = analysis.analyze("(dvs 1 (var x u4) (var w u80) (var v u80) (hard (< x 5))"
+                           " (unique w v))")
+    assert _errors(doc) == []
+    x = _by_name(doc)["x"]
+    assert (x["lo"], x["hi"], x["precision"]) == (0, 4, "over")
+    assert doc["groups"][0]["count"]["precision"] == "over"
+    c0 = doc["constraints"][0]
+    assert "canHold" not in c0 and "canFail" not in c0 and c0["precision"] == "unknown"
+
+
+def test_wide_crosses():
+    text = ("(dvs 1 (var x u4) (var y u4) (var z u4) (var w u80) (hard (< x y))"
+            " (hard (< (+ z y) 12)) (hard (== (zext 80 z) w)))")
+    with pytest.raises(ValueError, match="64 bits"):
+        analysis.analyze(text, crosses=[("x", "z")])
+    # auto leaves out pairs with a tainted var; x, y are all tainted here too
+    doc = analysis.analyze(text, crosses="auto")
+    assert "crosses" not in doc
+    text2 = ("(dvs 1 (var x u4) (var y u4) (var w u80) (hard (< x y))"
+             " (hard (== w 80'h1)))")
+    doc = analysis.analyze(text2, crosses="auto")
+    assert _errors(doc) == []
+    assert [c["vars"] for c in doc["crosses"]] == [["x", "y"]]
+    assert all(c["status"] != "unknown" for c in doc["crosses"][0]["cells"])

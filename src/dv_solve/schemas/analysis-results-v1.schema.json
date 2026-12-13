@@ -228,6 +228,10 @@
         },
         "count": {
           "$ref": "#/$defs/count"
+        },
+        "reason": {
+          "type": "string",
+          "description": "With precision unknown: why. \"wide\": over 64 bits, or linked to a variable that is."
         }
       }
     },
@@ -284,6 +288,10 @@
         },
         "precision": {
           "$ref": "#/$defs/precision"
+        },
+        "reason": {
+          "type": "string",
+          "description": "With precision unknown: why. \"wide\": reads a variable over 64 bits, or one linked to it."
         }
       }
     },
