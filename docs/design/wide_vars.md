@@ -183,6 +183,14 @@ First milestone:
     honoured on the wide path yet. dv-solve-smt2 output identical to base
     on 222 files (31 with 65..128-bit decls). Python test:
     test_variable.py `test_wide_100bit_value_read_back`.
+  - 4.4a compare with a constant: a top-level constraint `x OP K` with x a
+    tier-2 var and OP one of == < <= > >= (either side; K plain or wide,
+    through width/sign-preserving SV casts; signed iff both signed) narrows
+    x's WideBoundsN at compile (`_wide_cmp_match`, `_compile_wide_var_const`
+    in dvs_compile.c); `_wide_gate` lets those roots through. != and compares
+    nested under AND/OR/NOT/inside still refuse. A trap (abort on tier-2 in
+    `var_lo64/hi64`) over test_wide_gate and the Python test found no stray
+    64-bit read. Python test: `test_wide_100bit_compare_with_constant`.
 
 
 Goal: CDCL handles variables of any width natively, instead of rejecting

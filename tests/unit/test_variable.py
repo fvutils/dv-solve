@@ -430,3 +430,34 @@ class TestVariable:
             lib.dvs_solver_destroy(ctx)
             lib.dvs_block_alloc_destroy(ba)
         assert len(top_seen) > 3, top_seen   # the top word is randomized too
+
+    def test_wide_100bit_compare_with_constant(self):
+        """A 100-bit variable limited by `x > 2**70 && x < 2**70 + 10` (two
+        constraints, wide constants) is solved by CDCL inside that window."""
+        from dv_solve.builder import SolveProblemBuilder
+        from dv_solve.ctx import SolveCtx, SOLVE_OK
+        from dv_solve.problem import BIN_GT, BIN_LT
+        c = ctypes
+        bld = SolveProblemBuilder()
+        try:
+            bld.add_var(0, 100, False, 0, 2**63 - 1)
+            x = bld.expr_var(0)
+            bld.add_constraint(bld.expr_binary(BIN_GT, x, bld.expr_const_wide(2**70, 100)))
+            bld.add_constraint(bld.expr_binary(BIN_LT, x, bld.expr_const_wide(2**70 + 10, 100)))
+            buf, _sz = bld.finalize()
+        finally:
+            bld.destroy()
+        ctx = SolveCtx(buf, engine="cdcl")
+        lib = ctx._lib
+        lib.dvs_solver_get_value_wide.restype = c.c_int
+        lib.dvs_solver_get_value_wide.argtypes = [c.c_void_p, c.c_uint32,
+                                                  c.POINTER(c.c_uint64), c.c_uint32]
+        seen = set()
+        for seed in range(1, 31):
+            assert ctx.solve(seed=seed) == SOLVE_OK
+            limbs = (c.c_uint64 * 2)()
+            assert lib.dvs_solver_get_value_wide(ctx._ctx, 0, limbs, 2) == 0
+            val = limbs[0] | (limbs[1] << 64)
+            assert 2**70 < val < 2**70 + 10, hex(val)
+            seen.add(val)
+        assert len(seen) > 3, seen
