@@ -152,6 +152,14 @@ static int _vis_arith(dvs_binop_t op) {
 }
 
 /* Self-determined type of a node. */
+/* A wide var split into 64-bit limb vars (item B2): its slot holds limb 0 at
+ * width 64, so the declared width and value come from the split table. */
+static const DvsWideSplit *_split_of(const dvs_ctx_t *ctx, uint32_t id) {
+    for (uint32_t i = 0; i < ctx->n_wide_split; i++)
+        if (ctx->wide_split[i].var == id) return &ctx->wide_split[i];
+    return NULL;
+}
+
 static VTy _vtype(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
                   int *skip) {
     VTy t = { 1, 0 };
@@ -161,8 +169,9 @@ static VTy _vtype(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
     case EXPR_VAR: {
         ExprVar *ev = (ExprVar *)dvs_pool_ptr(&sp->pool, ref);
         if (ev->var_id >= ctx->n_vars) { *skip = 1; return t; }
-        t.w = ctx->vars[ev->var_id].width;
-        t.s = (ctx->vars[ev->var_id].flags & VAR_SIGNED) ? 1 : 0;
+        const DvsWideSplit *ws = _split_of(ctx, ev->var_id);
+        t.w = ws ? ws->width : ctx->vars[ev->var_id].width;
+        t.s = (!ws && (ctx->vars[ev->var_id].flags & VAR_SIGNED)) ? 1 : 0;
         break;
     }
     case EXPR_CONST: {
@@ -375,6 +384,19 @@ static VI _ev(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
     case EXPR_VAR: {
         ExprVar *ev = (ExprVar *)dvs_pool_ptr(&sp->pool, ref);
         if (ev->var_id >= ctx->n_vars) { *skip = 1; return 0; }
+        const DvsWideSplit *ws = _split_of(ctx, ev->var_id);
+        if (ws) {
+            /* Unsigned; read from the limbs, as get-value does. */
+            if (ws->width > V_MAXW || ws->n_limbs > 2) { *skip = 1; return 0; }
+            uint64_t lw[2] = { 0, 0 };
+            if (dvs_solver_get_value_wide(ctx, ev->var_id, lw, ws->n_limbs) != 0) {
+                *skip = 1; return 0;
+            }
+            VU u = 0;
+            for (uint32_t i = ws->n_limbs; i-- > 0; )
+                u = ((u << 32) << 32) | lw[i];
+            return _wrap((VU)_wrap(u, ws->width, 0), W, S);
+        }
         const Variable *dv = &ctx->vars[ev->var_id];
         if (dv->width > 64) { *skip = 1; return 0; }
         uint8_t vs = (dv->flags & VAR_SIGNED) ? 1 : 0;

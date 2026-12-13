@@ -101,11 +101,20 @@ static void _solve_many(uint16_t w, int sgn, int shape) {
         dvs_result_t r = dvs_solver_solve(ctx, &o);
         CHECK(r == DVS_SOLVE_OK);
         if (r != DVS_SOLVE_OK) { dvs_solver_reset(ctx); continue; }
-        const uint64_t *lo = var_lo_wide_mut(ctx, v0), *hi = var_hi_wide_mut(ctx, v0);
-        CHECK(lo[0] == hi[0] && lo[1] == hi[1]);
+        /* Values through the API: split vars (item B2) keep no tier-2
+         * bounds; unsplit ones must be fixed. */
+        uint64_t lo[2] = {0, 0}, l1[2] = {0, 0};
+        CHECK(dvs_solver_get_value_wide(ctx, 0, lo, 2) == 0);
+        CHECK(dvs_solver_get_value_wide(ctx, 1, l1, 2) == 0);
+        if (VAR_IS_TIER2(v0->flags)) {
+            const uint64_t *wl = var_lo_wide_mut(ctx, v0), *wh = var_hi_wide_mut(ctx, v0);
+            CHECK(wl[0] == wh[0] && wl[1] == wh[1] && wl[0] == lo[0] && wl[1] == lo[1]);
+        }
+        if (VAR_IS_TIER2(v1->flags)) {
+            const uint64_t *wl = var_lo_wide_mut(ctx, v1), *wh = var_hi_wide_mut(ctx, v1);
+            CHECK(wl[0] == wh[0] && wl[1] == wh[1]);
+        }
         CHECK((lo[1] & ~topmask) == 0);
-        const uint64_t *l1 = var_lo_wide_mut(ctx, v1), *h1 = var_hi_wide_mut(ctx, v1);
-        CHECK(l1[0] == h1[0] && l1[1] == h1[1]);
         CHECK((l1[1] >> 36) == 0);
         uint64_t g[3] = {9, 9, 9};
         CHECK(dvs_solver_get_value_wide(ctx, 0, g, 3) == 0);
@@ -140,7 +149,8 @@ static void _solve_many(uint16_t w, int sgn, int shape) {
         o.seed = 1;
         o.fair_pick = 1;
         CHECK(dvs_solver_solve(ctx, &o) == DVS_SOLVE_OK);
-        const uint64_t *lo = var_lo_wide_mut(ctx, v0);
+        uint64_t lo[2] = {0, 0};
+        CHECK(dvs_solver_get_value_wide(ctx, 0, lo, 2) == 0);
         CHECK(lo[0] == first[0] && lo[1] == first[1]);
     }
     dvs_solver_free(ctx);
@@ -560,7 +570,23 @@ int main(void) {
 
     dvs_wide_accept = 1;
 
-    /* Unconstrained wide variables compile, as tier-2 with the full range. */
+    /* Unconstrained wide variables are split into 64-bit limb vars by
+     * default (item B2): the slot holds limb 0, unsigned 64-bit. */
+    {
+        dvs_ctx_t *ctx = NULL;
+        CHECK(_compile(128, 0, NARROW_ONLY, &ctx) == DVS_COMPILE_OK);
+        CHECK(ctx->n_wide_split == 2);
+        CHECK(!VAR_IS_TIER2(ctx->vars[0].flags) && ctx->vars[0].width == 64);
+        for (uint32_t i = 0; i < ctx->n_wide_split; i++) {
+            const DvsWideSplit *ws = &ctx->wide_split[i];
+            CHECK(ws->var == 0 ? (ws->width == 128 && ws->n_limbs == 2)
+                               : (ws->var == 1 && ws->width == 100 && ws->n_limbs == 2));
+        }
+        dvs_solver_free(ctx);
+    }
+
+    /* Without the split: tier-2 with the full range. */
+    dvs_wide_split = 0;
     {
         dvs_ctx_t *ctx = NULL;
         CHECK(_compile(128, 0, NARROW_ONLY, &ctx) == DVS_COMPILE_OK);
@@ -586,6 +612,7 @@ int main(void) {
         CHECK(hi[0] == UINT64_MAX && hi[1] == 0);     /* 2^64 - 1 */
         dvs_solver_free(ctx);
     }
+    dvs_wide_split = 1;
 
     /* Unconstrained wide variables solve: fixed, in range, spread out. */
     _solve_many(65, 0, NONE);
@@ -613,8 +640,12 @@ int main(void) {
     CHECK(_try(100, 1, WIDE_EQ_WIDE) == DVS_COMPILE_UNSUPPORTED_WIDTH);
     CHECK(_try(70, 0, WIDE_IN_ITE) == DVS_COMPILE_UNSUPPORTED_WIDTH);
 
-    /* Wider than the int128 tier: refused even unconstrained. */
+    /* Wider than the int128 tier: split into limbs when unconstrained
+     * (item B2), else refused. */
+    CHECK(_try(129, 0, NONE) == DVS_COMPILE_OK);
+    dvs_wide_split = 0;
     CHECK(_try(129, 0, NONE) == DVS_COMPILE_UNSUPPORTED_WIDTH);
+    dvs_wide_split = 1;
 
     /* An incremental add declaring a wide variable: still refused. */
     {
