@@ -2486,6 +2486,25 @@ static uint32_t _cat_leaves(DvsCatScan *cs, dvs_problem_t *sp, dvs_expr_t e, uin
         return wh ? wl + wh : 0;
     }
     uint32_t id, w;
+    if (k == EXPR_EXTEND && cs->n_leaf < DVS_SPLIT_CAT_MAX) {
+        /* zext of a sized <=64-bit constant (the frontend's `#x00..0K` as
+         * zext[64->W] K): one constant leaf of the extended width. */
+        const ExprExtend *x = (const ExprExtend *)dvs_pool_ptr(&sp->pool, e);
+        if (x->sign_extend || x->operand == EXPR_NULL || x->to_bits <= x->from_bits
+                || x->from_bits == 0 || x->from_bits > 64
+                || *(ExprKind *)dvs_pool_ptr(&sp->pool, x->operand) != EXPR_CONST)
+            return 0;
+        const ExprConst *c = (const ExprConst *)dvs_pool_ptr(&sp->pool, x->operand);
+        if (c->width && c->width != x->from_bits) return 0;
+        if (cs->leaf) {
+            cs->leaf[cs->n_leaf] = UINT32_MAX; cs->off[cs->n_leaf] = o;
+            cs->kw[cs->n_leaf] = x->to_bits;
+            cs->kv[cs->n_leaf] = (uint64_t)c->value
+                & (x->from_bits == 64 ? ~(uint64_t)0 : (((uint64_t)1 << x->from_bits) - 1));
+        }
+        cs->n_leaf++;
+        return x->to_bits;
+    }
     if (k == EXPR_CONST && cs->n_leaf < DVS_SPLIT_CAT_MAX) {
         /* A sized constant of at most 64 bits (item B3): the frontend
          * builds a wide literal as a concat of 64-bit constants. */
@@ -2531,10 +2550,11 @@ static uint32_t _split_cat_match(DvsCatScan *cs, dvs_problem_t *sp, dvs_expr_t r
      * concat of one leaf. */
     dvs_expr_t vs = b->lhs, cat = b->rhs;
     ExprKind ck = *(ExprKind *)dvs_pool_ptr(&sp->pool, cat);
-    if (ck != EXPR_CONCAT && ck != EXPR_VAR) { vs = b->rhs; cat = b->lhs; }
+    if (ck != EXPR_CONCAT && ck != EXPR_VAR && ck != EXPR_EXTEND) { vs = b->rhs; cat = b->lhs; }
     ck = *(ExprKind *)dvs_pool_ptr(&sp->pool, cat);
     uint32_t id, w;
-    if ((ck != EXPR_CONCAT && ck != EXPR_VAR) || !_is_var(sp, vs, &id)) return 0;
+    if ((ck != EXPR_CONCAT && ck != EXPR_VAR && ck != EXPR_EXTEND) || !_is_var(sp, vs, &id))
+        return 0;
     if (cs->wid) {
         if (id >= cs->n || !cs->cand[id] || (cs->wid[id] >> 31)) return 0;
         w = cs->wid[id];
@@ -3433,7 +3453,10 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
                         uint32_t seg = 32 - vlo % 32;
                         if (lkw[i] - b < seg) seg = lkw[i] - b;
                         uint32_t vl = vb / 64 ? s->first + vb / 64 - 1 : s->var;
-                        uint64_t val = (lkv[i] >> b) & (((uint64_t)1 << seg) - 1);
+                        /* A zero-extended constant leaf is wider than 64
+                         * bits: zeros above bit 63. */
+                        uint64_t val = b >= 64 ? 0
+                                     : (lkv[i] >> b) & (((uint64_t)1 << seg) - 1);
                         if (!dvs_ctx_room(ctx, 1)) return 0;
                         uint32_t kid = ctx->n_vars;
                         if (_init_aux_tiered(ctx, &ctx->vars[kid], seg, VAR_AUX,

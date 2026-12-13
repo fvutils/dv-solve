@@ -93,8 +93,6 @@ fuzz_w287_sat
 fuzz_w288_unsat
 fuzz_w289_unsat
 fuzz_w298_sat
-s02_not_const_sat
-s02_not_const_unsat
 s03_knob_fixed_sat
 s03_knob_fixed_unsat
 s08_align_sat
