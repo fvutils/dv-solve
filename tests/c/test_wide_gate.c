@@ -187,6 +187,7 @@ static int _cmp_solve(uint16_t w, int sgn, const Cmp *c, int nc, int *n_distinct
         o.seed = (uint64_t)s;
         if (s % 3 == 1) o.fair_pick = 1;
         if (s % 3 == 2) o.canonical = 1;
+        if (s % 2) o.use_lcg = 1;  /* LCG is turned off for wide vars */
         dvs_result_t r = dvs_solver_solve(ctx, &o);
         if (r != DVS_SOLVE_OK) { rc = 1000 + (int)r; break; }
         uint64_t g[2];

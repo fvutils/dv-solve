@@ -191,6 +191,15 @@ First milestone:
     nested under AND/OR/NOT/inside still refuse. A trap (abort on tier-2 in
     `var_lo64/hi64`) over test_wide_gate and the Python test found no stray
     64-bit read. Python test: `test_wide_100bit_compare_with_constant`.
+  - 4.4b/c not equal to a constant: `x != K` on a tier-2 var compiles to a
+    propagator (`_fire_wide_ne_const`, dvs_prop_templates.c) that trims K off
+    whichever end of x's range it sits on (shared `dvs_wide_tighten` in
+    dvs_wide.c). No explanation yet: conflict analysis
+    (`lcg_analyze_conflict`) reads every bound as 64-bit, so a solve with any
+    tier-2 var turns clause learning off (dvs_search.c, after the `has_wide`
+    scan) and backtracks chronologically. Wide-aware learning is outline
+    item 5.4. Trap check rerun with != and `use_lcg=1` (test_wide_gate) and the
+    Python tests: clean. Python test: `test_wide_100bit_not_equal_constant`.
 
 
 Goal: CDCL handles variables of any width natively, instead of rejecting
