@@ -738,7 +738,7 @@ static int _wide_cmp_match(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t r
     if (*(const ExprKind *)n != EXPR_BINARY) return 0;
     const ExprBinary *b = (const ExprBinary *)n;
     dvs_binop_t o = (dvs_binop_t)b->op;
-    if (o != DVS_BIN_EQ && o != DVS_BIN_LT && o != DVS_BIN_LTE
+    if (o != DVS_BIN_EQ && o != DVS_BIN_NEQ && o != DVS_BIN_LT && o != DVS_BIN_LTE
             && o != DVS_BIN_GT && o != DVS_BIN_GTE) return 0;
     int flipped = 0;
     uint32_t id = _wide_var_at(ctx, sp, b->lhs);
@@ -775,6 +775,8 @@ static int _wide_cmp_match(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t r
  * domain is empty (unsat), 0 out of memory (left uncompiled). */
 static int _compile_wide_var_const(dvs_ctx_t *ctx, uint32_t vid, dvs_binop_t op,
                                    const uint64_t *kw) {
+    if (op == DVS_BIN_NEQ)   /* a propagator: K may be inside the range */
+        return prop_add_wide_ne_const(ctx, vid, kw, 0) == EXPR_NULL ? 0 : 1;
     Literal L;
     int strict = (op == DVS_BIN_LT || op == DVS_BIN_GT);
     int lb = (op == DVS_BIN_GT || op == DVS_BIN_GTE || op == DVS_BIN_EQ);

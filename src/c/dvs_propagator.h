@@ -332,6 +332,10 @@ uint32_t prop_add_bounds_eq_64(dvs_ctx_t *ctx, uint32_t x_id, uint32_t y_id, uin
 /* Whether p is a bounds_eq propagator, `x == y`: two names for one value. */
 int prop_is_bounds_eq(const Propagator *p);
 uint32_t prop_add_bounds_ne_64(dvs_ctx_t *ctx, uint32_t x_id, uint32_t y_id, uint8_t priority);
+/* x != K for a tier-2 (65..128-bit) x; k is K's width-bit pattern in two
+ * little-endian words. Steps x's bound past K when it reaches it. */
+uint32_t prop_add_wide_ne_const(dvs_ctx_t *ctx, uint32_t x_id, const uint64_t *k,
+                                uint8_t priority);
 uint32_t prop_add_bounds_add_64(dvs_ctx_t *ctx, uint32_t r_id, uint32_t a_id, uint32_t b_id, uint8_t priority);
 /** Modular BV add with constant: r = (x + c) mod 2^width. width is 1..64. */
 uint32_t prop_add_bvadd_const_64(dvs_ctx_t *ctx, uint32_t r_id, uint32_t x_id,

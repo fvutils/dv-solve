@@ -214,6 +214,7 @@ static int _cmp_solve(uint16_t w, int sgn, const Cmp *c, int nc, int *n_distinct
             case DVS_BIN_LTE: ok = a <= bk; break;
             case DVS_BIN_GT:  ok = a >  bk; break;
             case DVS_BIN_GTE: ok = a >= bk; break;
+            case DVS_BIN_NEQ: ok = a != bk; break;
             default: break;
             }
             if (!ok) {
@@ -275,14 +276,34 @@ static void _cmp_tests(void) {
         CHECK(_cmp_solve(100, 0, e, 2, &nd) != DVS_COMPILE_OK);
     }
     /* refused: a signed var under an unsigned compare; a constant wider than
-     * the var; != (item 4.4b) */
+     * the var */
     {
         Cmp c = { DVS_BIN_LT, K70, 0, 100, 0, 0 };
         CHECK(_cmp_solve(100, 1, &c, 1, &nd) == DVS_COMPILE_UNSUPPORTED_WIDTH);
         Cmp d = { DVS_BIN_LT, K70, 0, 120, 0, 0 };
         CHECK(_cmp_solve(100, 0, &d, 1, &nd) == DVS_COMPILE_UNSUPPORTED_WIDTH);
-        Cmp e = { DVS_BIN_NEQ, K70, 0, 100, 0, 0 };
-        CHECK(_cmp_solve(100, 0, &e, 1, &nd) == DVS_COMPILE_UNSUPPORTED_WIDTH);
+    }
+    /* != (item 4.4b): window [K, K+3] minus K, K+1, K+3 leaves K+2; minus
+     * the ends (either side of the compare) leaves K+1, K+2; a lone != is
+     * random; x == K and x != K is unsat; signed window across zero */
+    {
+        Cmp a[5] = { { DVS_BIN_GTE, K70, 0, 100, 0, 0 },
+                     { DVS_BIN_LTE, K70 + 3, 0, 100, 0, 0 },
+                     { DVS_BIN_NEQ, K70, 0, 100, 0, 0 },
+                     { DVS_BIN_NEQ, K70 + 1, 0, 100, 0, 1 },
+                     { DVS_BIN_NEQ, K70 + 3, 0, 100, 0, 0 } };
+        CHECK(_cmp_solve(100, 0, a, 5, &nd) == DVS_COMPILE_OK && nd == 1);
+        CHECK(_cmp_solve(100, 0, a, 3, &nd) == DVS_COMPILE_OK && nd == 3);
+        Cmp b[4] = { a[0], a[1], a[2], a[4] };
+        CHECK(_cmp_solve(100, 0, b, 4, &nd) == DVS_COMPILE_OK && nd == 2);
+        CHECK(_cmp_solve(128, 0, &a[2], 1, &nd) == DVS_COMPILE_OK && nd > 50);
+        Cmp e[2] = { { DVS_BIN_EQ, K70, 0, 100, 0, 0 }, a[2] };
+        CHECK(_cmp_solve(100, 0, e, 2, &nd) != DVS_COMPILE_OK);
+        Cmp s[4] = { { DVS_BIN_GTE, 0, -1, 0, 1, 0 },
+                     { DVS_BIN_LTE, 0, 1, 0, 1, 0 },
+                     { DVS_BIN_NEQ, 0, -1, 0, 1, 0 },
+                     { DVS_BIN_NEQ, 0, 0, 0, 1, 1 } };
+        CHECK(_cmp_solve(70, 1, s, 4, &nd) == DVS_COMPILE_OK && nd == 1);
     }
 }
 #else

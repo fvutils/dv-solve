@@ -420,6 +420,11 @@ int64_t dvs_wide_save(dvs_ctx_t *ctx, const Variable *v, int is_lb);
  * to the literal's (strict => +/-1), trail it, wake watchers and notify the
  * clause DB. PROP_CONFLICT when the domain empties. dvs_wide.c. */
 PropResult clause_tighten_wide(dvs_ctx_t *ctx, Literal lit);
+/* Set tier-2 `var_id`'s lower (is_lb) or upper bound to `val` (a tightening
+ * the caller has checked), trail it under ctx->current_prop_ref, wake its
+ * watchers and notify the clause DB. PROP_CONFLICT when the domain empties. */
+PropResult dvs_wide_tighten(dvs_ctx_t *ctx, uint32_t var_id, int is_lb,
+                            const uint64_t *val);
 /* Make the wide literal `var_id >= words` (is_lb) or `<= words`, strict
  * (> / <) when `strict`; the words are copied into ctx->wlit. 0, or -1 when
  * out of memory. */

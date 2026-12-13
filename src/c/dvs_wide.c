@@ -162,17 +162,23 @@ PropResult clause_tighten_wide(dvs_ctx_t *ctx, Literal lit) {
         if (lit.is_lb ? !var_wide_lt(v, b, nb) : !var_wide_lt(v, nb, b))
             return PROP_CONFLICT;
     }
-    int rc = lit.is_lb ? trail_record_lb_wide(ctx, lit.var_id, nb)
-                       : trail_record_ub_wide(ctx, lit.var_id, nb);
+    return dvs_wide_tighten(ctx, lit.var_id, lit.is_lb, nb);
+}
+
+PropResult dvs_wide_tighten(dvs_ctx_t *ctx, uint32_t var_id, int is_lb,
+                            const uint64_t *val) {
+    const Variable *v = &ctx->vars[var_id];
+    int rc = is_lb ? trail_record_lb_wide(ctx, var_id, val)
+                   : trail_record_ub_wide(ctx, var_id, val);
     if (rc != 0) return PROP_CONFLICT;
     if (var_wide_lt(v, var_hi_wide(ctx, v), var_lo_wide(ctx, v)))
         return PROP_CONFLICT;
-    if (ctx->watcher_heads) ctx_wake_var(ctx, lit.var_id);
+    if (ctx->watcher_heads) ctx_wake_var(ctx, var_id);
     if (!ctx->lcg) return PROP_OK;
     LCGCtx *lcg = (LCGCtx *)ctx->lcg;
     if (!lcg->enabled) return PROP_OK;
-    return lit.is_lb ? clause_notify_lb(&lcg->clause_db, ctx, lit.var_id, 0)
-                     : clause_notify_ub(&lcg->clause_db, ctx, lit.var_id, 0);
+    return is_lb ? clause_notify_lb(&lcg->clause_db, ctx, var_id, 0)
+                 : clause_notify_ub(&lcg->clause_db, ctx, var_id, 0);
 }
 
 /* Is the clause (A \/ B) a tautology, A = x >= a (x > a), B = x <= b

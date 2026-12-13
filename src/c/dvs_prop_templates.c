@@ -10,6 +10,7 @@
 #include "dvs_i128.h"
 #include "dvs_linprobe.h"
 #include "dvs_diffcycle.h"
+#include "dvs_wide.h"
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                             */
@@ -1392,6 +1393,43 @@ static PropResult _fire_bounds_ne_64(Propagator *self, dvs_ctx_t *ctx) {
 uint32_t prop_add_bounds_ne_64(dvs_ctx_t *ctx, uint32_t x_id, uint32_t y_id, uint8_t priority) {
     uint32_t ids[2] = { x_id, y_id };
     return _alloc_prop(ctx, _fire_bounds_ne_64, priority, 2, ids, sizeof(BoundsNE_64_t));
+}
+
+/* ------------------------------------------------------------------ */
+/* WideNeConst:  x != K, x a tier-2 (65..128-bit) variable             */
+/*   ws.var_ids[0] = x; k = K's width-bit pattern, 2 words             */
+/* ------------------------------------------------------------------ */
+typedef struct { Propagator hdr; PropWatchSect ws; uint64_t k[2]; } WideNeConst_t;
+
+static PropResult _fire_wide_ne_const(Propagator *self, dvs_ctx_t *ctx) {
+    WideNeConst_t *p = (WideNeConst_t *)self;
+    uint32_t xid = p->ws.var_ids[0];
+    const Variable *v = &ctx->vars[xid];
+    const uint64_t *lo = var_lo_wide(ctx, v), *hi = var_hi_wide(ctx, v);
+    int at_lo = lo[0] == p->k[0] && lo[1] == p->k[1];
+    int at_hi = hi[0] == p->k[0] && hi[1] == p->k[1];
+    if (at_lo && at_hi) return PROP_CONFLICT;
+    if (!at_lo && !at_hi) return PROP_OK;
+    /* K is one end and the other end lies beyond it, so the step cannot
+     * wrap; on the width-bit pattern +/-1 is the same for either sign. */
+    uint64_t nb[2] = { p->k[0], p->k[1] };
+    if (at_lo) { nb[0]++; if (nb[0] == 0) nb[1]++; }
+    else       { if (nb[0] == 0) nb[1]--; nb[0]--; }
+    nb[1] &= (v->width >= 128) ? ~(uint64_t)0
+                               : ((uint64_t)1 << (v->width - 64)) - 1;
+    return dvs_wide_tighten(ctx, xid, at_lo, nb);
+}
+
+uint32_t prop_add_wide_ne_const(dvs_ctx_t *ctx, uint32_t x_id, const uint64_t *k,
+                                uint8_t priority) {
+    uint32_t ids[1] = { x_id };
+    uint32_t ref = _alloc_prop(ctx, _fire_wide_ne_const, priority, 1, ids,
+                               sizeof(WideNeConst_t));
+    if (ref == EXPR_NULL) return EXPR_NULL;
+    WideNeConst_t *p = (WideNeConst_t *)dvs_spool_ptr(&ctx->pool, ref);
+    p->k[0] = k[0];
+    p->k[1] = k[1];
+    return ref;
 }
 
 static PropResult _fire_bounds_add_64(Propagator *self, dvs_ctx_t *ctx) {
@@ -5488,6 +5526,7 @@ const char *prop_fire_name(PropResult (*fire)(Propagator *, dvs_ctx_t *)) {
     FN_NAME(_fire_bounds_lt_64);
     FN_NAME(_fire_bounds_eq_64);
     FN_NAME(_fire_bounds_ne_64);
+    FN_NAME(_fire_wide_ne_const);
     FN_NAME(_fire_bounds_add_64);
     FN_NAME(_fire_bounds_mul_64);
     FN_NAME(_fire_bounds_div_64);
