@@ -225,8 +225,7 @@ void trail_backtrack(dvs_ctx_t *ctx, uint32_t target_level) {
     /* Walk the trail backward and undo each change */
     while (e != stop) {
         Variable *v = &ctx->vars[e->var_id];
-        if (cdb && (e->kind == TRAIL_LB || e->kind == TRAIL_UB) &&
-            e->value_size != TRAIL_VALUE_WIDE)   /* wide lits: item 3.1b */
+        if (cdb && (e->kind == TRAIL_LB || e->kind == TRAIL_UB))
             clause_db_unbound(cdb, v, e->var_id, e->kind == TRAIL_LB, e->old_value);
 
         switch ((TrailKind)e->kind) {

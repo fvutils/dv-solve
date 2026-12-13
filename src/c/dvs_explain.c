@@ -43,7 +43,7 @@ static Literal _mk_lb(uint32_t var_id, int64_t bound) {
     Literal l;
     l.var_id = var_id;
     l.is_lb = 1;
-    l._pad[0] = l._pad[1] = l._pad[2] = 0;
+    l._pad[0] = l._pad[1] = l.lflags = 0;
     l.bound = bound;
     return l;
 }
@@ -52,7 +52,7 @@ static Literal _mk_ub(uint32_t var_id, int64_t bound) {
     Literal l;
     l.var_id = var_id;
     l.is_lb = 0;
-    l._pad[0] = l._pad[1] = l._pad[2] = 0;
+    l._pad[0] = l._pad[1] = l.lflags = 0;
     l.bound = bound;
     return l;
 }

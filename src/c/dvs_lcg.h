@@ -32,6 +32,14 @@ extern "C" {
 #endif
 
 typedef struct dvs_ctx_s dvs_ctx_t;
+
+#ifndef DVS_UNLIKELY
+#if defined(__GNUC__)
+#define DVS_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define DVS_UNLIKELY(x) (x)
+#endif
+#endif
 typedef struct Propagator Propagator;
 
 /* ================================================================== */
@@ -41,9 +49,18 @@ typedef struct Propagator Propagator;
 typedef struct {
     uint32_t var_id;    /* integer variable ID */
     uint8_t  is_lb;     /* 1 = x >= bound, 0 = x <= bound */
-    uint8_t  _pad[3];
-    int64_t  bound;     /* bound value (Phase 4: widened from int32) */
+    uint8_t  lflags;    /* LIT_*; 0 for every narrow literal */
+    uint8_t  _pad[2];
+    int64_t  bound;     /* bound value (Phase 4: widened from int32), or
+                         * with LIT_WIDE a word offset into ctx->wlit */
 } Literal;              /* 16 bytes */
+
+/* A wide literal (tier-2 variable, > 64 bits): `bound` is the offset of the
+ * bound's ceil(width/64) words in ctx->wlit (dvs_wide_lit). */
+#define LIT_WIDE    0x1u
+/* Strict: x > bound (is_lb) or x < bound (!is_lb). Only wide literals use
+ * it, so negating one needs no arithmetic on the bound words. */
+#define LIT_STRICT  0x2u
 
 /* A literal is true under the current domains iff:
  *   is_lb && var_lo(x) >= bound, or
@@ -60,8 +77,14 @@ static inline Literal literal_negate(Literal lit) {
     Literal neg;
     neg.var_id = lit.var_id;
     neg.is_lb  = !lit.is_lb;
+    neg._pad[0] = neg._pad[1] = neg.lflags = 0;
+    if (lit.lflags & LIT_WIDE) {
+        /* (x >= b) -> (x < b), (x > b) -> (x <= b): same words. */
+        neg.lflags = (uint8_t)(lit.lflags ^ LIT_STRICT);
+        neg.bound  = lit.bound;
+        return neg;
+    }
     neg.bound  = lit.is_lb ? lit.bound - 1 : lit.bound + 1;
-    neg._pad[0] = neg._pad[1] = neg._pad[2] = 0;
     return neg;
 }
 
@@ -380,7 +403,26 @@ PropResult clause_propagate_one(ClauseDB *db, dvs_ctx_t *ctx, uint32_t ci);
  * [0, 2^64-1] as hi < lo and declares literals like "v >= 1" FALSE — which
  * falsifies a just-learnt clause at level 0 and mints a wrong UNSAT (B26).
  * var_b_lt/var_b_gt switch to unsigned ordering exactly for that case. */
+int literal_wide_is_true(const dvs_ctx_t *ctx, Literal lit);   /* dvs_wide.c */
+int literal_wide_is_false(const dvs_ctx_t *ctx, Literal lit);
+/* Does wide `lit` hold when its variable's bound in lit's direction is the
+ * pattern `val`? Is `a` strictly stronger than `b` (same var, direction)? */
+int literal_wide_holds(const dvs_ctx_t *ctx, Literal lit, const uint64_t *val);
+int literal_wide_stronger(const dvs_ctx_t *ctx, Literal a, Literal b);
+/* Make the wide literal `var_id >= words` (is_lb) or `<= words`, strict
+ * (> / <) when `strict`; the words are copied into ctx->wlit. 0, or -1 when
+ * out of memory. */
+int dvs_wide_lit(dvs_ctx_t *ctx, uint32_t var_id, int is_lb, int strict,
+                 const uint64_t *words, Literal *out);
+/* The bound words of wide literal `lit`. */
+static inline const uint64_t *literal_wide_words(const dvs_ctx_t *ctx, Literal lit);
+
+static inline const uint64_t *literal_wide_words(const dvs_ctx_t *ctx, Literal lit) {
+    return ctx->wlit + lit.bound;
+}
+
 static inline int literal_is_true(const dvs_ctx_t *ctx, Literal lit) {
+    if (DVS_UNLIKELY(lit.lflags & LIT_WIDE)) return literal_wide_is_true(ctx, lit);
     const Variable *v = &ctx->vars[lit.var_id];
     if (lit.is_lb)
         return !var_b_lt(v, var_lo64(ctx, v), lit.bound);
@@ -389,6 +431,7 @@ static inline int literal_is_true(const dvs_ctx_t *ctx, Literal lit) {
 }
 
 static inline int literal_is_false(const dvs_ctx_t *ctx, Literal lit) {
+    if (DVS_UNLIKELY(lit.lflags & LIT_WIDE)) return literal_wide_is_false(ctx, lit);
     const Variable *v = &ctx->vars[lit.var_id];
     if (lit.is_lb)
         return var_b_lt(v, var_hi64(ctx, v), lit.bound);
@@ -404,11 +447,18 @@ static inline uint64_t watch_mask(const Variable *v, int is_lb) {
     return is_lb ? ~m : m;
 }
 
+/* A wide literal's watch key: its word offset and strictness. Wide watch
+ * lists are not ordered by value; each check reads them in full. */
+static inline uint64_t watch_key_wide(Literal l) {
+    return ((uint64_t)l.bound << 1) | (uint64_t)((l.lflags & LIT_STRICT) != 0);
+}
+
 /* A backtrack restored `var`'s lower bound (`is_lb`) or upper bound to
  * `old`: the literals that frees are unchecked again. */
 static inline void clause_db_unbound(ClauseDB *db, const Variable *v, uint32_t var,
                                      int is_lb, int64_t old) {
     if (var >= db->n_watch_vars) return;
+    if (DVS_UNLIKELY(v->flags & VAR_TIER2)) return;  /* wide lists: no `done` */
     WatchList *wl = is_lb ? &db->watch_ub[var] : &db->watch_lb[var];
     uint64_t k = (uint64_t)old ^ watch_mask(v, !is_lb);
     if (k < wl->done) wl->done = k;

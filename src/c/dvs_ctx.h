@@ -530,6 +530,11 @@ typedef struct dvs_ctx_s {
     size_t             pick_ix_bytes;
     void              *linprobe;      /* the probe evaluator's linear components
                                        * (dvs_linprobe.c), made on use            */
+    /* Bounds of wide (tier-2) literals (Literal.lflags & LIT_WIDE): each
+     * literal's `bound` is a word offset here. Append-only for the life of
+     * the context, so learnt clauses outlive backtracks (dvs_wide.c). */
+    uint64_t          *wlit;
+    uint32_t           wlit_n, wlit_cap;
 } dvs_ctx_t;
 
 /* Search work so far, in units of one propagator firing: firings plus

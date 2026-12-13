@@ -150,6 +150,11 @@ int clause_db_watch(ClauseDB *db, const dvs_ctx_t *ctx, Literal lit, uint32_t ci
         if (_agrow(db->alloc, &wl->e, wl->cap, cap, sizeof(WatchEntry))) return -1;
         wl->cap = cap;
     }
+    if (DVS_UNLIKELY(lit.lflags & LIT_WIDE)) {      /* unordered list */
+        wl->e[wl->n++] = (WatchEntry){ watch_key_wide(lit), ci };
+        wl->n_sorted = wl->n;
+        return 0;
+    }
     if (!ctx) {
         wl->e[wl->n++] = (WatchEntry){ (uint64_t)lit.bound, ci };
         return 0;
@@ -567,24 +572,30 @@ static Literal _mk_lit(uint32_t var_id, uint8_t is_lb, int64_t bound) {
     Literal l;
     l.var_id = var_id;
     l.is_lb = is_lb;
-    l._pad[0] = l._pad[1] = l._pad[2] = 0;
+    l._pad[0] = l._pad[1] = l.lflags = 0;
     l.bound = bound;
     return l;
 }
 
 /* Does literal `l` hold when its variable's bound (in l's direction) is v? */
 static int _lit_holds(const dvs_ctx_t *ctx, Literal l, int64_t v) {
+    /* A wide bound's value is a pointer to its words (TRAIL_VALUE_WIDE). */
+    if (DVS_UNLIKELY(l.lflags & LIT_WIDE))
+        return literal_wide_holds(ctx, l, (const uint64_t *)(intptr_t)v);
     const Variable *var = &ctx->vars[l.var_id];
     return l.is_lb ? !var_b_lt(var, v, l.bound) : !var_b_gt(var, v, l.bound);
 }
 
 static int _lit_holds_now(const dvs_ctx_t *ctx, Literal l) {
+    if (DVS_UNLIKELY(l.lflags & LIT_WIDE)) return literal_wide_is_true(ctx, l);
     const Variable *var = &ctx->vars[l.var_id];
     return _lit_holds(ctx, l, l.is_lb ? var_lo64(ctx, var) : var_hi64(ctx, var));
 }
 
 /* Is `a` a strictly stronger bound than `b` (same variable and direction)? */
 static int _lit_stronger(const dvs_ctx_t *ctx, Literal a, Literal b) {
+    if (DVS_UNLIKELY((a.lflags | b.lflags) & LIT_WIDE))
+        return literal_wide_stronger(ctx, a, b);
     const Variable *var = &ctx->vars[a.var_id];
     return a.is_lb ? var_b_gt(var, a.bound, b.bound) : var_b_lt(var, a.bound, b.bound);
 }
@@ -816,7 +827,7 @@ static int _analyze(LCGCtx *lcg, dvs_ctx_t *ctx, Literal *out_lits, uint32_t *ou
      * would make the clause stronger than the truth. */
     #define ADD_EXPL_LIT(lit) do {                                         \
         Literal _l = (lit);                                                \
-        _l._pad[0] = _l._pad[1] = _l._pad[2] = 0;                          \
+        _l._pad[0] = _l._pad[1] = _l.lflags = 0;                          \
         if (_l.var_id >= ctx->n_vars) { lcg_dbg_bail[11]++; return -1; }   \
         if (!_lit_holds_now(ctx, _l)) { lcg_dbg_bail[11]++; return -1; }   \
         TrailEntry *_m = _lit_maker(lcg, ctx, _l);                         \

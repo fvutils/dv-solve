@@ -1225,7 +1225,7 @@ static int _explain_bounds_le_64(Propagator *self, dvs_ctx_t *ctx,
     uint32_t xid = ws->var_ids[0];
     uint32_t yid = ws->var_ids[1];
     out->n_lits = 1;
-    out->lits[0]._pad[0] = out->lits[0]._pad[1] = out->lits[0]._pad[2] = 0;
+    out->lits[0]._pad[0] = out->lits[0]._pad[1] = out->lits[0].lflags = 0;
     if (var_id == xid && !is_lb) {
         /* x.hi <= new_bound because y.hi <= new_bound */
         out->lits[0].var_id = yid;
@@ -1288,7 +1288,7 @@ static int _explain_bounds_lt_64(Propagator *self, dvs_ctx_t *ctx,
     uint32_t xid = ws->var_ids[0];
     uint32_t yid = ws->var_ids[1];
     out->n_lits = 1;
-    out->lits[0]._pad[0] = out->lits[0]._pad[1] = out->lits[0]._pad[2] = 0;
+    out->lits[0]._pad[0] = out->lits[0]._pad[1] = out->lits[0].lflags = 0;
     if (var_id == xid && !is_lb) {
         /* x.hi <= new_bound because y.hi <= new_bound+1 i.e. (y <= new_bound+1) */
         out->lits[0].var_id = yid;
@@ -1341,7 +1341,7 @@ static int _explain_bounds_eq_64(Propagator *self, dvs_ctx_t *ctx,
     out->lits[0].var_id = other;
     out->lits[0].is_lb  = is_lb;
     out->lits[0].bound = new_bound;
-    out->lits[0]._pad[0] = out->lits[0]._pad[1] = out->lits[0]._pad[2] = 0;
+    out->lits[0]._pad[0] = out->lits[0]._pad[1] = out->lits[0].lflags = 0;
     return 0;
 }
 uint32_t prop_add_bounds_eq_64(dvs_ctx_t *ctx, uint32_t x_id, uint32_t y_id, uint8_t priority) {
@@ -1461,7 +1461,7 @@ static int _explain_bounds_add_64(Propagator *self, dvs_ctx_t *ctx,
     uint32_t bid = ws->var_ids[2];
     out->n_lits = 2;
     for (int i = 0; i < 2; i++) {
-        out->lits[i]._pad[0] = out->lits[i]._pad[1] = out->lits[i]._pad[2] = 0;
+        out->lits[i]._pad[0] = out->lits[i]._pad[1] = out->lits[i].lflags = 0;
     }
     /* For each tightening direction, build a sound explanation using
      * the current bounds on the two "other" variables. Monotonicity
@@ -1624,9 +1624,9 @@ static int _explain_bvadd_const_64(Propagator *self, dvs_ctx_t *ctx,
     int64_t ohi = var_hi64(ctx, &ctx->vars[other]);
     out->n_lits = 2;
     out->lits[0].var_id = other; out->lits[0].is_lb = 1; out->lits[0].bound = olo;
-    out->lits[0]._pad[0] = out->lits[0]._pad[1] = out->lits[0]._pad[2] = 0;
+    out->lits[0]._pad[0] = out->lits[0]._pad[1] = out->lits[0].lflags = 0;
     out->lits[1].var_id = other; out->lits[1].is_lb = 0; out->lits[1].bound = ohi;
-    out->lits[1]._pad[0] = out->lits[1]._pad[1] = out->lits[1]._pad[2] = 0;
+    out->lits[1]._pad[0] = out->lits[1]._pad[1] = out->lits[1].lflags = 0;
     return 0;
 }
 
@@ -2517,7 +2517,7 @@ static int _explain_bvsum_lifted(dvs_ctx_t *ctx, uint32_t X, uint32_t Y, uint32_
 #define LIT(v, lb, b) do { out->lits[out->n_lits].var_id = (v); \
         out->lits[out->n_lits].is_lb = (lb); out->lits[out->n_lits].bound = (int64_t)(b); \
         out->lits[out->n_lits]._pad[0] = out->lits[out->n_lits]._pad[1] = \
-        out->lits[out->n_lits]._pad[2] = 0; out->n_lits++; } while (0)
+        out->lits[out->n_lits].lflags = 0; out->n_lits++; } while (0)
     const uint64_t B = (uint64_t)new_bound;
     uint64_t t;
     out->n_lits = 0;
@@ -2600,7 +2600,7 @@ static int _explain_bvbin_64(Propagator *self, dvs_ctx_t *ctx,
                     out->lits[n].var_id = ids[i];
                     out->lits[n].is_lb = (uint8_t)lb;
                     out->lits[n].bound = lb ? var_lo64(ctx, v) : var_hi64(ctx, v);
-                    out->lits[n]._pad[0] = out->lits[n]._pad[1] = out->lits[n]._pad[2] = 0;
+                    out->lits[n]._pad[0] = out->lits[n]._pad[1] = out->lits[n].lflags = 0;
                     n++;
                 }
             }
@@ -2615,10 +2615,10 @@ static int _explain_bvbin_64(Propagator *self, dvs_ctx_t *ctx,
         int64_t olo = var_lo64(ctx, &ctx->vars[ids[i]]);
         int64_t ohi = var_hi64(ctx, &ctx->vars[ids[i]]);
         out->lits[n].var_id = ids[i]; out->lits[n].is_lb = 1; out->lits[n].bound = olo;
-        out->lits[n]._pad[0] = out->lits[n]._pad[1] = out->lits[n]._pad[2] = 0;
+        out->lits[n]._pad[0] = out->lits[n]._pad[1] = out->lits[n].lflags = 0;
         n++;
         out->lits[n].var_id = ids[i]; out->lits[n].is_lb = 0; out->lits[n].bound = ohi;
-        out->lits[n]._pad[0] = out->lits[n]._pad[1] = out->lits[n]._pad[2] = 0;
+        out->lits[n]._pad[0] = out->lits[n]._pad[1] = out->lits[n].lflags = 0;
         n++;
     }
     out->n_lits = (uint32_t)n;

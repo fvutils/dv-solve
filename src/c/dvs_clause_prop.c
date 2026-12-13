@@ -116,10 +116,67 @@ static int _cmp_watch(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
+/* A wide (tier-2) variable's watch list: unordered, keyed by
+ * watch_key_wide, and read in full on each check (no `done`). Wide
+ * variables are rare; this keeps the narrow path's ordering untouched. */
+static PropResult _check_watch_wide(ClauseDB *db, dvs_ctx_t *ctx, WatchList *wl,
+                                    uint32_t var, uint8_t is_lb) {
+    WatchEntry *e = wl->e;
+    uint32_t r = 0, w = 0, n_mv = 0;
+    PropResult res = PROP_OK;
+    for (; r < wl->n; r++) {
+        WatchEntry we = e[r];
+        Clause *cl = db->clauses[we.clause_idx];
+        if (!cl) continue;                       /* dropped by clause_db_gc */
+        Literal *lits = (Literal *)(cl + 1);
+        uint32_t n = cl->n_lits;
+        uint32_t x = 0;
+        while (x < 2 && x < n && !(lits[x].var_id == var && lits[x].is_lb == is_lb
+                                   && (lits[x].lflags & LIT_WIDE)
+                                   && watch_key_wide(lits[x]) == we.key)) x++;
+        if (x == 2 || x == n) continue;          /* stale: no longer watched */
+        if (!literal_is_false(ctx, lits[x])) { e[w++] = we; continue; }
+        if (n > 1 && literal_is_true(ctx, lits[1 - x])) { e[w++] = we; continue; }
+        uint32_t k = 2;
+        while (k < n && literal_is_false(ctx, lits[k])) k++;
+        if (k < n) {
+            Literal t = lits[x]; lits[x] = lits[k]; lits[k] = t;
+            if (n_mv == db->mv_cap) {
+                uint32_t cap = db->mv_cap ? 2u * db->mv_cap : 64u;
+                WatchMove *p = (WatchMove *)DVS_RESIZE(db->alloc, db->mv,
+                    db->mv_cap * sizeof(WatchMove), cap * sizeof(WatchMove));
+                if (!p) { lits[k] = lits[x]; lits[x] = t; e[w++] = we; continue; }
+                db->mv = p;
+                db->mv_cap = cap;
+            }
+            db->mv[n_mv++] = (WatchMove){ lits[x], we.clause_idx };
+            continue;
+        }
+        e[w++] = we;
+        if (_check_clause(db, ctx, we.clause_idx) == PROP_CONFLICT) {
+            res = PROP_CONFLICT;
+            r++;
+            break;
+        }
+    }
+    if (w < r) {
+        memmove(&e[w], &e[r], (wl->n - r) * sizeof(WatchEntry));
+        wl->n -= r - w;
+    }
+    wl->n_sorted = wl->n;
+    for (uint32_t i = 0; i < n_mv; i++)
+        if (clause_db_watch(db, ctx, db->mv[i].lit, db->mv[i].clause_idx)) {
+            db->clauses[db->mv[i].clause_idx] = NULL;   /* out of memory */
+        }
+    return res;
+}
+
 static PropResult _check_watch(ClauseDB *db, dvs_ctx_t *ctx, WatchList *wl,
                                uint32_t var, uint8_t is_lb) {
     if (!wl->n) return PROP_OK;
     const Variable *v = &ctx->vars[var];
+    if (DVS_UNLIKELY(v->flags & VAR_TIER2))
+        return _check_watch_wide(db, ctx, wl, var, is_lb);
     uint64_t m = watch_mask(v, is_lb);
     if (wl->n_sorted < wl->n) {
         /* Watches added without a context hold their bound: key them, sort

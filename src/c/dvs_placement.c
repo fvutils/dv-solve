@@ -352,7 +352,7 @@ static int _explain_no_overlap_2d(Propagator *self, dvs_ctx_t *ctx,
 
                 if (!can_left && !can_right && !can_above && !can_below) {
                     Literal l;
-                    l._pad[0] = l._pad[1] = l._pad[2] = 0;
+                    l._pad[0] = l._pad[1] = l.lflags = 0;
 
                     /* Include all 8 current bounds of the conflicting pair.
                      * Each bound is currently TRUE; their conjunction causes
@@ -484,7 +484,7 @@ static int _explain_no_overlap_2d(Propagator *self, dvs_ctx_t *ctx,
             /* Include all current bounds of both rects as antecedents,
              * EXCLUDING the bound being explained (var_id, is_lb). */
             Literal l;
-            l._pad[0] = l._pad[1] = l._pad[2] = 0;
+            l._pad[0] = l._pad[1] = l.lflags = 0;
 
             /* Collect all 8 bounds, skip the one being explained */
             struct { uint32_t vid; uint8_t lb; int32_t bnd; } bounds[8] = {

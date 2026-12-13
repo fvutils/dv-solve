@@ -497,6 +497,8 @@ void dvs_solver_destroy(dvs_ctx_t *ctx) {
     dvs_ctx_free(ctx, ctx->pick_ix, ctx->pick_ix_bytes);
     ctx->pick_ix = NULL; ctx->pick_ix_bytes = 0;
     dvs_linprobe_free(ctx);
+    dvs_ctx_free(ctx, ctx->wlit, (size_t)ctx->wlit_cap * sizeof(uint64_t));
+    ctx->wlit = NULL; ctx->wlit_n = ctx->wlit_cap = 0;
     dvs_ctx_free(ctx, ctx->box_val, (size_t)ctx->box_cap * sizeof(int64_t));
     ctx->box_val = NULL; ctx->box_cap = 0;
     dvs_ctx_free(ctx, ctx->box_skip, ctx->box_skip_n);

@@ -91,7 +91,7 @@ typedef struct { int64_t lo[3], hi[3]; uint8_t need; } RelState;  /* need: bitma
 static Literal _lit(uint32_t var, int is_lb, int64_t bound) {
     Literal l;
     l.var_id = var; l.is_lb = is_lb ? 1 : 0;
-    l._pad[0] = l._pad[1] = l._pad[2] = 0;
+    l._pad[0] = l._pad[1] = l.lflags = 0;
     l.bound = bound;
     return l;
 }
