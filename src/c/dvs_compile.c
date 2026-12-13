@@ -5092,11 +5092,19 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
             rc = _init_tier1(ctx, v, vs->width, flags, vs->lo, vs->hi);
         } else if (vs->width <= 64) {
             rc = _init_tier1(ctx, v, vs->width, flags, vs->lo, vs->hi);
-        } else if (dvs_wide_accept && vs->width <= DVS_WIDE_SEARCH_MAX) {
+        } else if (dvs_wide_accept && vs->width <= DVS_WIDE_SEARCH_MAX
+                   && vs->hi == INT64_MAX
+                   && (vs->lo == 0 || vs->lo == INT64_MIN)) {
             /* The wide path (item 4.2 onwards): full declared range; the
-             * VarSpec's int64 lo/hi cannot hold a wide bound. _wide_gate
-             * below refuses the problem if a constraint touches the
-             * variable in a way the wide propagators do not support. */
+             * VarSpec's int64 lo/hi cannot hold a wide bound, so callers
+             * (smt2 frontend, builder) declare a wide variable with the
+             * "no bound" sentinel hi == INT64_MAX. Any other lo/hi is a real
+             * declared range, which this path would silently drop (a 128-bit
+             * var declared 0..1000 could come back > 1000), so such a var
+             * falls through to the UNSUPPORTED_WIDTH refusal below until
+             * declared wide bounds are honoured. _wide_gate below refuses
+             * the problem if a constraint touches the variable in a way the
+             * wide propagators do not support. */
             rc = dvs_var_init_wide(ctx, v, vs->width, flags, NULL, NULL);
             have_wide = 1;
         } else {

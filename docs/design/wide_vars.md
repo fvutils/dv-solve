@@ -173,6 +173,16 @@ First milestone:
     Known gaps: `ctx->wlit` gains one entry per wide decision and is never
     trimmed; a `dvs_wide_lit` allocation failure in a decision returns
     TIMEOUT.
+  - 4.3b read-back, switch on: `dvs_wide_accept` is now 1 by default.
+    `dvs_solver_get_value_wide(ctx, id, limbs, n)` (dv_solve.h; ctypes in
+    lib.py) returns the raw bit pattern in little-endian 64-bit words;
+    `dvs_solver_get_value` gives the low 64 bits of a wide var. Only a var
+    declared with the full-range sentinel (hi == INT64_MAX, lo 0 or
+    INT64_MIN) takes the wide path; any other declared lo/hi on a >64-bit
+    var still refuses (UNSUPPORTED_WIDTH), since int64 bounds cannot be
+    honoured on the wide path yet. dv-solve-smt2 output identical to base
+    on 222 files (31 with 65..128-bit decls). Python test:
+    test_variable.py `test_wide_100bit_value_read_back`.
 
 
 Goal: CDCL handles variables of any width natively, instead of rejecting

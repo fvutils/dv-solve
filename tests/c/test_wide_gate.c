@@ -1,7 +1,7 @@
 /*
  * The compile gate for wide (65..128-bit) variables (wide_vars.md, item 4.2).
  *
- * With dvs_wide_accept off (the default) every problem with a variable wider
+ * With dvs_wide_accept off (on by default since 4.3b) every problem with a variable wider
  * than 64 bits is refused with DVS_COMPILE_UNSUPPORTED_WIDTH, as before.
  * With it on, dvs_solver_compile makes such a variable tier-2 (full declared
  * range) when nothing constrains it, and refuses the whole problem when a
@@ -107,6 +107,12 @@ static void _solve_many(uint16_t w, int sgn, int shape) {
         const uint64_t *l1 = var_lo_wide_mut(ctx, v1), *h1 = var_hi_wide_mut(ctx, v1);
         CHECK(l1[0] == h1[0] && l1[1] == h1[1]);
         CHECK((l1[1] >> 36) == 0);
+        uint64_t g[3] = {9, 9, 9};
+        CHECK(dvs_solver_get_value_wide(ctx, 0, g, 3) == 0);
+        CHECK(g[0] == lo[0] && g[1] == lo[1] && g[2] == 0);
+        CHECK((uint64_t)dvs_solver_get_value(ctx, 0) == lo[0]);
+        CHECK(dvs_solver_get_value_wide(ctx, 2, g, 2) == 0);
+        CHECK(g[0] == (uint64_t)var_lo64(ctx, v2) && g[1] == 0);
         CHECK(var_lo64(ctx, v2) == var_hi64(ctx, v2) && var_lo64(ctx, v2) <= 255);
         CHECK(var_lo64(ctx, v3) == var_hi64(ctx, v3) && var_lo64(ctx, v3) <= 255);
         if (shape == NARROW_HARD) {
@@ -209,7 +215,7 @@ int main(void) {
         dvs_solver_free(ctx);
     }
 
-    dvs_wide_accept = 0;
+    dvs_wide_accept = 1;
     if (failures) { fprintf(stderr, "%d failure(s)\n", failures); return 1; }
     printf("test_wide_gate: ok\n");
     return 0;

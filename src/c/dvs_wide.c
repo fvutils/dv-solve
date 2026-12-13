@@ -8,7 +8,7 @@
 
 void ctx_wake_var(dvs_ctx_t *ctx, uint32_t var_id);   /* dvs_propagate.c */
 
-int dvs_wide_accept = 0;
+int dvs_wide_accept = 1;
 
 int dvs_var_init_wide(dvs_ctx_t *ctx, Variable *v, uint32_t width,
                       uint8_t flags, const uint64_t *lo, const uint64_t *hi) {

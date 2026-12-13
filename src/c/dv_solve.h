@@ -228,6 +228,14 @@ DVS_API dvs_result_t dvs_solver_solve(dvs_ctx_t *ctx, const dvs_solve_opts_t *op
  *  dvs_solver_solve() returns DVS_SOLVE_OK. */
 DVS_API int64_t dvs_solver_get_value(const dvs_ctx_t *ctx, uint32_t var_id);
 
+/** The value of variable `var_id` as its raw bit pattern in little-endian
+ *  64-bit words (no sign extension past the variable's width): limbs[0]
+ *  holds bits 0..63. Fills all `n_limbs` words (zero above the value).
+ *  Use it for a variable wider than 64 bits; dvs_solver_get_value() gives
+ *  only its low 64 bits. Returns 0, or -1 for a bad argument. */
+DVS_API int dvs_solver_get_value_wide(const dvs_ctx_t *ctx, uint32_t var_id,
+                                      uint64_t *limbs, uint32_t n_limbs);
+
 /** The values of `n` variables: out[i] receives the value of var_ids[i]. */
 DVS_API void dvs_solver_get_values(const dvs_ctx_t *ctx, uint32_t n,
                                    const uint32_t *var_ids, int64_t *out);

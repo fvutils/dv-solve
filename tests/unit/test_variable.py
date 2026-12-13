@@ -381,3 +381,52 @@ class TestVariable:
         )
         self.lib.dvs_solver_destroy(ctx0)
         self.lib.dvs_solver_destroy(ctx1)
+
+    # -- wide (65..128-bit) values read back (item 4.3b) ------------ #
+
+    def test_wide_100bit_value_read_back(self):
+        """An unconstrained 100-bit variable (declared with the full-range
+        sentinel hi == INT64_MAX) compiles, solves, and its whole value is
+        read with dvs_solver_get_value_wide; dvs_solver_get_value gives its
+        low 64 bits."""
+        c = ctypes
+
+        class SolveOpts(c.Structure):
+            _fields_ = [("seed", c.c_uint64), ("max_conflicts", c.c_uint32),
+                        ("max_restarts", c.c_uint32), ("use_phase_save", c.c_uint8),
+                        ("_pad", c.c_uint8 * 3), ("max_shave_iters", c.c_uint32),
+                        ("time_limit_ms", c.c_uint32)]
+
+        lib = self.lib
+        lib.dvs_block_alloc_create.restype = c.c_void_p
+        lib.dvs_block_alloc_create.argtypes = [c.c_void_p, c.c_size_t]
+        lib.dvs_block_alloc_destroy.restype = None
+        lib.dvs_block_alloc_destroy.argtypes = [c.c_void_p]
+        lib.dvs_solver_solve.restype = c.c_int
+        lib.dvs_solver_solve.argtypes = [c.c_void_p, c.c_void_p]
+        lib.dvs_solver_get_value.restype = c.c_int64
+        lib.dvs_solver_get_value.argtypes = [c.c_void_p, c.c_uint32]
+        lib.dvs_solver_get_value_wide.restype = c.c_int
+        lib.dvs_solver_get_value_wide.argtypes = [c.c_void_p, c.c_uint32,
+                                                  c.POINTER(c.c_uint64), c.c_uint32]
+        top_seen = set()
+        for seed in range(1, 21):
+            sp, sp_buf = _make_sp(lib)
+            lib.problem_add_var(sp, 0, 100, 0, 0, 2**63 - 1)
+            lib.problem_add_var(sp, 1, 8, 0, 0, 255)
+            ba = lib.dvs_block_alloc_create(None, _CTX_BUF_SIZE)
+            ctx, ctx_buf = _make_ctx(lib, ba)
+            assert lib.dvs_solver_compile(ctx, sp) == 0
+            assert lib.dvs_solver_solve(ctx, c.byref(SolveOpts(seed=seed))) == 0
+            limbs = (c.c_uint64 * 3)(7, 7, 7)
+            assert lib.dvs_solver_get_value_wide(ctx, 0, limbs, 3) == 0
+            val = limbs[0] | (limbs[1] << 64)
+            assert limbs[2] == 0 and val < 2**100
+            assert lib.dvs_solver_get_value(ctx, 0) & (2**64 - 1) == limbs[0]
+            top_seen.add(limbs[1] >> 32)
+            n8 = (c.c_uint64 * 2)(7, 7)
+            assert lib.dvs_solver_get_value_wide(ctx, 1, n8, 2) == 0
+            assert n8[0] == lib.dvs_solver_get_value(ctx, 1) and n8[1] == 0
+            lib.dvs_solver_destroy(ctx)
+            lib.dvs_block_alloc_destroy(ba)
+        assert len(top_seen) > 3, top_seen   # the top word is randomized too

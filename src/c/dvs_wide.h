@@ -157,9 +157,9 @@ int dvs_var_init_wide(dvs_ctx_t *ctx, Variable *v, uint32_t width,
 
 /** Non-zero lets dvs_solver_compile accept 65..DVS_WIDE_SEARCH_MAX-bit
  *  variables whose constraints the wide propagators support (only
- *  unconstrained ones, so far). 0 by default: the search cannot yet decide
- *  or read back such a variable, so users still get
- *  DVS_COMPILE_UNSUPPORTED_WIDTH. Tests (test_wide_gate) set it. */
+ *  unconstrained ones, so far; dvs_solver_get_value_wide reads them back).
+ *  On by default; 0 restores the old DVS_COMPILE_UNSUPPORTED_WIDTH refusal
+ *  of every variable wider than 64 bits. */
 extern int dvs_wide_accept;
 
 /** Write one bound of a tier-2 variable (no trail entry): `is_lb` selects
