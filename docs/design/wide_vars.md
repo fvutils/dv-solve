@@ -15,7 +15,37 @@ First milestone:
   wide-var work) at `../dv-solve-widevar-base`, Release build in its `build/`.
   `32138b2` rather than the merge base `7c010cf`, so that the A/B measures only
   the wide-var changes, not the three earlier commits on this branch (one of
-  which, `abff2da`, changes CDCL bound ordering). Baseline numbers: pending.
+  which, `abff2da`, changes CDCL bound ordering).
+  - [x] Perf suites, base vs `head0` (the working build with no wide-var code
+    yet, so any difference is noise). 2-core shared host, one run after another.
+    The rand arms measured are dv-solve only (z3/bitwuzla do not change between
+    builds and would take ~30 min a run).
+
+    | suite (unit)              | group       |   n | base geomean | head0/base | per-item ratio range |
+    |---------------------------|-------------|----:|-------------:|-----------:|---------------------:|
+    | sat-core (cpu ms/fixture) | gaps        |  24 |  0.870 |  0.965 | 0.93–1.00 |
+    |                           | tier1       |  34 |  1.352 |  0.999 | 0.95–1.04 |
+    |                           | tier2       |  60 |  3.422 |  0.980 | 0.91–1.02 |
+    |                           | tier3       |  24 |  9.403 |  0.979 | 0.91–1.01 |
+    |                           | tier4       |  20 | 10.19  |  0.944 | 0.92–0.99 |
+    |                           | verilator   |  40 |  0.886 |  0.959 | 0.90–1.01 |
+    |                           | wide        |  35 |  0.677 |  0.975 | 0.90–1.03 |
+    |                           | **all**     | 237 |        | **0.974** |        |
+    | rand-core (cpu ms/draw)   | dv-api      |  20 | 0.00523 | 1.000 | 0.97–1.03 |
+    |                           | dv-capi     |  20 | 0.00196 | 0.998 | 0.98–1.02 |
+    |                           | dv-seed     |  20 | 1.405   | 0.996 | 0.90–1.04 |
+    |                           | dv-swizzle  |  20 | 0.728   | 0.995 | 0.98–1.01 |
+    |                           | dv-swizzle-nohash | 20 | 0.0965 | 1.001 | 0.99–1.01 |
+    |                           | **all**     | 100 |        | **0.998** |        |
+
+    calib z3 kernels: ops 344.6 vs 348.3 ms, php10 2267.5 vs 2266.2 ms.
+
+    Noise: about 3% on sat-core geomeans (one-sided: head0 ran in one
+    invocation after base, so this may be a drift in host load). Up to 10% on
+    single fixtures or benches. rand-core geomeans are within 0.5%. So a
+    sat-core change under about 3%, or a single-item change under 10%, is not
+    a signal.
+  - [ ] ab_compare, simbench and in-process bench numbers.
 - [ ] 2. `dvs_bv` library + randomized differential tests (Python ints).
 - [ ] 3. Tag prototype + narrow bit-identity check + A/B. Decision point.
 
