@@ -339,6 +339,19 @@ B. What makes wide problems cheap (driven by the corpus)
 - [ ] B1 Effective-range narrowing: a wide var bounded to a range that fits in
   64 bits (or fixed high bits + narrow low part, `x inside [BASE:BASE+N]`)
   becomes a narrow var plus offset at compile time.
+  Dropped after measuring (no code): no corpus file is refused only for lack
+  of narrowing. The wide gate (`_wide_gate`, dvs_compile.c) already accepts a
+  wide var whose constraints are all compares with constants or same-width
+  vars and `r == a +/- b`, which is S5 (decided by CDCL in ~2 ms). Every
+  other refused shape names an operator the gate rejects or a >128-bit var:
+  S1-S3, S6 (256-bit; S3 `=>`, S2 `distinct`), S7/S9/S10 (`extract`,
+  `concat`), S8/S13 (`bvand`), S17 (n-ary `distinct`), S14 (a wide `bvadd`
+  inside a compare). Narrowing would unlock only S14 no-wrap, and only after
+  deriving `base <= 2^127` from the add constraint (`base + len <= 2^127`,
+  `len >= 0`); that is the offset-graph rewrite of C1, so S14 moves there.
+  S14 wrap (`base >= 2^128-11`) narrows to 11 values but `base + len` then
+  wraps, a case split narrowing alone does not express. Narrowing a var the
+  gate already accepts would only save time on files CDCL decides in ~2 ms.
 - [ ] B2 Slices: a wide var touched only through slices/fields is split into
   narrow vars per used slice; untouched bits randomized freely.
 - [ ] B3 Other corpus patterns (constant high bits, alignment masks, equality to
