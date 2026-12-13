@@ -149,9 +149,10 @@ def _wire_argtypes(lib: ctypes.CDLL) -> None:
     lib.dvs_solver_solve.argtypes = [c.c_void_p, c.c_void_p]  # ctx, SolveOpts*
     lib.dvs_solver_get_value.restype  = c.c_int64
     lib.dvs_solver_get_value.argtypes = [c.c_void_p, c.c_uint32]
-    lib.dvs_solver_get_value_wide.restype  = c.c_int
-    lib.dvs_solver_get_value_wide.argtypes = [c.c_void_p, c.c_uint32,
-                                              c.POINTER(c.c_uint64), c.c_uint32]
+    if hasattr(lib, "dvs_solver_get_value_wide"):   # absent in pre-wide libraries
+        lib.dvs_solver_get_value_wide.restype  = c.c_int
+        lib.dvs_solver_get_value_wide.argtypes = [c.c_void_p, c.c_uint32,
+                                                  c.POINTER(c.c_uint64), c.c_uint32]
     lib.dvs_solver_n_vars.restype  = c.c_uint32
     lib.dvs_solver_n_vars.argtypes = [c.c_void_p]
 

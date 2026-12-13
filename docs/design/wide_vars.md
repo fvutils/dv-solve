@@ -236,6 +236,13 @@ First milestone:
     2^128. Unknown is sound, and normal routing sends these to the bit-blaster;
     learning on wide bounds (5.4) is the fix. `--strict` counts unknowns as
     failures.
+  - 5.2 narrow problems unchanged (milestone-2 head vs base 32138b2, Release):
+    dv-solve-smt2 output identical on all 843 .smt2 in the tree; seeded values
+    (20 rand benches x 200 seeds, API fair/plain + swizzle hashes) identical;
+    ab_compare B/A swizzle 1.002, api 1.013, fixtures 0.999, field 0.995;
+    sat-core geomean 0.970 (identical code measured 0.974 earlier), rand-core
+    1.001. No regression. The Python binding now loads a library without
+    `dvs_solver_get_value_wide` (pre-wide builds), so A/B tools can drive the base.
 
 
 Goal: CDCL handles variables of any width natively, instead of rejecting
