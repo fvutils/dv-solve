@@ -117,7 +117,7 @@ First milestone:
     variable gets); above that, add/sub are on par, multi-word-divisor
     division is still bit-serial (Knuth D would fix it), and the
     `DVS_NO_INT128` build lacks the short-division path.
-- [ ] 3. Tag prototype + narrow bit-identity check + A/B. Decision point.
+- [x] 3. Tag prototype + narrow bit-identity check + A/B. Decision point.
   - [x] Tag prototype (commits b7f0d48, 00f2b92, dca1a8f): tier-2 wide
     bound storage/trail (`dvs_wide.{h,c}`), `LIT_WIDE` literals with their
     own watch lists, wide arms in clause propagation and conflict analysis;
@@ -132,6 +132,27 @@ First milestone:
       each of the 20 perf rand benches (ENUMERABLE + WIDE); a hash of every
       returned value is identical (60/60 lines). Script kept outside the
       repo (`seed_values.py`, run with `DVS_SOLVER_PATH=<build>/lib`).
+  - [x] A/B, base vs tag prototype (Release, 2-core shared host, load 2-3;
+    noise on identical code: sat-core geomean +-2.6%, ab_compare 1.5%,
+    simbench mul_div_64 18%). B/A, below 1 = prototype faster:
+
+    | measure | B/A |
+    |---|---|
+    | ab_compare swizzle / api / fixtures / field | 0.993 / 0.992 / 0.991 / 0.990 |
+    | sat-core, base and new run back to back, geomean (237 fixtures) | 0.987 (groups 0.87..1.03, medians 0.97..1.03) |
+    | sat-core vs the phase-1 base record | 1.019 (calib z3-ops was 16% slower this run) |
+    | rand-core vs phase-1 base record, dv-api / capi / swizzle / nohash / seed | 1.002 / 1.003 / 1.001 / 1.000 / 1.032 |
+    | simbench us/call, two runs each: mul_div_64 | 322, 356 -> 310, 354 |
+    | simbench wide_add_64 / unique_64 | 14.0, 13.9 -> 14.3, 13.8 / 216, 217 -> 216, 220 |
+
+    Every difference is inside the noise of identical code. The wide tags
+    (one `lflags` test on the literal paths, tier checks on the trail) cost
+    narrow problems nothing measurable.
+  - **Recommendation: go ahead** with section 4 (Option A + Option 2: one
+    CDCL flow, wide bounds as a second tier). Next milestone: let compile
+    accept 65..128-bit vars for compare/add/sub/eq first (int128 tier),
+    with wide propagators and explanations, then re-run this A/B, since
+    generalized propagators touch hotter code than the tags did.
 
 
 Goal: CDCL handles variables of any width natively, instead of rejecting
