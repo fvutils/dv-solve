@@ -1542,6 +1542,117 @@ uint32_t prop_add_wide_ne(dvs_ctx_t *ctx, uint32_t x_id, uint32_t y_id, uint8_t 
     return _alloc_prop(ctx, _fire_wide_ne, priority, 2, ids, sizeof(WideEq_t));
 }
 
+/* ------------------------------------------------------------------ */
+/* WideArith:  r == a + b  or  r == a - b, modulo 2^w (w 65..128).     */
+/*   slot 0 = r (a var), slots 1, 2 = a, b: a tier-2 var of r's width  */
+/*   and sign, or a constant (its w-bit pattern in k).                 */
+/* Each slot's range is an arc of w-bit patterns; a + b (a - b) of two */
+/* arcs is the arc from lo+lo (lo-hi) of length span_a + span_b. When  */
+/* that length is below 2^w and the arc does not cross the end of the  */
+/* target's order (signed: the sign-bit boundary), it is the target's  */
+/* new range. Derived: r = a+b, a = r-b, b = r-a (sub: r = a-b,        */
+/* a = r+b, b = a-r). No explanation: learning is off with wide vars.  */
+/* ------------------------------------------------------------------ */
+typedef struct {
+    Propagator hdr; PropWatchSect ws;
+    uint32_t sid[3];       /* var id per slot, UINT32_MAX for a constant */
+    uint64_t k[3][2];      /* constant per slot (w-bit pattern) */
+    uint32_t width;
+    uint8_t  sub;
+} WideArith_t;
+
+static void _w2_add(const uint64_t *x, const uint64_t *y, uint64_t *o, int *carry) {
+    uint64_t l = x[0] + y[0], c = l < x[0];
+    uint64_t h = x[1] + y[1], c2 = h < x[1];
+    uint64_t h2 = h + c;
+    c2 |= h2 < h;
+    o[0] = l; o[1] = h2;
+    if (carry) *carry = (int)c2;
+}
+static void _w2_sub(const uint64_t *x, const uint64_t *y, uint64_t *o) {
+    uint64_t br = x[0] < y[0];
+    o[0] = x[0] - y[0];
+    o[1] = x[1] - y[1] - br;
+}
+static uint64_t _w2_topmask(uint32_t w) {
+    return w >= 128 ? ~(uint64_t)0 : (((uint64_t)1 << (w - 64)) - 1);
+}
+
+static void _wide_arith_range(dvs_ctx_t *ctx, const WideArith_t *p, int s,
+                              uint64_t *lo, uint64_t *hi) {
+    if (p->sid[s] == UINT32_MAX) {
+        memcpy(lo, p->k[s], 16); memcpy(hi, p->k[s], 16);
+        return;
+    }
+    const Variable *v = &ctx->vars[p->sid[s]];
+    memcpy(lo, var_lo_wide(ctx, v), 16);
+    memcpy(hi, var_hi_wide(ctx, v), 16);
+}
+
+/* Slot t = slot x (+ or -) slot y. */
+static PropResult _wide_arith_derive(dvs_ctx_t *ctx, const WideArith_t *p,
+                                     int t, int x, int y, int sub) {
+    uint64_t xlo[2], xhi[2], ylo[2], yhi[2], dx[2], dy[2], d[2], lo[2], hi[2];
+    _wide_arith_range(ctx, p, x, xlo, xhi);
+    _wide_arith_range(ctx, p, y, ylo, yhi);
+    uint64_t tm = _w2_topmask(p->width);
+    _w2_sub(xhi, xlo, dx); dx[1] &= tm;
+    _w2_sub(yhi, ylo, dy); dy[1] &= tm;
+    int carry;
+    _w2_add(dx, dy, d, &carry);
+    if (carry || (p->width < 128 && (d[1] & ~tm))) return PROP_OK; /* covers all */
+    if (sub) { _w2_sub(xlo, yhi, lo); _w2_sub(xhi, ylo, hi); }
+    else     { _w2_add(xlo, ylo, lo, NULL); _w2_add(xhi, yhi, hi, NULL); }
+    lo[1] &= tm; hi[1] &= tm;
+    /* The order of every slot is the target's (one width and sign). */
+    const Variable *ref = &ctx->vars[p->sid[0]];
+    if (var_wide_lt(ref, hi, lo)) return PROP_OK;   /* crosses the end */
+    if (p->sid[t] == UINT32_MAX) {
+        const uint64_t *k = p->k[t];
+        return (var_wide_lt(ref, k, lo) || var_wide_lt(ref, hi, k))
+               ? PROP_CONFLICT : PROP_OK;
+    }
+    PropResult r = _wide2_tighten(ctx, p->sid[t], 1, lo);
+    if (r != PROP_OK) return r;
+    return _wide2_tighten(ctx, p->sid[t], 0, hi);
+}
+
+static PropResult _fire_wide_arith(Propagator *self, dvs_ctx_t *ctx) {
+    WideArith_t *p = (WideArith_t *)self;
+    PropResult r;
+    if (p->sub) {
+        if ((r = _wide_arith_derive(ctx, p, 0, 1, 2, 1)) != PROP_OK) return r;
+        if ((r = _wide_arith_derive(ctx, p, 1, 0, 2, 0)) != PROP_OK) return r;
+        return _wide_arith_derive(ctx, p, 2, 1, 0, 1);
+    }
+    if ((r = _wide_arith_derive(ctx, p, 0, 1, 2, 0)) != PROP_OK) return r;
+    if ((r = _wide_arith_derive(ctx, p, 1, 0, 2, 1)) != PROP_OK) return r;
+    return _wide_arith_derive(ctx, p, 2, 0, 1, 1);
+}
+
+uint32_t prop_add_wide_arith(dvs_ctx_t *ctx, const uint32_t *sid,
+                             const uint64_t (*k)[2], uint32_t width, int sub,
+                             uint8_t priority) {
+    uint32_t ids[3], n = 0;
+    for (int s = 0; s < 3; s++) {
+        if (sid[s] == UINT32_MAX) continue;
+        int dup = 0;
+        for (uint32_t j = 0; j < n; j++) if (ids[j] == sid[s]) dup = 1;
+        if (!dup) ids[n++] = sid[s];
+    }
+    uint32_t ref = _alloc_prop(ctx, _fire_wide_arith, priority, n, ids,
+                               sizeof(WideArith_t));
+    if (ref == EXPR_NULL) return EXPR_NULL;
+    WideArith_t *p = (WideArith_t *)dvs_spool_ptr(&ctx->pool, ref);
+    for (int s = 0; s < 3; s++) {
+        p->sid[s] = sid[s];
+        p->k[s][0] = k[s][0]; p->k[s][1] = k[s][1];
+    }
+    p->width = width;
+    p->sub = sub ? 1 : 0;
+    return ref;
+}
+
 static PropResult _fire_bounds_add_64(Propagator *self, dvs_ctx_t *ctx) {
     PropWatchSect *ws  = PROP_WS(self);
     uint32_t       rid = ws->var_ids[0];
@@ -5640,6 +5751,7 @@ const char *prop_fire_name(PropResult (*fire)(Propagator *, dvs_ctx_t *)) {
     FN_NAME(_fire_wide_le);
     FN_NAME(_fire_wide_eq);
     FN_NAME(_fire_wide_ne);
+    FN_NAME(_fire_wide_arith);
     FN_NAME(_fire_bounds_add_64);
     FN_NAME(_fire_bounds_mul_64);
     FN_NAME(_fire_bounds_div_64);

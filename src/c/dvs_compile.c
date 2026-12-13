@@ -828,6 +828,54 @@ static int _compile_wide_var_var(dvs_ctx_t *ctx, uint32_t x, uint32_t y, dvs_bin
     return ref == EXPR_NULL ? 0 : 1;
 }
 
+/* Operand of a wide add/sub: a tier-2 var of r's width and sign (*id), or
+ * a constant no wider than r extended to r's width (*id = UINT32_MAX). */
+static int _wide_arith_operand(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t e,
+                               const Variable *rv, uint32_t *id, uint64_t *k) {
+    uint32_t x = _wide_var_at(ctx, sp, e);
+    k[0] = k[1] = 0;
+    if (x != UINT32_MAX) {
+        const Variable *v = &ctx->vars[x];
+        if (v->width != rv->width
+                || (v->flags & VAR_SIGNED) != (rv->flags & VAR_SIGNED)) return 0;
+        *id = x;
+        return 1;
+    }
+    uint32_t kwid; int ksg;
+    if (!_wide_const_val(sp, e, &kwid, &ksg, k)) return 0;
+    if (kwid > rv->width) return 0;
+    _w2_ext(k, kwid, rv->width, (rv->flags & VAR_SIGNED) && ksg);
+    *id = UINT32_MAX;
+    return 1;
+}
+
+/* `r == a + b` or `r == a - b` (r on either side of ==), r a tier-2 var,
+ * a and b each a tier-2 var of r's width and sign or a constant. The sum
+ * is taken modulo 2^width (all operands are r's width). */
+static int _wide_arith_match(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t root,
+                             uint32_t *sid, uint64_t (*k)[2], int *sub) {
+    const void *n = dvs_pool_ptr(&sp->pool, root);
+    if (*(const ExprKind *)n != EXPR_BINARY) return 0;
+    const ExprBinary *b = (const ExprBinary *)n;
+    if ((dvs_binop_t)b->op != DVS_BIN_EQ) return 0;
+    for (int side = 0; side < 2; side++) {
+        dvs_expr_t re = side ? b->rhs : b->lhs, ae = side ? b->lhs : b->rhs;
+        uint32_t r = _wide_var_at(ctx, sp, re);
+        if (r == UINT32_MAX) continue;
+        const void *an = dvs_pool_ptr(&sp->pool, ae);
+        if (*(const ExprKind *)an != EXPR_BINARY) continue;
+        const ExprBinary *ab = (const ExprBinary *)an;
+        if (ab->op != DVS_BIN_ADD && ab->op != DVS_BIN_SUB) continue;
+        const Variable *rv = &ctx->vars[r];
+        sid[0] = r; k[0][0] = k[0][1] = 0;
+        if (!_wide_arith_operand(ctx, sp, ab->lhs, rv, &sid[1], k[1])) continue;
+        if (!_wide_arith_operand(ctx, sp, ab->rhs, rv, &sid[2], k[2])) continue;
+        *sub = ab->op == DVS_BIN_SUB;
+        return 1;
+    }
+    return 0;
+}
+
 /* Helper: compile a constraint body in a guard-gated context.
  * Unlike _compile_constraint, this avoids compile-time bound tightening for
  * var-const patterns (which is irreversible and can't be gated). Instead,
@@ -3115,6 +3163,11 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
         uint32_t wy;
         if (_wide_vv_match(ctx, sp, root, &wv, &wy, &wop))
             return _compile_wide_var_var(ctx, wv, wy, wop);
+        uint32_t sid[3]; uint64_t ak[3][2]; int sub;
+        if (_wide_arith_match(ctx, sp, root, sid, ak, &sub))
+            return prop_add_wide_arith(ctx, sid, (const uint64_t (*)[2])ak,
+                                       ctx->vars[sid[0]].width, sub, 0)
+                   == EXPR_NULL ? 0 : 1;
     }
 
     /* (assert CONST): trivially decided at compile time. */
@@ -6268,8 +6321,10 @@ static void _kw_problem(KnownWalk *w, dvs_problem_t *sp) {
     for (dvs_expr_t c = sp->constraints_head; c != EXPR_NULL && !w->bad && !w->oom; ) {
         const ConstraintSpec *cs = (const ConstraintSpec *)dvs_pool_ptr(&sp->pool, c);
         uint32_t wv, wy; dvs_binop_t wop; uint64_t kw[2];
+        uint32_t sid[3]; uint64_t ak[3][2]; int sub;
         if (!(w->wide == 1 && (_wide_cmp_match(w->ctx, sp, cs->root, &wv, &wop, kw)
-                               || _wide_vv_match(w->ctx, sp, cs->root, &wv, &wy, &wop))))
+                               || _wide_vv_match(w->ctx, sp, cs->root, &wv, &wy, &wop)
+                               || _wide_arith_match(w->ctx, sp, cs->root, sid, ak, &sub))))
             _kw_root(w, cs->root);
         c = cs->next;
     }
@@ -6306,8 +6361,8 @@ static void _kw_problem(KnownWalk *w, dvs_problem_t *sp) {
  * memory runs out. Supported so far: a hard constraint that is a tier-2
  * variable compared (== != < <= > >=) with a constant (_wide_cmp_match)
  * or with another tier-2 variable of its width and signedness
- * (_wide_vv_match). Item 4.6 adds add/sub the same way, by
- * skipping those roots before the walk. */
+ * (_wide_vv_match), or `r == a + b` / `r == a - b` modulo 2^width
+ * (_wide_arith_match). Those roots are skipped before the walk. */
 static int _wide_gate(const dvs_ctx_t *ctx, dvs_problem_t *sp, int strict) {
     KnownWalk w;
     memset(&w, 0, sizeof w);

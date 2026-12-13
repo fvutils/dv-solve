@@ -416,9 +416,140 @@ static void _vv_tests(void) {
     { VV c = { DVS_BIN_LTE, 1, 1 };
       CHECK(_vv_solve(100, 0, B, 3, &c, 1, &nd) == DVS_COMPILE_OK && nd == 16); }
 }
+
+/* Wide add/sub (item 4.6). Var 0 = r, var 1 = a, var 2 = b, all `w` bits
+ * (signed if sgn). Var v is limited to [lo[v], lo[v] + span[v]] (w-bit
+ * patterns, in their order) when span[v] >= 0, else free. The constraint
+ * is r == a + b (a - b when sub); with bk set, b is that constant (kw bits,
+ * signed if ks) instead of var 2; flip writes it `a OP b == r`. Solves 60
+ * seeds and checks r == (a OP b) mod 2^w; returns the compile code or 1000 +
+ * the solve result; *n_distinct gets the distinct (r, a, b) seen. */
+typedef struct { int sub, flip, bk; u128 k; uint32_t kw; int ks; } AR;
+static int _ar_solve(uint16_t w, int sgn, const u128 *lo, const int *span,
+                     const AR *c, int *n_distinct) {
+    u128 mask = w >= 128 ? ~(u128)0 : (((u128)1 << w) - 1);
+    u128 sb = sgn ? (u128)1 << (w - 1) : 0;
+    dvs_builder_t *b = dvs_builder_create(0, NULL);
+    for (uint32_t v = 0; v < 3; v++)
+        dvs_builder_add_var(b, v, w, sgn, sgn ? INT64_MIN : 0, INT64_MAX);
+    for (uint32_t v = 0; v < 3; v++) {
+        if (span[v] < 0) continue;
+        u128 top = (lo[v] + (u128)span[v]) & mask;
+        uint64_t lb[2] = { (uint64_t)lo[v], (uint64_t)(lo[v] >> 64) };
+        uint64_t ub[2] = { (uint64_t)top, (uint64_t)(top >> 64) };
+        dvs_builder_add_constraint(b, BIN(b, DVS_BIN_GTE, V(b, v),
+            dvs_builder_expr_const_wide(b, 2, lb, w, (uint8_t)sgn)));
+        dvs_builder_add_constraint(b, BIN(b, DVS_BIN_LTE, V(b, v),
+            dvs_builder_expr_const_wide(b, 2, ub, w, (uint8_t)sgn)));
+    }
+    dvs_expr_t be = V(b, 2);
+    u128 kv = 0;
+    if (c->bk) {
+        uint64_t l[2] = { (uint64_t)c->k, (uint64_t)(c->k >> 64) };
+        be = dvs_builder_expr_const_wide(b, (c->kw + 63) / 64, l, c->kw, (uint8_t)c->ks);
+        kv = c->k & (c->kw >= 128 ? ~(u128)0 : (((u128)1 << c->kw) - 1));
+        if (c->ks && sgn && c->kw < 128 && ((kv >> (c->kw - 1)) & 1))
+            kv |= ~(u128)0 << c->kw;
+        kv &= mask;
+    }
+    dvs_expr_t e = BIN(b, c->sub ? DVS_BIN_SUB : DVS_BIN_ADD, V(b, 1), be);
+    dvs_builder_add_constraint(b, c->flip ? BIN(b, DVS_BIN_EQ, e, V(b, 0))
+                                          : BIN(b, DVS_BIN_EQ, V(b, 0), e));
+    size_t sz = 0;
+    dvs_problem_t *p = dvs_builder_finalize(b, &sz);
+    dvs_ctx_t *ctx = dvs_solver_new(NULL);
+    int rc = dvs_solver_compile(ctx, p);
+    dvs_builder_free_problem(b, p, sz);
+    dvs_builder_destroy(b);
+    u128 seen[60]; int ns = 0;
+    for (int s = 0; rc == DVS_COMPILE_OK && s < 60; s++) {
+        dvs_solve_opts_t o = {0};
+        o.seed = (uint64_t)s;
+        if (s % 3 == 1) o.fair_pick = 1;
+        if (s % 3 == 2) o.canonical = 1;
+        if (s % 2) o.use_lcg = 1;
+        dvs_result_t r = dvs_solver_solve(ctx, &o);
+        if (r != DVS_SOLVE_OK) { rc = 1000 + (int)r; break; }
+        u128 x[3];
+        for (uint32_t v = 0; v < 3; v++) {
+            uint64_t g[2];
+            CHECK(dvs_solver_get_value_wide(ctx, v, g, 2) == 0);
+            x[v] = ((u128)g[1] << 64) | g[0];
+            CHECK((x[v] & ~mask) == 0);
+            if (span[v] >= 0) {
+                u128 top = (lo[v] + (u128)span[v]) & mask;
+                CHECK(((x[v] ^ sb) >= (lo[v] ^ sb)) && ((x[v] ^ sb) <= (top ^ sb)));
+            }
+        }
+        u128 bv = c->bk ? kv : x[2];
+        u128 want = (c->sub ? x[1] - bv : x[1] + bv) & mask;
+        if (x[0] != want) {
+            fprintf(stderr, "arith w=%u sgn=%d sub=%d seed=%d: r != a op b\n",
+                    w, sgn, c->sub, s);
+            failures++;
+        }
+        u128 key = (x[0] & 0xff) | ((x[1] & 0xff) << 8) | ((bv & 0xff) << 16);
+        int dup = 0;
+        for (int j = 0; j < ns; j++) if (seen[j] == key) dup = 1;
+        if (!dup) seen[ns++] = key;
+        dvs_solver_reset(ctx);
+    }
+    dvs_solver_free(ctx);
+    if (n_distinct) *n_distinct = ns;
+    return rc;
+}
+
+static void _ar_tests(void) {
+    const u128 B = ((u128)1 << 90) + 7;
+    const u128 M128 = ~(u128)0, M72 = ((u128)1 << 72) - 1;
+    int nd = 0;
+    /* r == a + b, a and b 4 values each: 16 triples (sums of 1 << 90 + ...) */
+    { u128 lo[3] = { 0, B, B }; int sp[3] = { -1, 3, 3 }; AR c = { 0, 0, 0, 0, 0, 0 };
+      CHECK(_ar_solve(100, 0, lo, sp, &c, &nd) == DVS_COMPILE_OK && nd == 16); }
+    /* a - b == r (flipped), 100-bit */
+    { u128 lo[3] = { 0, B, B }; int sp[3] = { -1, 3, 3 }; AR c = { 1, 1, 0, 0, 0, 0 };
+      CHECK(_ar_solve(100, 0, lo, sp, &c, &nd) == DVS_COMPILE_OK && nd == 16); }
+    /* wrap at 128 bits: a in [max-1, max], b in [0, 3] */
+    { u128 lo[3] = { 0, M128 - 1, 0 }; int sp[3] = { -1, 1, 3 }; AR c = { 0, 0, 0, 0, 0, 0 };
+      CHECK(_ar_solve(128, 0, lo, sp, &c, &nd) == DVS_COMPILE_OK && nd == 8); }
+    /* sub below zero, unsigned 100-bit: a in [0, 1], b in [1, 3] */
+    { u128 lo[3] = { 0, 0, 1 }; int sp[3] = { -1, 1, 2 }; AR c = { 1, 0, 0, 0, 0, 0 };
+      CHECK(_ar_solve(100, 0, lo, sp, &c, &nd) == DVS_COMPILE_OK && nd == 6); }
+    /* signed 72-bit across zero: a, b in [-2, 1] */
+    { u128 lo[3] = { 0, M72 - 1, M72 - 1 }; int sp[3] = { -1, 3, 3 };
+      AR c = { 1, 0, 0, 0, 0, 0 };
+      CHECK(_ar_solve(72, 1, lo, sp, &c, &nd) == DVS_COMPILE_OK && nd == 16);
+      c.sub = 0;
+      CHECK(_ar_solve(72, 1, lo, sp, &c, &nd) == DVS_COMPILE_OK && nd == 16); }
+    /* backward: r fixed, a 4 values, b free: b = r - a (4 triples) */
+    { u128 R = ((u128)1 << 99) + 3;
+      u128 lo[3] = { R, B, 0 }; int sp[3] = { 0, 3, -1 }; AR c = { 0, 0, 0, 0, 0, 0 };
+      CHECK(_ar_solve(100, 0, lo, sp, &c, &nd) == DVS_COMPILE_OK && nd == 4);
+      c.sub = 1;
+      CHECK(_ar_solve(100, 0, lo, sp, &c, &nd) == DVS_COMPILE_OK && nd == 4); }
+    /* constant b: a + K, a - (-1) signed (plain constant), wrap */
+    { u128 lo[3] = { 0, B, 0 }; int sp[3] = { -1, 3, -1 };
+      AR c = { 0, 1, 1, ((u128)1 << 80) + 1, 100, 0 };
+      CHECK(_ar_solve(100, 0, lo, sp, &c, &nd) == DVS_COMPILE_OK && nd == 4);
+      u128 lo2[3] = { 0, M128 - 1, 0 }; int sp2[3] = { -1, 1, -1 };
+      AR d = { 0, 0, 1, 5, 8, 0 };
+      CHECK(_ar_solve(128, 0, lo2, sp2, &d, &nd) == DVS_COMPILE_OK && nd == 2);
+      u128 lo3[3] = { 0, M72 - 1, 0 };
+      AR e = { 1, 0, 1, 0xff, 8, 1 };     /* -1 as a signed 8-bit constant */
+      CHECK(_ar_solve(72, 1, lo3, sp, &e, &nd) == DVS_COMPILE_OK && nd == 4); }
+    /* constant b and r fixed to a value no a reaches: unsat */
+    { u128 lo[3] = { 0, B, 0 }; int sp[3] = { 0, 3, -1 };
+      AR c = { 0, 0, 1, 10, 8, 0 };
+      int rc = _ar_solve(100, 0, lo, sp, &c, &nd);
+      CHECK(rc != DVS_COMPILE_OK); }
+    /* all free: r == a + b over 128 bits solves and spreads */
+    { u128 lo[3] = { 0, 0, 0 }; int sp[3] = { -1, -1, -1 }; AR c = { 0, 0, 0, 0, 0, 0 };
+      CHECK(_ar_solve(128, 1, lo, sp, &c, &nd) == DVS_COMPILE_OK && nd > 40); }
+}
 #else
 static void _cmp_tests(void) {}
 static void _vv_tests(void) {}
+static void _ar_tests(void) {}
 #endif
 
 int main(void) {
@@ -473,6 +604,9 @@ int main(void) {
     /* Two wide variables compared (item 4.5): one width and sign only. */
     CHECK(_try(100, 0, WIDE_EQ_WIDE) == DVS_COMPILE_OK);
     _vv_tests();
+
+    /* Wide add/sub, modulo 2^width (item 4.6). */
+    _ar_tests();
 
     /* Other constraints naming a wide variable: refused. */
     CHECK(_try(70, 0, WIDE_EQ_WIDE) == DVS_COMPILE_UNSUPPORTED_WIDTH);
