@@ -209,6 +209,20 @@ First milestone:
     explanations (learning is off with tier-2 vars). test_wide_gate
     `_vv_tests` (counts of distinct pairs, signed across zero, top of range,
     unsat); trap check clean; smt2 output identical to base on 231 files.
+  - 4.6 add and subtract: a top-level `r == a + b` or `r == a - b` (either
+    side of ==), r a tier-2 var, a and b tier-2 vars of r's width and
+    signedness or constants no wider than r (`_wide_arith_match`,
+    dvs_compile.c), compiles to `_fire_wide_arith` (`prop_add_wide_arith`,
+    dvs_prop_templates.c). Arithmetic is modulo 2^width. Propagation works on
+    arcs of the w-bit circle: it derives r from a and b and a/b from r and
+    the other operand, and gives no information when an arc covers every
+    value or crosses the end of the variable's order (unsigned 2^w-1 -> 0,
+    signed max -> min). No explanations (learning is off with tier-2 vars).
+    test_wide_gate `_ar_tests` (forward, backward, wrap at 128 bits, unsigned
+    sub below zero, signed across zero, constants, unsat, all free); trap
+    check clean; smt2 output identical to base on 231 files. Known limit
+    (guess, untested): bound creep such as `a == b + 1 && b == a + 1` may
+    narrow one step per firing before failing.
 
 
 Goal: CDCL handles variables of any width natively, instead of rejecting
