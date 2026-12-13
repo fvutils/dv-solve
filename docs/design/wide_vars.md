@@ -1,0 +1,243 @@
+# Wide (>64-bit) variables in the CDCL solver — plan and status
+
+Plan and status file for the `widevar` branch. Sections 1–4 are the original
+options survey; section 0 tracks what has been done.
+
+## 0. Status
+
+Decided (owner): value layout `DvsBv {uint32_t width; uint32_t flags; uint64_t w[1];}`;
+in-house permissively licensed `dvs_bv` (option A); prototype Option 2 (one
+flow, tagged wide values) first and decide with the A/B data below.
+
+First milestone:
+
+- [ ] 1. Baseline for A/B. Worktree of `32138b2` (the `widevar` head before any
+  wide-var work) at `../dv-solve-widevar-base`, Release build in its `build/`.
+  `32138b2` rather than the merge base `7c010cf`, so that the A/B measures only
+  the wide-var changes, not the three earlier commits on this branch (one of
+  which, `abff2da`, changes CDCL bound ordering). Baseline numbers: pending.
+- [ ] 2. `dvs_bv` library + randomized differential tests (Python ints).
+- [ ] 3. Tag prototype + narrow bit-identity check + A/B. Decision point.
+
+
+Goal: CDCL handles variables of any width natively, instead of rejecting
+`width > 64` at compile time (`DVS_COMPILE_UNSUPPORTED_WIDTH`) and falling back
+to the bit-blaster. Values are stored as
+
+```c
+typedef struct {
+    uint32_t width;
+    uint32_t flags;        /* e.g. signed; spare */
+    uint64_t w[1];         /* little-endian words; ceil(width/64) of them */
+} DvsBv;                   /* 16 bytes: a <=64-bit value lives on the stack */
+```
+
+A `width <= 64` value uses `w[0]` with native operators. A wider one is the same
+header allocated with `ceil(width/64) - 1` extra words (arena or pool, not the
+stack), and goes through a wide-math library. Bits above `width` in the top
+word are kept zero, the same invariant `smt2_eval.c` uses.
+
+## 1. Where things stand
+
+Repo facts, from a survey of `src/c` (≈74k lines):
+
+- **The limit.** `dvs_compile.c` rejects wide vars at :5163, :6197, :6240,
+  :6476 (and all-different over >32-bit vars at :5371). `dvs_engine.c:110-136`
+  falls back to `BITBLAST`; handles route any >64-bit declaration to bit-blast
+  (`dvs_handle.c:166,203`). `dvs_narrow.c` already narrows wide *expressions*
+  over narrow vars into ≤64-bit slices.
+- **Storage scaffolding already exists, unused.** `Variable` has tiers: tier-0
+  ≤32 bits inline `int32 lo/hi`; tier-1 33–64 bits `WideBounds64` in the pool;
+  tier-2 >64 bits `WideBoundsN {n_limbs; lo limbs; hi limbs}` (unsigned,
+  sign in flags) read by `var_lo_wide/var_hi_wide` (`dvs_ctx.h:880-892`).
+  `_init_tier2` is "currently unreachable, kept deliberately".
+  `TRAIL_VALUE_WIDE` and `PROP_FLAG_WIDE_WATCH` are declared "future".
+  **The tier-2 layout is already words-in-a-pool: it matches `DvsBv` minus the
+  header.**
+- **The search side is all `int64_t`.** `Literal {var_id; is_lb; pad[3];
+  int64_t bound}` (`dvs_lcg.h:41`), `TrailEntry.old_value`, `HoleEntry.value`,
+  `KbRec {mask,val}`, `phase_save`/`keep_val`/`box_val`/`enum_vals`,
+  `DiffRel.c`, the value-selector callback. ≈1,100 call sites read or tighten
+  bounds (`var_lo64/var_hi64/ctx_tighten_*`): `dvs_prop_templates.c` 617,
+  `dvs_search.c` 139, `dvs_explain.c` 98, `dvs_placement.c` 83,
+  `dvs_compile.c` 60, rest scattered.
+- **Specialisation is already per width, by hand.** Propagators come as `_32`
+  and `_64` variants (LE/LT/EQ/NE/Add/Mul/Div/Mod/Neg; BAND/BOR/SHL/Concat/
+  BvBin etc. are `_64` only). No macro templating.
+- **Multi-word arithmetic already in the tree:** `smt2/smt2_eval.c:191-390` —
+  add, not, neg, sub, mul (`_mul64`), `_udivrem`, shifts, extend, u/s compare
+  on little-endian `uint64_t` limbs, top bits kept zero. Arena-allocated,
+  static functions. Also `dvs_i128.h`: `__int128` fast path + portable/MSVC
+  path (`DVS_NO_INT128` forces the portable one for testing on Linux).
+  Wide literal parsing/printing (`dvs_text.c:1352-1392`), `ExprConstWide`,
+  `dvs_builder_expr_const_wide`, `dvs_bbsolver_value_wide`, handle-path word
+  I/O — the problem-description side is already wide.
+- **Constraints on the choice:** core is C11 (`project(dv_solve C)`); C++ is
+  only enabled for the optional CaDiCaL backend. Release wheels are built with
+  MSVC (x64): no VLAs, no `__int128`. Project license Apache-2.0.
+
+## 2. Library options
+
+Requirement: permissive license; C (not C++) for the core; **runtime** width;
+modular two's-complement bit-vector semantics (Verilog/SMT-LIB: wrap at
+`width`, signed and unsigned div/rem/compare/shift); operates on
+**caller-provided word arrays**, so it fits `DvsBv` (stack ≤64, arena above)
+without per-value heap allocation. That last point rules out most bignum
+libraries regardless of license.
+
+| Option | License | Lang | Width | BV semantics | Storage | Fit |
+|---|---|---|---|---|---|---|
+| **A. In-house `dvs_bv`** (seeded from `smt2_eval.c`) | Apache-2.0 (ours) | C11 | runtime | yes, by construction | caller `uint64_t[]` | **exact** |
+| B. Yices `bv_constants.c` | BSD-3-Clause (since Yices 2.8.0) | C | runtime | yes | caller `uint32_t*` | good algorithms; 32-bit words, GMP glue to strip |
+| C. Boolector `btorbv.c` (non-GMP path) | MIT | C | runtime | yes | own struct, `uint32_t bits[]`, MSB-first, `BtorMemMgr` | fork-able; archived repo, layout mismatch |
+| D. LLVM `APInt` | Apache-2.0 WITH LLVM-exception | C++17 | runtime | yes (ideal API) | inline ≤64, heap above | C++, ~1 day to unhook from LLVM Support; best **design reference** (its `tc*` word helpers) |
+| E. ckormanyos `wide-integer` | BSL-1.0 | C++14 header | compile-time | yes | inline | C++, compile-time width |
+| F. Boost `cpp_int` (`unchecked` fixed) | BSL-1.0 | C++14 header | compile-time (or arbitrary, heap) | yes when fixed | inline | C++, heavy |
+| G. intx | Apache-2.0 | C++20 | compile-time | unsigned only | inline | no |
+| H. LibTomMath | Unlicense | C | runtime | no (sign/magnitude) | heap per value, 60-bit digits | no |
+| I. imath | MIT | C | runtime | no (sign/magnitude) | heap per value | no |
+| J. Z3 internal mpn/mpz | MIT | C++ | runtime | no (bignum) | Z3 allocators | no |
+
+Ruled out on license: GMP / mini-gmp (LGPL/GPL, per requirement), Verilator
+`VL_*_W` (LGPL-3.0 OR Artistic-2.0 — right semantics, wrong license), STP
+`constantbv` (file header LGPL-2.0+, although STP itself is MIT), cvc5 (GMP or
+CLN). Ruled out on toolchain: C23 `_BitInt(N)` — compile-time width only and
+no MSVC support. Bitwuzla's `BitVector` (MIT) requires GMP above 64 bits.
+
+Notes:
+
+- **What other solvers do.** Yices: own `uint32_t` word arrays plus a separate
+  `bv64_constants` fast path for ≤64 bits — the same split proposed here.
+  Boolector: own `uint32_t` array (GMP optional). Bitwuzla: `uint64_t` inline
+  ≤64, GMP above. Nobody uses a general bignum for BV constants without a
+  masking layer.
+- **No independent benchmarks** of these at 128–1024 bits were found; at those
+  sizes all of them are simple carry loops, and the cost that matters is
+  allocation and dispatch, not the inner loop.
+- **The amount of code is small.** The op set is: add/sub/neg, and/or/xor/not,
+  shl/lshr/ashr (by a value), mul truncated to width (schoolbook, only the low
+  `n` words), udiv/urem (Knuth Algorithm D, as in Hacker's Delight
+  `divmnu64.c`), sdiv/srem/smod via sign fix-up, u/s compare, zext/sext,
+  extract/concat, popcount/clz, from/to `int64`, from/to text. Roughly
+  600–900 lines of C plus tests. `smt2_eval.c` already has most of it.
+- **Portability primitives** needed: 64×64→128 multiply, add-with-carry,
+  128/64 divide. `dvs_i128.h` already provides the `__int128` and portable
+  versions; MSVC x64 has `_umul128`, `_addcarry_u64`, `_udiv128` (VS2019+),
+  ARM64 MSVC has `__umulh` but no `_udiv128` (portable fallback needed).
+
+### Recommendation: A, with B and D as references
+
+Write `src/c/dvs_bv.{h,c}`: functions over `(uint64_t *r, const uint64_t *a,
+const uint64_t *b, uint32_t width)` (mpn-style, caller-owned storage), with
+`DvsBv` as a thin header on top. Start by moving the limb kernels out of
+`smt2_eval.c` (making them non-static, array-based rather than arena-based)
+so the SMT2 evaluator and the solver share one tested implementation. Use
+Yices `bv_constants.c` and APInt's `tc*` routines as algorithm references
+(Knuth D and signed division edge cases); if code is copied rather than
+consulted, record it in a NOTICE (BSD-3 needs the copyright notice; MIT
+likewise). Test against Python ints in a randomized differential test at
+widths {1, 63, 64, 65, 127, 128, 129, 200, 1024}, under both `__int128` and
+`DVS_NO_INT128`.
+
+Why not fork B or C: both use 32-bit words (and Boolector is MSB-first), so
+every hand-off to the solver's 64-bit tier-1 data and to `WideBoundsN` would
+need conversion, and the fork would be most of the work anyway.
+
+## 3. Engine structure: one flow or two?
+
+The question is whether ≤64-bit problems must pay anything for wide support.
+
+**Option 1 — two builds of the CDCL flow** (wide-capable and wide-incapable,
+e.g. by compiling `dvs_search.c`/`dvs_explain.c`/... twice with a macro for
+the value type). Zero cost for narrow problems by construction, but doubles
+the object code of the core, and every macro-templated site must still be
+written width-generically. With ≈1,100 bound-access sites this is the
+largest change and the hardest to keep correct.
+
+**Option 2 — one flow, wide handled by tag (recommended to prototype first).**
+Keep `int64_t` as the inline representation everywhere and make wide values
+*out-of-line*:
+
+- `Literal` has 3 pad bytes: one becomes a `LIT_WIDE` flag, and for a wide
+  literal `bound` holds a pool offset to a `DvsBv` instead of the value. Size
+  stays 16 bytes. Narrow literals are untouched.
+- `TrailEntry` already has `value_size`; `TRAIL_VALUE_WIDE` makes
+  `old_value` a pool offset. Same 32 bytes.
+- `Variable` tier-2 is already pool-based (`WideBoundsN`).
+- Propagators follow the existing pattern: add `_W` variants next to `_32`
+  and `_64`, chosen **at compile time** per constraint from operand widths.
+  The fire functions for narrow constraints do not change at all; there is no
+  per-operation width test in the hot path.
+- Generic code that reads bounds (`dvs_search.c`, `dvs_explain.c`, LCG,
+  placement, shave/reach) gets a branch on the variable's tier where it
+  touches values. For narrow problems that branch is always the same way and
+  well predicted; the risk is code size/inlining, not the branch itself.
+
+The narrow fast path costs one predictable branch at the generic sites and
+nothing in the propagators. Wide-specific code is confined to `_W` propagators,
+`dvs_bv`, and the tier-2 arms of the accessors.
+
+**Option 3 — `DvsBv` everywhere** (all values become `DvsBv`, with
+`if (width <= 64)` inside every operation). Simplest to write, but it widens
+`Literal`/`TrailEntry`/explanations and adds a width test to every operation;
+it is the option most likely to show up in benchmarks.
+
+### Benchmark plan (to decide between 1 and 2 with data)
+
+The decision rests on the cost of Option 2's extra branches for narrow
+problems, so measure that before writing wide propagators:
+
+1. **Prototype the tag only.** Add `LIT_WIDE`/`TRAIL_VALUE_WIDE` handling and
+   the tier branches in the generic accessors, with no `_W` propagators.
+   Narrow behaviour must be bit-identical (same decisions, same solutions for
+   a fixed seed) — check that first.
+2. **A/B** against the current HEAD with the existing harnesses:
+   `python3 -m tests.perf.collect --suites calib,sat-core,rand-core` plus
+   `tests/perf` `ab_compare`, and `bench/simbench` (Release build, serial) on
+   `arith/wide_add_64`, `arith/mul_div_64`, `hard/unique_64`. Also
+   `bench_inproc`/`bench_vlt_replay` for the Verilator path.
+3. **Threshold:** if the narrow slowdown is within noise (say <2% geomean,
+   no single case >5%), take Option 2. If not, look at where (perf annotate),
+   and only then consider Option 1 for the hot files.
+4. **Micro-benchmark `dvs_bv`** separately: ns/op at 65, 128, 256, 1024 bits,
+   with `__int128` and `DVS_NO_INT128`, and vs. `smt2_eval.c`'s current
+   arena-based code.
+
+## 4. Scope if we go ahead (Option A + Option 2)
+
+Rough order; each step testable on its own.
+
+1. `dvs_bv` library + differential tests (Python-int oracle), MSVC build.
+2. Tag prototype + narrow A/B benchmark (above). Decision point.
+3. Enable tier-2 in compile (`_init_tier2`), wide literals/trail/explanations,
+   `var_lo_wide`/`var_hi_wide` tightening.
+4. `_W` propagators, starting with what wide vars are used for in practice
+   (EQ/NE/LE/LT with constants, slices/concat, bitwise, add/sub; then mul,
+   div/mod, shifts). Until a `_W` propagator exists for an operator, compile
+   keeps returning `UNSUPPORTED_WIDTH` and the engine falls back to bit-blast
+   as today — so this can land operator by operator.
+5. Value selection / decisions for wide vars (random value in `[lo, hi]` over
+   words; `phase_save`/`keep_val` arms), known-bits (`KbRec` is one word;
+   wide vars need per-word masks or a pool record).
+6. Public API: `dvs_solver_get_value_wide`/`pin_var_wide`; ctypes in
+   `lib.py`. The handle path is already wide.
+7. Analysis (`dvs_analysis.c`): once CDCL handles wide vars, the per-variable
+   fallback in `analysis.py` (`_split_wide`) can be narrowed to the operators
+   still unsupported.
+
+Open questions:
+
+- Do wide vars in practice need search (CDCL decisions on 128-bit bounds) or
+  mostly equality/slicing that the narrowing pass could split into 64-bit
+  pieces? A survey of the simbench/fw-hdl wide cases would size step 4.
+- Should known-bits become the primary domain for wide vars (bounds on a
+  1024-bit hash value say little)? Bit-blast already wins on hash-like
+  constraints; CDCL on wide vars may be worth it mainly for ranges/slices.
+- `w[1]` trailing-array idiom: fine under GCC/Clang defaults and MSVC, but
+  `-fstrict-flex-arrays=2/3` (GCC 13+/Clang 16+) and `_FORTIFY_SOURCE`/UBSan
+  bounds checks treat `w[1]` as a real one-element array. Either never enable
+  those, or have the kernels take a `uint64_t *` (obtained once from `w`)
+  rather than indexing `v->w[i]`, so the stack case and the heap case share
+  code without tripping bounds checks. (A C11 flexible array member `w[]`
+  would be conforming but has no storage when declared on the stack, which
+  defeats the purpose.)
