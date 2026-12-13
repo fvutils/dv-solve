@@ -77,6 +77,18 @@ First milestone:
     that wide CDCL would replace for this fixture. `tier1/alignedaddr.smt2`
     does not go to the bit-blast engine, so bench_inproc cannot measure it.
 - [ ] 2. `dvs_bv` library + randomized differential tests (Python ints).
+  - [x] `src/c/dvs_bv.{h,c}`: mpn-style kernels over `uint64_t *` words
+    (add/sub/neg/mul, udivrem/sdiv/srem/smod with SMT-LIB total semantics,
+    shl/lshr/ashr, and/or/xor/not, ucmp/scmp/eq, extract/concat/zext/sext,
+    u64 and hex conversion) and the `DvsBv` header. Widths <= 64 use native
+    ops; <= 128 use `unsigned __int128` unless `DVS_NO_INT128`. Division
+    above 128 bits: one-word divisor by short division (needs `__int128`),
+    else bit-serial restoring division (O(width^2/64); Knuth D is a later
+    speed-up if wide division matters). Ops alias-safe except `concat`'s
+    `hi`. Smoke test `test_dvs_bv` and `test_dvs_bv_noint128` (also clean
+    under ASan/UBSan).
+  - [ ] Randomized differential tests vs Python ints, both builds.
+  - [ ] SMT2 evaluator switched to `dvs_bv`; micro-benchmark.
 - [ ] 3. Tag prototype + narrow bit-identity check + A/B. Decision point.
 
 

@@ -260,6 +260,7 @@ set(DVS_SOURCES
     src/c/dvs_bbword.c
     src/c/dvs_thread.c
     src/c/dvs_arena.c
+    src/c/dvs_bv.c
     src/c/dvs_bvdom.c
     src/c/dvs_bvbounds.c
     src/c/dvs_oracle_core.c
@@ -796,6 +797,17 @@ add_executable(test_dvs_bvdom tests/c/test_dvs_bvdom.c)
 target_link_libraries(test_dvs_bvdom PRIVATE dv_solve)
 target_include_directories(test_dvs_bvdom PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
 add_test(NAME test_dvs_bvdom COMMAND test_dvs_bvdom)
+
+add_executable(test_dvs_bv tests/c/test_dvs_bv.c)
+target_link_libraries(test_dvs_bv PRIVATE dv_solve)
+target_include_directories(test_dvs_bv PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
+add_test(NAME test_dvs_bv COMMAND test_dvs_bv)
+
+# Same test on the portable word loops only (no unsigned __int128).
+add_executable(test_dvs_bv_noint128 tests/c/test_dvs_bv.c src/c/dvs_bv.c)
+target_compile_definitions(test_dvs_bv_noint128 PRIVATE DVS_NO_INT128)
+target_include_directories(test_dvs_bv_noint128 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
+add_test(NAME test_dvs_bv_noint128 COMMAND test_dvs_bv_noint128)
 
 add_executable(test_prop_exhaustive tests/c/test_prop_exhaustive.c)
 target_link_libraries(test_prop_exhaustive PRIVATE dv_solve)
