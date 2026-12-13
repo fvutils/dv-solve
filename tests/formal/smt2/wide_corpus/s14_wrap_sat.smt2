@@ -1,0 +1,8 @@
+(set-logic QF_BV)
+(declare-const base (_ BitVec 128))
+(declare-const len (_ BitVec 16))
+(assert (bvuge len #x0014))
+(assert (bvuge base #xfffffffffffffffffffffffffffffff5))
+(assert (bvule (bvadd base ((_ zero_extend 112) len)) #x80000000000000000000000000000000))
+(check-sat)
+(get-value (base len))

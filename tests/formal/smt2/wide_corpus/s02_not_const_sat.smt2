@@ -1,0 +1,6 @@
+(set-logic QF_BV)
+(declare-const key (_ BitVec 256))
+(assert (distinct key #x0000000000000000000000000000000000000000000000000000000000000000))
+(assert (distinct key #xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff))
+(check-sat)
+(get-value (key))

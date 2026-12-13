@@ -1,0 +1,8 @@
+(set-logic QF_BV)
+(declare-const addr (_ BitVec 128))
+(declare-const x (_ BitVec 128))
+(assert (= ((_ extract 5 0) addr) #b000000))
+(assert (= (bvand x #x0000000000000000000000000000003f) #x00000000000000000000000000000000))
+(assert (bvugt x #x00000000040000000000000000001000))
+(assert (bvult x #x00000000040000000000000000001040))
+(check-sat)

@@ -1,0 +1,8 @@
+(set-logic QF_BV)
+(declare-const mode (_ BitVec 2))
+(declare-const key (_ BitVec 256))
+(assert (=> (= mode #b00) (= key #x0000000000000000000000000000000000000000000000000000000000000000)))
+(assert (=> (= mode #b01) (= key #xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff)))
+(assert (= mode #b00))
+(assert (distinct key #x0000000000000000000000000000000000000000000000000000000000000000))
+(check-sat)

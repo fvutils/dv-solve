@@ -1,0 +1,7 @@
+(set-logic QF_BV)
+(declare-const v0 (_ BitVec 96))
+(declare-const v1 (_ BitVec 96))
+(assert (= v1 v0))
+(assert (bvult v0 v1))
+(check-sat)
+(get-value (v0 v1))

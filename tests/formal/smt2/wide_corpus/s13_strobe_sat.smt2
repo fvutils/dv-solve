@@ -1,0 +1,8 @@
+(set-logic QF_BV)
+(declare-const data (_ BitVec 128))
+(declare-const strb (_ BitVec 128))
+(assert (= (bvand data (bvnot strb)) #x00000000000000000000000000000000))
+(assert (= strb #x00000000000000ff0000000000000000))
+(assert (distinct data #x00000000000000000000000000000000))
+(check-sat)
+(get-value (data strb))

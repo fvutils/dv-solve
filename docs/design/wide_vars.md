@@ -308,9 +308,17 @@ A. Wide-variable test and benchmark corpus
   forums, tool tests and fuzzing.
 - [x] A2 Classify the shapes by operator (compare, add/sub, bitwise, shifts,
   extract/concat, mul, inside/dist, unique, arrays of wide) -> operator priority.
-- [ ] A3 Corpus as tests: smt2 files and Python/API cases with expected
+- [x] A3 Corpus as tests: smt2 files and Python/API cases with expected
   sat/unsat, models checked against the bit-blaster or Python; the 91
   wrap-around fuzz unknowns as regression cases.
+  Done as smt2 only (`tests/formal/smt2/wide_corpus/`, run by
+  `tests/formal/test_wide_corpus.py`): 24 shape files (S1-S3, S5-S10, S13,
+  S14, S17; sat/unsat pairs) and the 91 fuzz unknowns; answers checked against
+  z3 and the bit-blaster, models re-solved with z3. Python/API cases left out:
+  the API reaches the same engines. Finding: CDCL (no fallback) answers only
+  S5 (range); it refuses >128-bit vars, n-ary `distinct`, `extract`,
+  `concat`, `bvand`, a wide `=` under `=>`, and the 129-bit no-wrap add; these
+  are listed in `cdcl_unknown.txt` (xfail) so B/C work shows up as removals.
 - [ ] A4 Perf suite running every corpus case on CDCL and on the bit-blaster
   (A/B-able), with a baseline record.
 
