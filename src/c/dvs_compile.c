@@ -6792,24 +6792,47 @@ static void _kw_root(KnownWalk *w, dvs_expr_t root) {
 
 /* Walk everything in `sp` that names variables: constraints, softs,
  * alldiffs, sources and dists. Stops at the first `bad`. */
+/* One top-level constraint root for _kw_problem (a conjunct of a root's
+ * AND spine: _compile_constraint compiles each conjunct as a root). */
+static void _kw_top(KnownWalk *w, dvs_problem_t *sp, dvs_expr_t root) {
+    uint32_t wv, wy; dvs_binop_t wop; uint64_t kw[2];
+    uint32_t sid[3]; uint64_t ak[3][2]; int sub;
+    /* `v == concat(...)` of a split (scanning: splittable) v names only
+     * narrow leaves; _compile_constraint lowers it per limb. */
+    DvsCatScan cat = { .ctx = w->ctx, .wid = w->wid, .cand = w->cand, .n = w->hi };
+    int is_cat = (w->wide == 1 || w->wide == 3)
+        && _split_cat_match(&cat, sp, root, &wv) != 0;
+    uint64_t skv[DVS_SPLIT_K_MAX];
+    if (!is_cat && (w->wide == 1 || w->wide == 3))
+        is_cat = _split_cmp_match(&cat, sp, root, &wv, &wy, &wop, skv);
+    if (!is_cat
+            && !(w->wide == 1 && (_wide_cmp_match(w->ctx, sp, root, &wv, &wop, kw)
+                           || _wide_vv_match(w->ctx, sp, root, &wv, &wy, &wop)
+                           || _wide_arith_match(w->ctx, sp, root, sid, ak, &sub))))
+        _kw_root(w, root);
+}
+
 static void _kw_problem(KnownWalk *w, dvs_problem_t *sp) {
     for (dvs_expr_t c = sp->constraints_head; c != EXPR_NULL && !w->bad && !w->oom; ) {
         const ConstraintSpec *cs = (const ConstraintSpec *)dvs_pool_ptr(&sp->pool, c);
-        uint32_t wv, wy; dvs_binop_t wop; uint64_t kw[2];
-        uint32_t sid[3]; uint64_t ak[3][2]; int sub;
-        /* `v == concat(...)` of a split (scanning: splittable) v names only
-         * narrow leaves; _compile_constraint lowers it per limb. */
-        DvsCatScan cat = { .ctx = w->ctx, .wid = w->wid, .cand = w->cand, .n = w->hi };
-        int is_cat = (w->wide == 1 || w->wide == 3)
-            && _split_cat_match(&cat, sp, cs->root, &wv) != 0;
-        uint64_t skv[DVS_SPLIT_K_MAX];
-        if (!is_cat && (w->wide == 1 || w->wide == 3))
-            is_cat = _split_cmp_match(&cat, sp, cs->root, &wv, &wy, &wop, skv);
-        if (!is_cat
-                && !(w->wide == 1 && (_wide_cmp_match(w->ctx, sp, cs->root, &wv, &wop, kw)
-                               || _wide_vv_match(w->ctx, sp, cs->root, &wv, &wy, &wop)
-                               || _wide_arith_match(w->ctx, sp, cs->root, sid, ak, &sub))))
-            _kw_root(w, cs->root);
+        /* Walk the AND spine (item B3: the frontend writes an n-ary
+         * `distinct` as an AND of !=); past the stack, the rest whole. */
+        dvs_expr_t stk[64];
+        uint32_t n = 0;
+        stk[n++] = cs->root;
+        while (n > 0 && !w->bad && !w->oom) {
+            dvs_expr_t r = stk[--n];
+            const ExprBinary *b = (r != EXPR_NULL
+                && *(ExprKind *)dvs_pool_ptr(&sp->pool, r) == EXPR_BINARY)
+                ? (const ExprBinary *)dvs_pool_ptr(&sp->pool, r) : NULL;
+            if (b && b->op == DVS_BIN_AND && n + 2 <= 64) {
+                stk[n++] = b->rhs;
+                stk[n++] = b->lhs;
+                continue;
+            }
+            if (b && b->op == DVS_BIN_AND) _kw_root(w, r);
+            else _kw_top(w, sp, r);
+        }
         c = cs->next;
     }
     for (dvs_expr_t c = sp->softs_head; c != EXPR_NULL && !w->bad && !w->oom; ) {
