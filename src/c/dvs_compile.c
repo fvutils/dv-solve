@@ -15,11 +15,6 @@
 /* Internal helpers                                                    */
 /* ------------------------------------------------------------------ */
 
-/** Number of 64-bit limbs needed for `width` bits. */
-static uint32_t _n_limbs(uint32_t width) {
-    return (width + 63u) / 64u;
-}
-
 /** Initialise a tier-0 Variable (width ≤ 32). */
 static void _init_tier0(Variable *v, uint32_t width, uint8_t flags,
                          int64_t lo, int64_t hi) {
@@ -81,60 +76,9 @@ static int _init_const_singleton(dvs_ctx_t *ctx, Variable *v, int64_t cv,
     return _init_tier1(ctx, v, width, flags, cv, cv);
 }
 
-/** Initialise a tier-2 Variable (> 64 bits); allocates WideBoundsN.
- *
- * CURRENTLY UNREACHABLE, and kept deliberately. Every caller now returns
- * DVS_COMPILE_UNSUPPORTED_WIDTH instead, because the rest of the engine cannot
- * search what this sets up: trail_record_lb/ub refuse tier-2, and
- * var_lo64/var_hi64 had no tier-2 arm. This is the storage half of "Phase 6"
- * and is the right starting point when the search half is written -- the
- * alternative, deleting it, would lose the limb layout and the sign-extension
- * rules with it. Do not call it without also making the bound accessors and
- * the trail handle tier-2, or constraints will compile and go unenforced.
- */
-static int _init_tier2(dvs_ctx_t *ctx, Variable *v, uint32_t width,
-                        uint8_t flags, int64_t lo, int64_t hi) {
-    uint32_t n = _n_limbs(width);
-    /* Header + 2 limb arrays */
-    uint32_t total = (uint32_t)sizeof(WideBoundsN) + 2u * n * (uint32_t)sizeof(uint64_t);
-    uint32_t ref = dvs_spool_alloc(&ctx->pool, total,
-                                  (uint32_t)_Alignof(WideBoundsN));
-    if (ref == EXPR_NULL) return -1;
-
-    WideBoundsN *wn = (WideBoundsN *)dvs_spool_ptr(&ctx->pool, ref);
-    wn->n_limbs = n;
-    wn->_pad    = 0;
-
-    uint64_t *lo_limbs = (uint64_t *)(wn + 1);
-    uint64_t *hi_limbs = lo_limbs + n;
-
-    /* Zero-initialise all limbs first */
-    memset(lo_limbs, 0, 2u * n * sizeof(uint64_t));
-
-    /* Store lo / hi in the first limb (for the common ≤128-bit case) */
-    if (lo >= 0 || (flags & VAR_SIGNED)) {
-        lo_limbs[0] = (uint64_t)lo;
-        hi_limbs[0] = (uint64_t)hi;
-        /* Sign-extend negative values across remaining limbs */
-        if ((flags & VAR_SIGNED) && lo < 0) {
-            for (uint32_t i = 1; i < n; i++) lo_limbs[i] = ~(uint64_t)0;
-        }
-        if ((flags & VAR_SIGNED) && hi < 0) {
-            for (uint32_t i = 1; i < n; i++) hi_limbs[i] = ~(uint64_t)0;
-        }
-    } else {
-        lo_limbs[0] = (uint64_t)lo;
-        hi_limbs[0] = (uint64_t)hi;
-    }
-
-    v->lo           = 0;
-    v->hi           = 0;
-    v->holes_offset = ref;
-    v->width        = width;
-    v->flags        = (uint8_t)((flags & ~VAR_TIER1) | VAR_TIER2);
-    v->_pad         = 0;
-    return 0;
-}
+/* Tier-2 (> 64-bit) variables are set up by dvs_var_init_wide (dvs_wide.c),
+ * which every caller here still declines to use: the search has no wide
+ * propagators yet, so they return DVS_COMPILE_UNSUPPORTED_WIDTH instead. */
 
 /* ------------------------------------------------------------------ */
 /* Helper: should a variable use 64-bit propagators?                   */

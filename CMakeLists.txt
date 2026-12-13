@@ -261,6 +261,7 @@ set(DVS_SOURCES
     src/c/dvs_thread.c
     src/c/dvs_arena.c
     src/c/dvs_bv.c
+    src/c/dvs_wide.c
     src/c/dvs_bvdom.c
     src/c/dvs_bvbounds.c
     src/c/dvs_oracle_core.c
@@ -802,6 +803,11 @@ add_executable(test_dvs_bv tests/c/test_dvs_bv.c)
 target_link_libraries(test_dvs_bv PRIVATE dv_solve)
 target_include_directories(test_dvs_bv PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
 add_test(NAME test_dvs_bv COMMAND test_dvs_bv)
+
+add_executable(test_wide_trail tests/c/test_wide_trail.c)
+target_link_libraries(test_wide_trail PRIVATE dv_solve)
+target_include_directories(test_wide_trail PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
+add_test(NAME test_wide_trail COMMAND test_wide_trail)
 
 # Same test on the portable word loops only (no unsigned __int128).
 add_executable(test_dvs_bv_noint128 tests/c/test_dvs_bv.c src/c/dvs_bv.c)

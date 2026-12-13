@@ -7,6 +7,7 @@
 #include "dvs_explain.h"
 #include "dvs_propagator.h"
 #include "dvs_trail.h"
+#include "dvs_wide.h"
 
 /* Is literal `a` already implied by an earlier learnt-buffer literal on the
  * same variable (within [0, learnt_idx), skipping skip_idx)? Extracted from a
@@ -677,6 +678,8 @@ static void _set_bound(dvs_ctx_t *ctx, uint32_t var_id, uint8_t kind, int64_t va
     } else if (VAR_IS_TIER1(v->flags)) {
         WideBounds64 *wb = (WideBounds64 *)dvs_spool_ptr(&ctx->pool, v->holes_offset);
         if (kind == TRAIL_LB) wb->lo = val; else wb->hi = val;
+    } else {                       /* tier-2: val points at the words */
+        dvs_var_set_wide(ctx, v, kind == TRAIL_LB, (const uint64_t *)(intptr_t)val);
     }
 }
 

@@ -29,7 +29,8 @@ typedef enum {
 typedef enum {
     TRAIL_VALUE_32   = 0,  /* old_value is a 32-bit quantity */
     TRAIL_VALUE_64   = 1,  /* old_value is a 64-bit quantity */
-    TRAIL_VALUE_WIDE = 2,  /* future: wide (>64-bit) variable */
+    TRAIL_VALUE_WIDE = 2,  /* tier-2 (>64-bit) variable: old_value is a
+                            * pointer to the old bound's words */
 } TrailValueSize;
 
 /* ------------------------------------------------------------------ */
@@ -130,6 +131,18 @@ int trail_record_lb(dvs_ctx_t *ctx, uint32_t var_id, int64_t new_lb);
  * Record (and apply) an upper-bound tightening on `var_id`.
  */
 int trail_record_ub(dvs_ctx_t *ctx, uint32_t var_id, int64_t new_ub);
+
+/**
+ * Record (and apply) a bound tightening on a tier-2 (> 64-bit) variable.
+ * `new_val` is a width-bit pattern of ceil(width/64) words (see dvs_wide.h).
+ * The entry has value_size TRAIL_VALUE_WIDE and old_value points at a copy
+ * of the old bound's words, allocated in the dynamic stack just after the
+ * entry, so the backtrack that drops the entry frees it too.
+ *
+ * @return 0, or -1 if the dynamic stack is full or the variable is not tier-2.
+ */
+int trail_record_lb_wide(dvs_ctx_t *ctx, uint32_t var_id, const uint64_t *new_val);
+int trail_record_ub_wide(dvs_ctx_t *ctx, uint32_t var_id, const uint64_t *new_val);
 
 /**
  * Record (and mark) a value removal (hole) on `var_id`.

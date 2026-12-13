@@ -3,6 +3,7 @@
 #include "dvs_ctx.h"
 #include "dvs_lcg.h"
 #include "dvs_kb.h"
+#include "dvs_wide.h"
 
 /* ------------------------------------------------------------------ */
 /* Internal helpers                                                    */
@@ -58,7 +59,7 @@ int trail_record_lb(dvs_ctx_t *ctx, uint32_t var_id, int64_t new_lb) {
         vsize   = TRAIL_VALUE_64;
         wb->lo  = new_lb;
     } else {
-        return -1; /* tier-2: Phase 6 */
+        return -1; /* tier-2: trail_record_lb_wide/ub_wide */
     }
 
     TrailEntry *e = _alloc_entry(ctx);
@@ -97,7 +98,7 @@ int trail_record_ub(dvs_ctx_t *ctx, uint32_t var_id, int64_t new_ub) {
         vsize   = TRAIL_VALUE_64;
         wb->hi  = new_ub;
     } else {
-        return -1; /* tier-2: Phase 6 */
+        return -1; /* tier-2: trail_record_lb_wide/ub_wide */
     }
 
     TrailEntry *e = _alloc_entry(ctx);
@@ -113,6 +114,44 @@ int trail_record_ub(dvs_ctx_t *ctx, uint32_t var_id, int64_t new_ub) {
     _push_entry(ctx, e);
     if (ctx->mrv_valid) dvs_mrv_touch(ctx, var_id);
     return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Record a tier-2 bound tightening                                    */
+/* ------------------------------------------------------------------ */
+
+static int _record_wide(dvs_ctx_t *ctx, uint32_t var_id, int is_lb,
+                        const uint64_t *new_val) {
+    Variable *v = &ctx->vars[var_id];
+    if (!VAR_IS_TIER2(v->flags)) return -1;
+    uint32_t nl = var_wide_nl(v);
+    TrailEntry *e = _alloc_entry(ctx);
+    if (!e) return -1;
+    uint64_t *old = (uint64_t *)dvs_stack_alloc(
+        ctx->dynamic, nl * sizeof(uint64_t), _Alignof(uint64_t));
+    if (!old) return -1;
+    uint64_t *cur = is_lb ? var_lo_wide_mut(ctx, v) : var_hi_wide_mut(ctx, v);
+    memcpy(old, cur, nl * sizeof(uint64_t));
+    memcpy(cur, new_val, nl * sizeof(uint64_t));
+
+    e->var_id         = var_id;
+    e->kind           = is_lb ? TRAIL_LB : TRAIL_UB;
+    e->value_size     = TRAIL_VALUE_WIDE;
+    e->decision_level = (uint16_t)ctx->decision_level;
+    e->old_value      = (int64_t)(intptr_t)old;
+    e->prop_ref       = ctx->current_prop_ref;
+    e->flags          = ctx->current_trail_flags;
+    _push_entry(ctx, e);
+    if (ctx->mrv_valid) dvs_mrv_touch(ctx, var_id);
+    return 0;
+}
+
+int trail_record_lb_wide(dvs_ctx_t *ctx, uint32_t var_id, const uint64_t *new_val) {
+    return _record_wide(ctx, var_id, 1, new_val);
+}
+
+int trail_record_ub_wide(dvs_ctx_t *ctx, uint32_t var_id, const uint64_t *new_val) {
+    return _record_wide(ctx, var_id, 0, new_val);
 }
 
 /* ------------------------------------------------------------------ */
@@ -186,7 +225,8 @@ void trail_backtrack(dvs_ctx_t *ctx, uint32_t target_level) {
     /* Walk the trail backward and undo each change */
     while (e != stop) {
         Variable *v = &ctx->vars[e->var_id];
-        if (cdb && (e->kind == TRAIL_LB || e->kind == TRAIL_UB))
+        if (cdb && (e->kind == TRAIL_LB || e->kind == TRAIL_UB) &&
+            e->value_size != TRAIL_VALUE_WIDE)   /* wide lits: item 3.1b */
             clause_db_unbound(cdb, v, e->var_id, e->kind == TRAIL_LB, e->old_value);
 
         switch ((TrailKind)e->kind) {
@@ -197,6 +237,8 @@ void trail_backtrack(dvs_ctx_t *ctx, uint32_t target_level) {
                 WideBounds64 *wb =
                     (WideBounds64 *)dvs_spool_ptr(&ctx->pool, v->holes_offset);
                 wb->lo = e->old_value;
+            } else {
+                dvs_var_set_wide(ctx, v, 1, (const uint64_t *)(intptr_t)e->old_value);
             }
             break;
 
@@ -207,6 +249,8 @@ void trail_backtrack(dvs_ctx_t *ctx, uint32_t target_level) {
                 WideBounds64 *wb =
                     (WideBounds64 *)dvs_spool_ptr(&ctx->pool, v->holes_offset);
                 wb->hi = e->old_value;
+            } else {
+                dvs_var_set_wide(ctx, v, 0, (const uint64_t *)(intptr_t)e->old_value);
             }
             break;
 
