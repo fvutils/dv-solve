@@ -776,6 +776,12 @@ size_t dvs_handle_export_state(const dvs_handle_t *h, int64_t *buf, size_t cap) 
         const Clause *cl = lcg->clause_db.clauses[i];
         if (!cl) continue;
         const Literal *l = (const Literal *)(cl + 1);
+        {   /* A wide literal's bound is an offset into this ctx's word
+             * table: not portable, so such clauses are not exported. */
+            uint32_t j = 0;
+            while (j < cl->n_lits && !(l[j].lflags & LIT_WIDE)) j++;
+            if (j < cl->n_lits) continue;
+        }
         PUT(cl->n_lits);
         PUT(cl->lbd);
         for (uint32_t j = 0; j < cl->n_lits; j++) {

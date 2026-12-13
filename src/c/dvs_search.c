@@ -97,7 +97,8 @@ static int _sc_fork_solve(dvs_ctx_t *ctx, const Literal *assume, uint32_t n,
         trail_backtrack(ctx, ctx->search_base);
         PropResult pr = PROP_OK;
         for (uint32_t i = 0; i < n && pr == PROP_OK; i++)
-            pr = assume[i].is_lb ? ctx_tighten_lb64(ctx, assume[i].var_id, assume[i].bound)
+            pr = (assume[i].lflags & LIT_WIDE) ? clause_tighten_wide(ctx, assume[i])
+               : assume[i].is_lb ? ctx_tighten_lb64(ctx, assume[i].var_id, assume[i].bound)
                                  : ctx_tighten_ub64(ctx, assume[i].var_id, assume[i].bound);
         if (pr != PROP_OK) _exit(20);
         dvs_solve_opts_t o;
@@ -218,7 +219,8 @@ static void _step_check_learnt(dvs_ctx_t *ctx, const Literal *lits, uint32_t n,
      * excludes nothing: the search re-derives the same conflict for ever. */
     for (uint32_t i = 0; i < n; i++) {
         const Variable *v = &ctx->vars[lits[i].var_id];
-        int is_false = lits[i].is_lb
+        int is_false = (lits[i].lflags & LIT_WIDE) ? literal_wide_is_false(ctx, lits[i])
+            : lits[i].is_lb
             ? var_b_lt(v, var_hi64(ctx, v), lits[i].bound)
             : var_b_gt(v, var_lo64(ctx, v), lits[i].bound);
         if (!is_false) {

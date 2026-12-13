@@ -409,6 +409,17 @@ int literal_wide_is_false(const dvs_ctx_t *ctx, Literal lit);
  * pattern `val`? Is `a` strictly stronger than `b` (same var, direction)? */
 int literal_wide_holds(const dvs_ctx_t *ctx, Literal lit, const uint64_t *val);
 int literal_wide_stronger(const dvs_ctx_t *ctx, Literal a, Literal b);
+/* Is (A \/ B) a tautology, A a lower and B an upper wide bound on one
+ * variable? Are two literals identical (wide words compared)? */
+int literal_wide_taut(const dvs_ctx_t *ctx, Literal A, Literal B);
+int literal_wide_same(const dvs_ctx_t *ctx, Literal a, Literal b);
+/* Copy a tier-2 variable's current lower (is_lb) or upper bound to the end
+ * of ctx->wlit; returns the word offset, or -1 when out of memory. */
+int64_t dvs_wide_save(dvs_ctx_t *ctx, const Variable *v, int is_lb);
+/* Enforce wide `lit` (a clause's unit literal): tighten its variable's bound
+ * to the literal's (strict => +/-1), trail it, wake watchers and notify the
+ * clause DB. PROP_CONFLICT when the domain empties. dvs_wide.c. */
+PropResult clause_tighten_wide(dvs_ctx_t *ctx, Literal lit);
 /* Make the wide literal `var_id >= words` (is_lb) or `<= words`, strict
  * (> / <) when `strict`; the words are copied into ctx->wlit. 0, or -1 when
  * out of memory. */

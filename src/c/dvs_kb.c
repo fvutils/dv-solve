@@ -122,6 +122,7 @@ static int _down(uint64_t z, uint64_t km, uint64_t kv, uint64_t wm, uint64_t *ou
 }
 
 static int _stronger(const dvs_ctx_t *ctx, Literal a, Literal b) {
+    assert(!((a.lflags | b.lflags) & LIT_WIDE));   /* known bits: <= 64-bit vars */
     const Variable *v = &ctx->vars[a.var_id];
     return a.is_lb ? var_b_gt(v, a.bound, b.bound) : var_b_lt(v, a.bound, b.bound);
 }

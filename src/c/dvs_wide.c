@@ -4,6 +4,9 @@
 #include <string.h>
 #include "dvs_wide.h"
 #include "dvs_lcg.h"
+#include "dvs_trail.h"
+
+void ctx_wake_var(dvs_ctx_t *ctx, uint32_t var_id);   /* dvs_propagate.c */
 
 int dvs_var_init_wide(dvs_ctx_t *ctx, Variable *v, uint32_t width,
                       uint8_t flags, const uint64_t *lo, const uint64_t *hi) {
@@ -55,10 +58,7 @@ void dvs_var_set_wide(dvs_ctx_t *ctx, const Variable *v, int is_lb,
 /* Wide literals                                                        */
 /* ------------------------------------------------------------------ */
 
-int dvs_wide_lit(dvs_ctx_t *ctx, uint32_t var_id, int is_lb, int strict,
-                 const uint64_t *words, Literal *out) {
-    const Variable *v = &ctx->vars[var_id];
-    uint32_t nl = var_wide_nl(v);
+static int _wlit_reserve(dvs_ctx_t *ctx, uint32_t nl) {
     if (ctx->wlit_n + nl > ctx->wlit_cap) {
         uint32_t cap = ctx->wlit_cap ? 2u * ctx->wlit_cap : 64u;
         while (cap < ctx->wlit_n + nl) cap *= 2u;
@@ -68,6 +68,24 @@ int dvs_wide_lit(dvs_ctx_t *ctx, uint32_t var_id, int is_lb, int strict,
         ctx->wlit = p;
         ctx->wlit_cap = cap;
     }
+    return 0;
+}
+
+int64_t dvs_wide_save(dvs_ctx_t *ctx, const Variable *v, int is_lb) {
+    uint32_t nl = var_wide_nl(v);
+    if (_wlit_reserve(ctx, nl)) return -1;
+    memcpy(ctx->wlit + ctx->wlit_n, is_lb ? var_lo_wide(ctx, v) : var_hi_wide(ctx, v),
+           nl * sizeof(uint64_t));
+    int64_t off = (int64_t)ctx->wlit_n;
+    ctx->wlit_n += nl;
+    return off;
+}
+
+int dvs_wide_lit(dvs_ctx_t *ctx, uint32_t var_id, int is_lb, int strict,
+                 const uint64_t *words, Literal *out) {
+    const Variable *v = &ctx->vars[var_id];
+    uint32_t nl = var_wide_nl(v);
+    if (_wlit_reserve(ctx, nl)) return -1;
     memcpy(ctx->wlit + ctx->wlit_n, words, nl * sizeof(uint64_t));
     out->var_id  = var_id;
     out->is_lb   = is_lb ? 1 : 0;
@@ -114,4 +132,72 @@ int literal_wide_stronger(const dvs_ctx_t *ctx, Literal a, Literal b) {
     if (var_wide_lt(v, x, y)) return 1;
     if (var_wide_lt(v, y, x)) return 0;
     return sa && !sb;
+}
+
+/* Bound words of a strict wide literal moved to the non-strict form:
+ * x > B  ==>  x >= B+1,  x < B  ==>  x <= B-1 (width-bit modular; the
+ * caller detects the wrap at the representable edge). */
+static void _wide_step(const Variable *v, uint64_t *w, int up) {
+    uint32_t nl = var_wide_nl(v);
+    for (uint32_t i = 0; i < nl; i++) {
+        if (up) { if (++w[i] != 0) break; }
+        else    { if (w[i]-- != 0) break; }
+    }
+    uint32_t r = (uint32_t)v->width & 63u;
+    if (r) w[nl - 1] &= ((uint64_t)1 << r) - 1u;
+}
+
+PropResult clause_tighten_wide(dvs_ctx_t *ctx, Literal lit) {
+    if (literal_wide_is_true(ctx, lit)) return PROP_OK;
+    const Variable *v = &ctx->vars[lit.var_id];
+    uint32_t nl = var_wide_nl(v);
+    uint64_t nb[1024];                       /* width is uint16_t: <= 1024 words */
+    const uint64_t *b = literal_wide_words(ctx, lit);
+    memcpy(nb, b, nl * sizeof(uint64_t));
+    if (lit.lflags & LIT_STRICT) {
+        _wide_step(v, nb, lit.is_lb);
+        /* x > max or x < min: wrapped past the edge, domain empty */
+        if (lit.is_lb ? !var_wide_lt(v, b, nb) : !var_wide_lt(v, nb, b))
+            return PROP_CONFLICT;
+    }
+    int rc = lit.is_lb ? trail_record_lb_wide(ctx, lit.var_id, nb)
+                       : trail_record_ub_wide(ctx, lit.var_id, nb);
+    if (rc != 0) return PROP_CONFLICT;
+    if (var_wide_lt(v, var_hi_wide(ctx, v), var_lo_wide(ctx, v)))
+        return PROP_CONFLICT;
+    if (ctx->watcher_heads) ctx_wake_var(ctx, lit.var_id);
+    if (!ctx->lcg) return PROP_OK;
+    LCGCtx *lcg = (LCGCtx *)ctx->lcg;
+    if (!lcg->enabled) return PROP_OK;
+    return lit.is_lb ? clause_notify_lb(&lcg->clause_db, ctx, lit.var_id, 0)
+                     : clause_notify_ub(&lcg->clause_db, ctx, lit.var_id, 0);
+}
+
+/* Is the clause (A \/ B) a tautology, A = x >= a (x > a), B = x <= b
+ * (x < b) on the same tier-2 variable? It is when no value falsifies both:
+ * the lowest value with B false, lo, lies above the highest with A false, hi. */
+int literal_wide_taut(const dvs_ctx_t *ctx, Literal A, Literal B) {
+    const Variable *v = &ctx->vars[A.var_id];
+    uint32_t nl = var_wide_nl(v);
+    uint64_t lo[1024], hi[1024];
+    const uint64_t *a = literal_wide_words(ctx, A), *b = literal_wide_words(ctx, B);
+    memcpy(lo, b, nl * sizeof(uint64_t));
+    memcpy(hi, a, nl * sizeof(uint64_t));
+    if (!(B.lflags & LIT_STRICT)) {          /* B false: x > b, lo = b+1 */
+        _wide_step(v, lo, 1);
+        if (!var_wide_lt(v, b, lo)) return 1;    /* b = max: B always true */
+    }
+    if (!(A.lflags & LIT_STRICT)) {          /* A false: x < a, hi = a-1 */
+        _wide_step(v, hi, 0);
+        if (!var_wide_lt(v, hi, a)) return 1;    /* a = min: A always true */
+    }
+    return var_wide_lt(v, hi, lo);
+}
+
+/* Same literal: same variable, direction, strictness and bound words. */
+int literal_wide_same(const dvs_ctx_t *ctx, Literal a, Literal b) {
+    if (a.var_id != b.var_id || a.is_lb != b.is_lb || a.lflags != b.lflags) return 0;
+    if (!(a.lflags & LIT_WIDE)) return a.bound == b.bound;
+    return memcmp(literal_wide_words(ctx, a), literal_wide_words(ctx, b),
+                  var_wide_nl(&ctx->vars[a.var_id]) * sizeof(uint64_t)) == 0;
 }

@@ -869,6 +869,10 @@ void _verify_explanation(const dvs_ctx_t *ctx,
 
         /* Check that the literal is true under current bounds */
         const Variable *v = &ctx->vars[lit->var_id];
+        if (lit->lflags & LIT_WIDE) {
+            assert(literal_wide_is_true(ctx, *lit));
+            continue;
+        }
         if (lit->is_lb) {
             /* x >= bound should be true: var_lo >= bound */
             int64_t lo = var_lo64(ctx, v);

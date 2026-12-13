@@ -156,9 +156,87 @@ static void _run(uint32_t width) {
     free(buf);
 }
 
+/* Clauses over wide literals: a narrow event makes a wide literal unit
+ * (_check_clause -> clause_tighten_wide), a wide event wakes a wide watch
+ * list (_check_watch_wide), a strict bound past the edge is a conflict,
+ * and backtrack undoes all of it. */
+static void _clauses(uint32_t width) {
+    dvs_builder_t *b = dvs_builder_create(0, NULL);
+    for (uint32_t i = 0; i < 3; i++) dvs_builder_add_var(b, i, 8, 0, 0, 255);
+    size_t sz = 0;
+    dvs_problem_t *p = dvs_builder_finalize(b, &sz);
+    void *buf = calloc(1, CTX_SIZE);
+    dvs_block_alloc_t *ba = dvs_block_alloc_create(NULL, CTX_SIZE);
+    dvs_ctx_t *ctx = dvs_solver_create(buf, CTX_SIZE, ba);
+    CHECK(ctx != NULL);
+    CHECK(dvs_solver_compile(ctx, p) == DVS_COMPILE_OK);
+    Variable *u = &ctx->vars[0], *w = &ctx->vars[1];
+    CHECK(dvs_var_init_wide(ctx, u, width, 0, NULL, NULL) == 0);
+    CHECK(dvs_var_init_wide(ctx, w, width, 0, NULL, NULL) == 0);
+    LCGCtx *lcg = (LCGCtx *)calloc(1, sizeof(LCGCtx));
+    CHECK(lcg_init(lcg, 3) == 0);
+    lcg->enabled = 1;
+    ctx->lcg = lcg;                       /* freed by dvs_solver_destroy */
+    uint32_t ntc = ctx->trail_count;
+
+    uint64_t a[MAXW], a1[MAXW], bb[MAXW], bb1[MAXW], zero[MAXW], ones[MAXW];
+    dvs_bv_zero(a, width);  a[0] = 5;  a[1] = 1;      /* 2^64 + 5 */
+    dvs_bv_zero(a1, width); a1[0] = 6; a1[1] = 1;
+    dvs_bv_zero(bb, width); bb[0] = 15; bb[1] = 1;
+    dvs_bv_zero(bb1, width); bb1[0] = 16; bb1[1] = 1;
+    dvs_bv_zero(zero, width);
+    dvs_bv_ones(ones, width);
+    Literal L, n_ge = { 0 }, n_le = { 0 };
+#define LIT(var, lb, st, w) (dvs_wide_lit(ctx, (var), (lb), (st), (w), &L) == 0 ? L : L)
+    n_ge.var_id = 2; n_ge.is_lb = 1; n_ge.bound = 200;
+    n_le.var_id = 2; n_le.is_lb = 0; n_le.bound = 50;
+
+    /* C1: u > A  \/  n >= 200 */
+    Literal c1[2] = { LIT(0, 1, 1, a), n_ge };
+    /* C2: u <= B  \/  w >= A */
+    Literal c2[2] = { LIT(0, 0, 0, bb), LIT(1, 1, 0, a) };
+    /* C3: w < A  \/  n <= 50 */
+    Literal c3[2] = { LIT(1, 0, 1, a), n_le };
+    CHECK(clause_db_add(&lcg->clause_db, 2, c1, 2) != UINT32_MAX);
+    CHECK(clause_db_add(&lcg->clause_db, 2, c2, 2) != UINT32_MAX);
+    CHECK(clause_db_add(&lcg->clause_db, 2, c3, 2) != UINT32_MAX);
+
+    /* n <= 100 falsifies n >= 200: C1 unit, u >= A+1 */
+    CHECK(ctx_tighten_ub64(ctx, 2, 100) == PROP_OK);
+    CHECK(_eq(var_lo_wide(ctx, u), a1, width));
+    CHECK(_eq(var_lo_wide(ctx, w), zero, width));
+    /* u > B (unit of a one-literal clause) falsifies u <= B: C2 unit, w >= A */
+    Literal c4[1] = { LIT(0, 1, 1, bb) };
+    uint32_t ci4 = clause_db_add(&lcg->clause_db, 1, c4, 1);
+    CHECK(ci4 != UINT32_MAX);
+    CHECK(clause_propagate_one(&lcg->clause_db, ctx, ci4) == PROP_OK);
+    CHECK(_eq(var_lo_wide(ctx, u), bb1, width));
+    CHECK(_eq(var_lo_wide(ctx, w), a, width));
+    CHECK(literal_is_false(ctx, c3[0]));
+    /* n >= 60 falsifies n <= 50: C3 all false, conflict */
+    CHECK(ctx_tighten_lb64(ctx, 2, 60) == PROP_CONFLICT);
+    CHECK(lcg->clause_db.in_notify == 0 && lcg->clause_db.n_pend == 0);
+    /* x > max empties the domain */
+    CHECK(clause_tighten_wide(ctx, LIT(1, 1, 1, ones)) == PROP_CONFLICT);
+    CHECK(clause_tighten_wide(ctx, LIT(1, 0, 1, zero)) == PROP_CONFLICT);
+
+#undef LIT
+    trail_backtrack(ctx, 0);
+    CHECK(ctx->trail_count == ntc);
+    CHECK(_eq(var_lo_wide(ctx, u), zero, width));
+    CHECK(_eq(var_lo_wide(ctx, w), zero, width));
+    CHECK(ctx->vars[2].hi == 255 && ctx->vars[2].lo == 0);
+
+    dvs_solver_destroy(ctx);
+    dvs_builder_free_problem(b, p, sz);
+    dvs_builder_destroy(b);
+    dvs_block_alloc_destroy(ba);
+    free(buf);
+}
+
 int main(void) {
     static const uint32_t widths[] = { 65, 127, 128, 129, 200 };
-    for (size_t i = 0; i < sizeof widths / sizeof widths[0]; i++) _run(widths[i]);
+    for (size_t i = 0; i < sizeof widths / sizeof widths[0]; i++) { _run(widths[i]); _clauses(widths[i]); }
     if (failures) { fprintf(stderr, "test_wide_trail: %d failures\n", failures); return 1; }
     printf("test_wide_trail: OK\n");
     return 0;

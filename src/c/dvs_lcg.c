@@ -18,6 +18,7 @@ static inline int dvs__implied_by_learnt(const LCGCtx *lcg, uint32_t learnt_idx,
         if (_li == skip_idx) continue;
         Literal _L = lcg->learnt_buf[_li];
         if (_L.var_id != a.var_id) continue;
+        if (DVS_UNLIKELY((_L.lflags | a.lflags) & LIT_WIDE)) continue;  /* not claimed */
         if (a.is_lb && !_L.is_lb && (int64_t)_L.bound >= (int64_t)a.bound - 1)
             return 1;
         if (!a.is_lb && _L.is_lb && (int64_t)_L.bound <= (int64_t)a.bound + 1)
@@ -230,6 +231,9 @@ uint32_t clause_db_add(ClauseDB *db, uint32_t n_lits, const Literal *lits,
  * from at least b. */
 static int _falsifies(const dvs_ctx_t *ctx, const TrailEntry *t, Literal l) {
     if (t->var_id != l.var_id) return 0;
+    if (DVS_UNLIKELY(l.lflags & LIT_WIDE))   /* old_value points at words */
+        return t->kind == (l.is_lb ? TRAIL_UB : TRAIL_LB)
+            && literal_wide_holds(ctx, l, (const uint64_t *)(intptr_t)t->old_value);
     const Variable *v = &ctx->vars[l.var_id];
     if (l.is_lb) return t->kind == TRAIL_UB && !var_b_lt(v, t->old_value, l.bound);
     return t->kind == TRAIL_LB && !var_b_gt(v, t->old_value, l.bound);
@@ -452,6 +456,7 @@ static int _excludes_value(const Clause *cl) {
     for (uint32_t i = 0; i < cl->n_lits; i++)
         for (uint32_t j = 0; j < cl->n_lits; j++)
             if (l[i].var_id == l[j].var_id && !l[i].is_lb && l[j].is_lb
+                    && !((l[i].lflags | l[j].lflags) & LIT_WIDE)
                     && (uint64_t)l[j].bound - (uint64_t)l[i].bound == 2u)
                 return 1;
     return 0;
@@ -726,8 +731,15 @@ static int _rewind_before(LCGCtx *lcg, dvs_ctx_t *ctx, TrailEntry **applied,
             const Variable *v = &ctx->vars[t->var_id];
             lcg->undo_var[lcg->n_undo]  = t->var_id;
             lcg->undo_kind[lcg->n_undo] = t->kind;
-            lcg->undo_val[lcg->n_undo]  = t->kind == TRAIL_BITS ? (int64_t)(intptr_t)ctx->kb[t->var_id]
-                                        : t->kind == TRAIL_LB ? var_lo64(ctx, v) : var_hi64(ctx, v);
+            if (DVS_UNLIKELY(t->kind != TRAIL_BITS && VAR_IS_TIER2(v->flags))) {
+                /* wide: the current words, saved as an offset into ctx->wlit */
+                int64_t off = dvs_wide_save(ctx, v, t->kind == TRAIL_LB);
+                if (off < 0) return -1;
+                lcg->undo_val[lcg->n_undo] = off;
+            } else {
+                lcg->undo_val[lcg->n_undo] = t->kind == TRAIL_BITS ? (int64_t)(intptr_t)ctx->kb[t->var_id]
+                                           : t->kind == TRAIL_LB ? var_lo64(ctx, v) : var_hi64(ctx, v);
+            }
             lcg->n_undo++;
             _set_bound(ctx, t->var_id, t->kind, t->old_value);
         }
@@ -739,8 +751,12 @@ static int _rewind_before(LCGCtx *lcg, dvs_ctx_t *ctx, TrailEntry **applied,
 static void _restore_rewound(LCGCtx *lcg, dvs_ctx_t *ctx) {
     while (lcg->n_undo > 0) {
         lcg->n_undo--;
-        _set_bound(ctx, lcg->undo_var[lcg->n_undo], lcg->undo_kind[lcg->n_undo],
-                   lcg->undo_val[lcg->n_undo]);
+        uint32_t var = lcg->undo_var[lcg->n_undo];
+        uint8_t kind = lcg->undo_kind[lcg->n_undo];
+        int64_t val  = lcg->undo_val[lcg->n_undo];
+        if (DVS_UNLIKELY(kind != TRAIL_BITS && VAR_IS_TIER2(ctx->vars[var].flags)))
+            val = (int64_t)(intptr_t)(ctx->wlit + val);   /* see _rewind_before */
+        _set_bound(ctx, var, kind, val);
     }
 }
 
@@ -1041,6 +1057,8 @@ static int _analyze(LCGCtx *lcg, dvs_ctx_t *ctx, Literal *out_lits, uint32_t *ou
          * literal the working set needs. */
         Propagator *p = (Propagator *)dvs_spool_ptr(&ctx->pool, e->prop_ref);
         if (!p->explain) { lcg_dbg_bail[7]++; return -1; }
+        /* No propagator explains a wide bound yet (explain takes int64). */
+        if (DVS_UNLIKELY(need.lflags & LIT_WIDE)) { lcg_dbg_bail[8]++; return -1; }
         if (_rewind_before(lcg, ctx, &applied, e) != 0) { lcg_dbg_bail[14]++; return -1; }
         Explanation expl;
         int rc = p->explain(p, ctx, e->var_id, e_is_lb, need.bound, &expl);
@@ -1317,8 +1335,9 @@ static int _analyze(LCGCtx *lcg, dvs_ctx_t *ctx, Literal *out_lits, uint32_t *ou
             Literal B = lcg->learnt_buf[j];
             if (B.var_id != A.var_id || B.is_lb) continue;
             int64_t a = (int64_t)A.bound, b = (int64_t)B.bound;
-            if (!var_b_gt(tv, a, b) ||
-                (uint64_t)a == (uint64_t)b + 1u) {
+            if (DVS_UNLIKELY((A.lflags | B.lflags) & LIT_WIDE)
+                    ? literal_wide_taut(ctx, A, B)
+                    : (!var_b_gt(tv, a, b) || (uint64_t)a == (uint64_t)b + 1u)) {
                 if (_tron())
                     fprintf(stderr, "[lcg-trace] tautological learnt clause"
                             " on v%u -> chronological fallback\n", A.var_id);
@@ -1347,7 +1366,9 @@ static int _analyze(LCGCtx *lcg, dvs_ctx_t *ctx, Literal *out_lits, uint32_t *ou
                 int hit = 0;
                 for (uint32_t j = 0; j < cl->n_lits; j++) {
                     if (cls[j].var_id == A.var_id && cls[j].is_lb == A.is_lb &&
-                        (int64_t)cls[j].bound == (int64_t)A.bound) {
+                        (DVS_UNLIKELY((cls[j].lflags | A.lflags) & LIT_WIDE)
+                            ? literal_wide_same(ctx, cls[j], A)
+                            : (int64_t)cls[j].bound == (int64_t)A.bound)) {
                         hit = 1; break;
                     }
                 }

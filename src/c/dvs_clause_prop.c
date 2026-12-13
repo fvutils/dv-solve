@@ -6,6 +6,24 @@
 #include "dvs_propagator.h"
 #include "dvs_trail.h"
 
+/* Unit wide literal of clause `ci`: enforce it with the clause as reason.
+ * 1 = tightened, 0 = already true, -1 = conflict. Cold path. */
+static int _unit_wide(ClauseDB *db, dvs_ctx_t *ctx, Clause *cl, uint32_t ci,
+                      Literal unit) {
+    if (literal_wide_is_true(ctx, unit)) return 0;
+    uint32_t saved_pr   = ctx->current_prop_ref;
+    uint32_t saved_flag = ctx->current_trail_flags;
+    ctx->current_prop_ref    = ci;
+    ctx->current_trail_flags = saved_flag | TRAIL_FLAG_FROM_CLAUSE;
+    PropResult pr = clause_tighten_wide(ctx, unit);
+    ctx->current_prop_ref    = saved_pr;
+    ctx->current_trail_flags = saved_flag;
+    cl->last_used = db->epoch;
+    if (pr == PROP_CONFLICT) return -1;
+    db->n_propagations++;
+    return 1;
+}
+
 /* ------------------------------------------------------------------ */
 /* Helper: check a single clause, propagate if unit.                  */
 /* Returns PROP_OK, PROP_CONFLICT, or 2 if clause is satisfied.       */
@@ -43,6 +61,8 @@ static PropResult _check_clause(ClauseDB *db, dvs_ctx_t *ctx,
         /* Unit clause: enforce */
         Literal unit = lits[last_unresolved];
         if (unit.var_id >= ctx->n_vars) return PROP_OK;
+        if (DVS_UNLIKELY(unit.lflags & LIT_WIDE))
+            return _unit_wide(db, ctx, cl, ci, unit) < 0 ? PROP_CONFLICT : PROP_OK;
 
         /* Sign-aware, for the same reason literal_is_true/false are: on an
          * unsigned width-64 var a bare signed compare reads hi == -1 (the
@@ -367,6 +387,12 @@ PropResult clause_propagate(ClauseDB *db, dvs_ctx_t *ctx) {
                 /* Unit: enforce the single unresolved literal */
                 Literal unit = lits[last_unresolved];
                 if (unit.var_id >= ctx->n_vars) continue;
+                if (DVS_UNLIKELY(unit.lflags & LIT_WIDE)) {
+                    int w = _unit_wide(db, ctx, cl, ci, unit);
+                    if (w < 0) return PROP_CONFLICT;
+                    if (w > 0) changed = 1;
+                    continue;
+                }
                 /* Check if this would actually tighten */
                 const Variable *uv = &ctx->vars[unit.var_id];
                 int64_t cur_bound;
