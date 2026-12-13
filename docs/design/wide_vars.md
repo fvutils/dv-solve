@@ -303,7 +303,8 @@ A. Wide-variable test and benchmark corpus
   UVM RAL wide registers, OpenTitan and other open UVM testbenches, forum
   examples, CRV papers). Sources (URL, license) and the constraint shapes,
   restated in our own words, go in `docs/design/wide_vars_corpus.md`.
-- [ ] A2 Classify the shapes by operator (compare, add/sub, bitwise, shifts,
+  Draft written from memory (no web tools); sources still to be verified online.
+- [x] A2 Classify the shapes by operator (compare, add/sub, bitwise, shifts,
   extract/concat, mul, inside/dist, unique, arrays of wide) -> operator priority.
 - [ ] A3 Corpus as tests: smt2 files and Python/API cases with expected
   sat/unsat, models checked against the bit-blaster or Python; the 91
