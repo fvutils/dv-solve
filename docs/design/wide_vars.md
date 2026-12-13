@@ -352,8 +352,35 @@ B. What makes wide problems cheap (driven by the corpus)
   S14 wrap (`base >= 2^128-11`) narrows to 11 values but `base + len` then
   wraps, a case split narrowing alone does not express. Narrowing a var the
   gate already accepts would only save time on files CDCL decides in ~2 ms.
-- [ ] B2 Slices: a wide var touched only through slices/fields is split into
+- [x] B2 Slices: a wide var touched only through slices/fields is split into
   narrow vars per used slice; untouched bits randomized freely.
+  Done (commits 0e2dde0, c4db6e3, 9a870e9). Design, in dvs_compile.c:
+  - A wide var (any width, including >128 bits) whose every use is an
+    `extract` that stays inside one 64-bit limb is split into one 64-bit
+    limb var per limb; each extract becomes a select on its limb. Limbs no
+    constraint touches are free and randomized like any narrow var. A wide
+    var with no constraints at all (S1 256-bit free key) is split too.
+  - Roots `v == concat(...)` and `v == u` are also accepted when every leaf
+    is an unsigned <=64-bit var or another split/splittable wide var. The
+    smt2 frontend writes an n-ary concat as a chain of wide aux vars
+    (`aux128 == concat(aux96, f0)`, ...), so the split scan
+    (`_wide_split_scan`) iterates to a fixpoint to split the whole chain.
+    The root is lowered per limb (`_split_cat_match`/`_cat_leaves`); leaves
+    may straddle limbs and are cut into <=32-bit slices, because a full
+    64-bit bit-slice caps its value at INT64_MAX (values with bit 63 set
+    were lost, giving a wrong unsat; follow-up).
+  - Split vars are excluded from equality aliasing and CSE merging (merging
+    a split var aliased only limb 0 and dropped the upper limbs).
+  - Model validation (`_split_of`, dvs_validate.c) types a split var at its
+    declared width and reads it limb by limb.
+  Results (shapes bench, `wide_corpus_bench.py`, 24 s* files): the CDCL arm
+  decides 8/24 (A4: 2): S5 x2 as before, plus s01_free_key_sat,
+  s07_prefix_sat, s09_fields_sat/unsat, s10_popcount_sat/unsat (removed from
+  cdcl_unknown.txt). Bit-blast and default arms decide 24/24, time vs A4
+  within noise (geomean B/A 1.03, ~0.2 s total). smt2 output identical to
+  base on all 843 tree files; ctest 55/55.
+  Not done (left for B3): s07_prefix_unsat (a full-width `bvult addr C` on
+  the same var blocks the split), s08/s13 (`bvand` with a constant mask).
 - [ ] B3 Other corpus patterns (constant high bits, alignment masks, equality to
   another var); findings, proposal and measured gains on the corpus here.
 
