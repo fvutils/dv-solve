@@ -319,8 +319,21 @@ A. Wide-variable test and benchmark corpus
   S5 (range); it refuses >128-bit vars, n-ary `distinct`, `extract`,
   `concat`, `bvand`, a wide `=` under `=>`, and the 129-bit no-wrap add; these
   are listed in `cdcl_unknown.txt` (xfail) so B/C work shows up as removals.
-- [ ] A4 Perf suite running every corpus case on CDCL and on the bit-blaster
+- [x] A4 Perf suite running every corpus case on CDCL and on the bit-blaster
   (A/B-able), with a baseline record.
+  Done as `tests/perf/wide_corpus_bench.py` (`run`: per file, arms bitblast /
+  default route / cdcl without fallback, median of 3 process wall times,
+  answer checked against the file name; `compare A.json B.json`: geomean
+  B/A per arm on files both decide). Not added to `collect.py`: its run
+  records need suite manifests and reference-solver arms this does not use.
+  Baseline (build-dev at a08ad8c): bit-blaster and default route decide all
+  115 files, geomean ~2-4 ms per process (startup dominated; slowest S10
+  popcount unsat 0.16 s bit-blast / 0.12 s default). The default route
+  already reaches the bit-blaster on every fuzz file (~2 ms). CDCL alone
+  decides only S5 (~2 ms) and gives up on the fuzz files after ~1 s or ~10 s
+  (sample of 16). So today's cost of wide problems is not time but the
+  CDCL refusals; B/C are measured by files moving to "decided" on the cdcl
+  arm and by default-route time not rising.
 
 B. What makes wide problems cheap (driven by the corpus)
 - [ ] B1 Effective-range narrowing: a wide var bounded to a range that fits in
