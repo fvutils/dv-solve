@@ -809,6 +809,15 @@ target_compile_definitions(test_dvs_bv_noint128 PRIVATE DVS_NO_INT128)
 target_include_directories(test_dvs_bv_noint128 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
 add_test(NAME test_dvs_bv_noint128 COMMAND test_dvs_bv_noint128)
 
+# Line-oriented drivers for the randomized differential test
+# tests/unit/test_dvs_bv_diff.py (checked against Python integers).
+add_executable(dvs_bv_driver tests/c/dvs_bv_driver.c)
+target_link_libraries(dvs_bv_driver PRIVATE dv_solve)
+target_include_directories(dvs_bv_driver PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
+add_executable(dvs_bv_driver_noint128 tests/c/dvs_bv_driver.c src/c/dvs_bv.c)
+target_compile_definitions(dvs_bv_driver_noint128 PRIVATE DVS_NO_INT128)
+target_include_directories(dvs_bv_driver_noint128 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
+
 add_executable(test_prop_exhaustive tests/c/test_prop_exhaustive.c)
 target_link_libraries(test_prop_exhaustive PRIVATE dv_solve)
 target_include_directories(test_prop_exhaustive PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)

@@ -87,7 +87,13 @@ First milestone:
     speed-up if wide division matters). Ops alias-safe except `concat`'s
     `hi`. Smoke test `test_dvs_bv` and `test_dvs_bv_noint128` (also clean
     under ASan/UBSan).
-  - [ ] Randomized differential tests vs Python ints, both builds.
+  - [x] Randomized differential tests vs Python ints, both builds:
+    `tests/unit/test_dvs_bv_diff.py` drives `dvs_bv_driver` /
+    `dvs_bv_driver_noint128` (tests/c/dvs_bv_driver.c) with 110k seeded
+    cases (every op, widths 1..1024, edge values, shifts past width,
+    division by 0, signed overflow). Pass on both builds, also under
+    ASan/UBSan and other seeds (`DVS_BV_DIFF_SEED`). Drivers found via
+    `$DVS_BV_DRIVER_DIR`, else `build/`, `build-dev/`; skip if not built.
   - [ ] SMT2 evaluator switched to `dvs_bv`; micro-benchmark.
 - [ ] 3. Tag prototype + narrow bit-identity check + A/B. Decision point.
 
