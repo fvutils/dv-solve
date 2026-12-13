@@ -118,6 +118,20 @@ First milestone:
     division is still bit-serial (Knuth D would fix it), and the
     `DVS_NO_INT128` build lacks the short-division path.
 - [ ] 3. Tag prototype + narrow bit-identity check + A/B. Decision point.
+  - [x] Tag prototype (commits b7f0d48, 00f2b92, dca1a8f): tier-2 wide
+    bound storage/trail (`dvs_wide.{h,c}`), `LIT_WIDE` literals with their
+    own watch lists, wide arms in clause propagation and conflict analysis;
+    other readers reject wide values. Compile still refuses width > 64.
+  - [x] Narrow bit-identity, base (32138b2) vs dca1a8f, both Release:
+    - `dv-solve-smt2` output (model check on) identical on all 839 `.smt2`
+      files under tests/ and bench/ (auto engine), and on the 466 outside
+      fw_hdl/gen with `--engine=cdcl` (3 s per-file cap; fw_hdl/gen is mostly
+      bit-blast-sized and too slow under forced CDCL).
+    - Seeded solves through the C API (`SolveCtx.solve(seed=...)`, with and
+      without `fair_pick`) and verilator-mode swizzle sessions: 200 seeds on
+      each of the 20 perf rand benches (ENUMERABLE + WIDE); a hash of every
+      returned value is identical (60/60 lines). Script kept outside the
+      repo (`seed_values.py`, run with `DVS_SOLVER_PATH=<build>/lib`).
 
 
 Goal: CDCL handles variables of any width natively, instead of rejecting
