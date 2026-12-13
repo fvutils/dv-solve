@@ -682,9 +682,13 @@ static int _wide_const_val(dvs_problem_t *sp, dvs_expr_t r, uint32_t *w,
     case EXPR_CONST: {
         const ExprConst *c = (const ExprConst *)n;
         *w = c->width ? c->width : 64u;
-        if (*w > 64u) return 0;
+        if (*w > 128u) return 0;
         *sg = c->is_signed != 0;
-        p[0] = (uint64_t)c->value; p[1] = 0;
+        /* A sized constant wider than 64 bits holds 64 bits of value,
+         * sign-extended when signed, as bb_value_i64 reads it (the smt2 front
+         * end writes `(_ bv5 100)` this way). */
+        p[0] = (uint64_t)c->value;
+        p[1] = (*w > 64u && c->is_signed && c->value < 0) ? ~(uint64_t)0 : 0;
         _w2_mask(p, *w);
         return 1;
     }
@@ -704,6 +708,29 @@ static int _wide_const_val(dvs_problem_t *sp, dvs_expr_t r, uint32_t *w,
         if (c->to_bits > *w) _w2_ext(p, *w, c->to_bits, c->sign_extend);
         else _w2_mask(p, c->to_bits);
         *w = c->to_bits; *sg = c->dst_signed != 0;
+        return 1;
+    }
+    case EXPR_EXTEND: {   /* the smt2 front end widens `(_ bv5 100)` so */
+        const ExprExtend *e = (const ExprExtend *)n;
+        if (e->to_bits == 0 || e->to_bits > 128u || e->from_bits > e->to_bits) return 0;
+        if (!_wide_const_val(sp, e->operand, w, sg, p)) return 0;
+        if (e->from_bits != *w) return 0;
+        _w2_ext(p, *w, e->to_bits, e->sign_extend);
+        *w = e->to_bits;
+        *sg = 0;          /* a bit pattern: an unsigned value of to_bits */
+        return 1;
+    }
+    case EXPR_CONCAT: {   /* {hi, lo}: the smt2 front end's wide constants */
+        const ExprConcat *c = (const ExprConcat *)n;
+        uint32_t hw, lw; int hs, ls; uint64_t hp[2], lp[2];
+        if (!_wide_const_val(sp, c->lo, &lw, &ls, lp) || lw != c->lo_width) return 0;
+        if (!_wide_const_val(sp, c->hi, &hw, &hs, hp)) return 0;
+        if (lw == 0 || hw == 0 || hw + lw > 128u) return 0;
+        p[0] = lp[0]; p[1] = lp[1];
+        if (lw >= 64u) p[1] |= hp[0] << (lw - 64u);
+        else { p[0] |= hp[0] << lw; p[1] |= hp[0] >> (64u - lw) | hp[1] << lw; }
+        *w = hw + lw; *sg = 0;
+        _w2_mask(p, *w);
         return 1;
     }
     default: return 0;
