@@ -97,9 +97,6 @@ s02_not_const_sat
 s02_not_const_unsat
 s03_knob_fixed_sat
 s03_knob_fixed_unsat
-s06_below_modulus_sat
-s06_below_modulus_unsat
-s07_prefix_unsat
 s08_align_sat
 s08_align_unsat
 s13_strobe_sat

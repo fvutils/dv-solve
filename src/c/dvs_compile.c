@@ -2465,6 +2465,9 @@ typedef struct {
     const uint8_t   *cand;
     uint32_t         n, n_leaf;
     uint32_t        *leaf, *off;   /* optional outputs */
+    uint64_t        *kv;           /* with leaf: a constant leaf's bits
+                                    * (leaf[i] UINT32_MAX, width kw[i]) */
+    uint32_t        *kw;
 } DvsCatScan;
 
 /* Leaves of concat tree e placed from bit o: the tree's width, 0 when a
@@ -2483,6 +2486,20 @@ static uint32_t _cat_leaves(DvsCatScan *cs, dvs_problem_t *sp, dvs_expr_t e, uin
         return wh ? wl + wh : 0;
     }
     uint32_t id, w;
+    if (k == EXPR_CONST && cs->n_leaf < DVS_SPLIT_CAT_MAX) {
+        /* A sized constant of at most 64 bits (item B3): the frontend
+         * builds a wide literal as a concat of 64-bit constants. */
+        const ExprConst *c = (const ExprConst *)dvs_pool_ptr(&sp->pool, e);
+        if (c->width == 0 || c->width > 64) return 0;
+        if (cs->leaf) {
+            cs->leaf[cs->n_leaf] = UINT32_MAX; cs->off[cs->n_leaf] = o;
+            cs->kw[cs->n_leaf] = c->width;
+            cs->kv[cs->n_leaf] = (uint64_t)c->value
+                & (c->width == 64 ? ~(uint64_t)0 : (((uint64_t)1 << c->width) - 1));
+        }
+        cs->n_leaf++;
+        return c->width;
+    }
     if (k != EXPR_VAR || cs->n_leaf >= DVS_SPLIT_CAT_MAX) return 0;
     id = ((const ExprVar *)dvs_pool_ptr(&sp->pool, e))->var_id;
     if (cs->wid) {
@@ -2530,6 +2547,117 @@ static uint32_t _split_cat_match(DvsCatScan *cs, dvs_problem_t *sp, dvs_expr_t r
     if (_cat_leaves(cs, sp, cat, 0) != w) return 0;
     *v = id;
     return cs->n_leaf;
+}
+
+/* Item B3: `v OP K` (either order), v a split (scanning: splittable)
+ * unsigned wide variable, K a non-negative constant below 2^width(v), OP
+ * one of == != < <= > >=. Sets *v, *op (as `v OP K`) and k[i] = bits
+ * 64i+63:64i of K. _compile_constraint lowers it over the limbs. */
+#define DVS_SPLIT_K_MAX 64u
+static int _split_cmp_match(const DvsCatScan *cs, dvs_problem_t *sp, dvs_expr_t root,
+                            uint32_t *v, uint32_t *y, dvs_binop_t *op, uint64_t *k) {
+    if (root == EXPR_NULL || *(ExprKind *)dvs_pool_ptr(&sp->pool, root) != EXPR_BINARY)
+        return 0;
+    const ExprBinary *b = (const ExprBinary *)dvs_pool_ptr(&sp->pool, root);
+    dvs_binop_t o = (dvs_binop_t)b->op;
+    if (o != DVS_BIN_EQ && o != DVS_BIN_NEQ && o != DVS_BIN_LT && o != DVS_BIN_LTE
+            && o != DVS_BIN_GT && o != DVS_BIN_GTE) return 0;
+    if (b->lhs == EXPR_NULL || b->rhs == EXPR_NULL) return 0;
+    uint32_t id = 0, w = 0;
+    dvs_expr_t kr = EXPR_NULL;
+    int flipped = 0;
+    for (int side = 0; side < 2 && kr == EXPR_NULL; side++) {
+        if (!_is_var(sp, side ? b->rhs : b->lhs, &id)) continue;
+        if (cs->wid) {
+            if (id >= cs->n || !cs->cand[id] || (cs->wid[id] >> 31)) continue;
+            w = cs->wid[id];
+        } else {
+            const DvsWideSplit *s = _wide_split_of(cs->ctx, id);
+            if (!s) continue;
+            w = s->width;
+        }
+        kr = side ? b->lhs : b->rhs;
+        flipped = side;
+    }
+    if (kr == EXPR_NULL) return 0;
+    uint32_t nl = (w + 63) / 64;
+    if (nl > DVS_SPLIT_K_MAX) return 0;
+    memset(k, 0, (size_t)nl * sizeof *k);
+    const void *kn = dvs_pool_ptr(&sp->pool, kr);
+    uint32_t yid = UINT32_MAX;
+    if (_is_var(sp, kr, &yid)) {
+        /* Another split (splittable) unsigned variable of v's width. */
+        if (cs->wid) {
+            if (yid >= cs->n || !cs->cand[yid] || cs->wid[yid] != w) return 0;
+        } else {
+            const DvsWideSplit *s = _wide_split_of(cs->ctx, yid);
+            if (!s || s->width != w) return 0;
+        }
+    } else if (*(const ExprKind *)kn == EXPR_CONST) {
+        const ExprConst *c = (const ExprConst *)kn;
+        if (c->is_signed && c->value < 0) return 0;
+        k[0] = (uint64_t)c->value;
+    } else if (*(const ExprKind *)kn == EXPR_CONST_WIDE) {
+        const ExprConstWide *c = (const ExprConstWide *)kn;
+        if (c->is_signed || c->n_limbs == 0) return 0;
+        for (uint32_t i = 0; i < c->n_limbs; i++) {
+            if (i < nl) k[i] = c->limbs[i];
+            else if (c->limbs[i]) return 0;
+        }
+    } else {
+        return 0;
+    }
+    if (w % 64 && (k[nl - 1] >> (w % 64))) return 0;   /* K >= 2^w */
+    if (flipped) {
+        switch (o) {
+        case DVS_BIN_LT:  o = DVS_BIN_GT;  break;
+        case DVS_BIN_LTE: o = DVS_BIN_GTE; break;
+        case DVS_BIN_GT:  o = DVS_BIN_LT;  break;
+        case DVS_BIN_GTE: o = DVS_BIN_LTE; break;
+        default: break;
+        }
+    }
+    *v = id; *y = yid; *op = o;
+    return 1;
+}
+
+/* A one-value aux var holding limb value kv at the width of `limb`. */
+static uint32_t _split_kvar(dvs_ctx_t *ctx, uint32_t limb, uint64_t kv) {
+    if (!dvs_ctx_room(ctx, 1)) return EXPR_NULL;
+    uint32_t id = ctx->n_vars;
+    if (_init_aux_tiered(ctx, &ctx->vars[id], ctx->vars[limb].width, VAR_AUX,
+                         (int64_t)kv, (int64_t)kv) != 0)
+        return EXPR_NULL;
+    ctx->n_vars = id + 1;
+    if (ctx->watcher_heads) ctx->watcher_heads[id] = EXPR_NULL;
+    return id;
+}
+
+/* Guard g <-> (v OP K) over the limbs of split v: == is all limbs equal,
+ * != any limb differs, an order compare is lexicographic from the top
+ * limb. EXPR_NULL when out of room. */
+static uint32_t _split_cmp_guard(dvs_ctx_t *ctx, const DvsWideSplit *s,
+                                 const DvsWideSplit *ys, dvs_binop_t op, const uint64_t *k) {
+    dvs_binop_t strict = op == DVS_BIN_LTE ? DVS_BIN_LT
+                       : op == DVS_BIN_GTE ? DVS_BIN_GT : op;
+    uint32_t acc = EXPR_NULL;
+    for (uint32_t i = 0; i < s->n_limbs; i++) {
+        uint32_t l = i ? s->first + i - 1 : s->var;
+        uint32_t kv = ys ? (i ? ys->first + i - 1 : ys->var) : _split_kvar(ctx, l, k[i]);
+        if (kv == EXPR_NULL) return EXPR_NULL;
+        uint32_t g;
+        if (op == DVS_BIN_EQ || op == DVS_BIN_NEQ || i == 0) {
+            g = _reify_cmp_var_var(ctx, op, l, kv);
+            if (i) g = op == DVS_BIN_NEQ ? _or_guards(ctx, acc, g) : _and_guards(ctx, acc, g);
+        } else {
+            uint32_t gs = _reify_cmp_var_var(ctx, strict, l, kv);
+            uint32_t ge = _reify_cmp_var_var(ctx, DVS_BIN_EQ, l, kv);
+            g = _or_guards(ctx, gs, _and_guards(ctx, ge, acc));
+        }
+        if (g == EXPR_NULL) return EXPR_NULL;
+        acc = g;
+    }
+    return acc;
 }
 
 /* r == a[hi:lo], at 64 bits when either needs it. Returns the
@@ -3291,11 +3419,32 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
      * limb of v ---- */
     if (k == EXPR_BINARY && ctx->n_wide_split) {
         uint32_t leaf[DVS_SPLIT_CAT_MAX], off[DVS_SPLIT_CAT_MAX], v;
-        DvsCatScan cs = { .ctx = ctx, .leaf = leaf, .off = off };
+        uint32_t lkw[DVS_SPLIT_CAT_MAX];
+        uint64_t lkv[DVS_SPLIT_CAT_MAX];
+        DvsCatScan cs = { .ctx = ctx, .leaf = leaf, .off = off, .kv = lkv, .kw = lkw };
         uint32_t nl = _split_cat_match(&cs, sp, root, &v);
         if (nl) {
             const DvsWideSplit *s = _wide_split_of(ctx, v);
             for (uint32_t i = 0; i < nl; i++) {
+                if (leaf[i] == UINT32_MAX) {
+                    /* Constant leaf: each piece of v is a one-value aux. */
+                    for (uint32_t b = 0; b < lkw[i]; ) {
+                        uint32_t vb = off[i] + b, vlo = vb % 64;
+                        uint32_t seg = 32 - vlo % 32;
+                        if (lkw[i] - b < seg) seg = lkw[i] - b;
+                        uint32_t vl = vb / 64 ? s->first + vb / 64 - 1 : s->var;
+                        uint64_t val = (lkv[i] >> b) & (((uint64_t)1 << seg) - 1);
+                        if (!dvs_ctx_room(ctx, 1)) return 0;
+                        uint32_t kid = ctx->n_vars;
+                        if (_init_aux_tiered(ctx, &ctx->vars[kid], seg, VAR_AUX,
+                                             (int64_t)val, (int64_t)val) != 0) return 0;
+                        ctx->n_vars = kid + 1;
+                        if (ctx->watcher_heads) ctx->watcher_heads[kid] = EXPR_NULL;
+                        _slice_var(ctx, vl, vlo + seg - 1, vlo, kid);
+                        b += seg;
+                    }
+                    continue;
+                }
                 const DvsWideSplit *ls = _wide_split_of(ctx, leaf[i]);
                 uint32_t lid = ls ? leaf[i] : _resolve(ctx, leaf[i]);
                 uint32_t w = ls ? ls->width : ctx->vars[lid].width;
@@ -3320,6 +3469,18 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
                 }
             }
             return 1;
+        }
+        /* v OP const, v split (item B3): a guard over the limbs. */
+        uint64_t kv[DVS_SPLIT_K_MAX];
+        dvs_binop_t sop;
+        DvsCatScan ks = { .ctx = ctx };
+        uint32_t y;
+        if (_split_cmp_match(&ks, sp, root, &v, &y, &sop, kv)) {
+            const DvsWideSplit *ys = y == UINT32_MAX ? NULL : _wide_split_of(ctx, y);
+            if (y != UINT32_MAX && !ys) return 0;
+            uint32_t g = _split_cmp_guard(ctx, _wide_split_of(ctx, v), ys, sop, kv);
+            if (g == EXPR_NULL) return 0;
+            return ctx_tighten_lb64(ctx, g, 1) == PROP_CONFLICT ? -1 : 1;
         }
     }
 
@@ -6580,6 +6741,9 @@ static void _kw_problem(KnownWalk *w, dvs_problem_t *sp) {
         DvsCatScan cat = { .ctx = w->ctx, .wid = w->wid, .cand = w->cand, .n = w->hi };
         int is_cat = (w->wide == 1 || w->wide == 3)
             && _split_cat_match(&cat, sp, cs->root, &wv) != 0;
+        uint64_t skv[DVS_SPLIT_K_MAX];
+        if (!is_cat && (w->wide == 1 || w->wide == 3))
+            is_cat = _split_cmp_match(&cat, sp, cs->root, &wv, &wy, &wop, skv);
         if (!is_cat
                 && !(w->wide == 1 && (_wide_cmp_match(w->ctx, sp, cs->root, &wv, &wop, kw)
                                || _wide_vv_match(w->ctx, sp, cs->root, &wv, &wy, &wop)
