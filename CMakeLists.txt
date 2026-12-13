@@ -809,6 +809,11 @@ target_link_libraries(test_wide_trail PRIVATE dv_solve)
 target_include_directories(test_wide_trail PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
 add_test(NAME test_wide_trail COMMAND test_wide_trail)
 
+add_executable(test_wide_gate tests/c/test_wide_gate.c)
+target_link_libraries(test_wide_gate PRIVATE dv_solve)
+target_include_directories(test_wide_gate PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
+add_test(NAME test_wide_gate COMMAND test_wide_gate)
+
 # Same test on the portable word loops only (no unsigned __int128).
 add_executable(test_dvs_bv_noint128 tests/c/test_dvs_bv.c src/c/dvs_bv.c)
 target_compile_definitions(test_dvs_bv_noint128 PRIVATE DVS_NO_INT128)

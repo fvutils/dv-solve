@@ -117,6 +117,16 @@ static inline int var_wide_lt(const Variable *v, const uint64_t *a,
 int dvs_var_init_wide(dvs_ctx_t *ctx, Variable *v, uint32_t width,
                       uint8_t flags, const uint64_t *lo, const uint64_t *hi);
 
+/** Widest variable dvs_solver_compile may give the search (the int128 tier). */
+#define DVS_WIDE_SEARCH_MAX 128u
+
+/** Non-zero lets dvs_solver_compile accept 65..DVS_WIDE_SEARCH_MAX-bit
+ *  variables whose constraints the wide propagators support (only
+ *  unconstrained ones, so far). 0 by default: the search cannot yet decide
+ *  or read back such a variable, so users still get
+ *  DVS_COMPILE_UNSUPPORTED_WIDTH. Tests (test_wide_gate) set it. */
+extern int dvs_wide_accept;
+
 /** Write one bound of a tier-2 variable (no trail entry): `is_lb` selects
  *  lo or hi. Used by backtrack and by conflict-analysis rewinds. */
 void dvs_var_set_wide(dvs_ctx_t *ctx, const Variable *v, int is_lb,

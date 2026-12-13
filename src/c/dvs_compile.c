@@ -10,6 +10,7 @@
 #include "dvs_sv.h"
 #include "dvs_i128.h"
 #include "dvs_engine.h"
+#include "dvs_wide.h"
 
 /* ------------------------------------------------------------------ */
 /* Internal helpers                                                    */
@@ -76,9 +77,12 @@ static int _init_const_singleton(dvs_ctx_t *ctx, Variable *v, int64_t cv,
     return _init_tier1(ctx, v, width, flags, cv, cv);
 }
 
-/* Tier-2 (> 64-bit) variables are set up by dvs_var_init_wide (dvs_wide.c),
- * which every caller here still declines to use: the search has no wide
- * propagators yet, so they return DVS_COMPILE_UNSUPPORTED_WIDTH instead. */
+/* Tier-2 (> 64-bit) variables are set up by dvs_var_init_wide (dvs_wide.c).
+ * dvs_solver_compile uses it only when dvs_wide_accept is on and the width
+ * is at most DVS_WIDE_SEARCH_MAX, and then only if _wide_gate finds every
+ * constraint on the variable supported; otherwise, and on every add path,
+ * the answer is DVS_COMPILE_UNSUPPORTED_WIDTH. */
+static int _wide_gate(const dvs_ctx_t *ctx, dvs_problem_t *sp);
 
 /* ------------------------------------------------------------------ */
 /* Helper: should a variable use 64-bit propagators?                   */
@@ -4346,7 +4350,9 @@ static void _collect_eq_aliases(const dvs_ctx_t *ctx, uint32_t *alias,
          * value (and elaboration wraps one side in a cast anyway). */
         if (_is_var(sp, e->lhs, &lid) && _is_var(sp, e->rhs, &rid) &&
             lid < ctx->n_vars && rid < ctx->n_vars &&
-            (ctx->vars[lid].flags & VAR_SIGNED) == (ctx->vars[rid].flags & VAR_SIGNED))
+            (ctx->vars[lid].flags & VAR_SIGNED) == (ctx->vars[rid].flags & VAR_SIGNED) &&
+            /* The domain merge below is 64-bit: no wide intersection yet. */
+            !VAR_IS_TIER2(ctx->vars[lid].flags) && !VAR_IS_TIER2(ctx->vars[rid].flags))
             _alias_union(alias, lid, rid);
     }
 }
@@ -4568,7 +4574,8 @@ static void _cse_definitions(dvs_ctx_t *ctx, dvs_problem_t *sp) {
                     uint32_t vb = _alias_find(alias, defs[b].var);
                     const Variable *x = &ctx->vars[va], *y = &ctx->vars[vb];
                     if (va == vb || x->width != y->width
-                            || (x->flags & VAR_SIGNED) != (y->flags & VAR_SIGNED))
+                            || (x->flags & VAR_SIGNED) != (y->flags & VAR_SIGNED)
+                            || VAR_IS_TIER2(x->flags))   /* 64-bit domain merge */
                         continue;
                     if (!_cse_same(sp, alias, ctx->n_vars, defs[a].e, defs[b].e, 0))
                         continue;
@@ -5048,6 +5055,7 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
 
     /* Walk the VarSpec linked list (stored in sp's pool) */
     dvs_expr_t ref = sp->vars_head;
+    int have_wide = 0;
 
     while (ref != EXPR_NULL) {
         VarSpec *vs = (VarSpec *)dvs_pool_ptr(&sp->pool, ref);
@@ -5084,6 +5092,13 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
             rc = _init_tier1(ctx, v, vs->width, flags, vs->lo, vs->hi);
         } else if (vs->width <= 64) {
             rc = _init_tier1(ctx, v, vs->width, flags, vs->lo, vs->hi);
+        } else if (dvs_wide_accept && vs->width <= DVS_WIDE_SEARCH_MAX) {
+            /* The wide path (item 4.2 onwards): full declared range; the
+             * VarSpec's int64 lo/hi cannot hold a wide bound. _wide_gate
+             * below refuses the problem if a constraint touches the
+             * variable in a way the wide propagators do not support. */
+            rc = dvs_var_init_wide(ctx, v, vs->width, flags, NULL, NULL);
+            have_wide = 1;
         } else {
             /* Tier-2 (> 64 bits) is initialised but NOT searchable, and the
              * two halves of that fail in opposite directions:
@@ -5111,6 +5126,14 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
         ref = vs->next;
     }
 
+    /* A wide variable is accepted only when everything that names it is
+     * something the wide propagators enforce; else refuse the whole
+     * problem (never compile it with a constraint left unenforced). */
+    if (have_wide) {
+        int grc = _wide_gate(ctx, sp);
+        if (grc != 0) return grc;
+    }
+
     /* Build unassigned_mask: set bits for non-singleton, non-aliased variables */
     if (n <= 64) {
         uint64_t mask = 0;
@@ -5118,6 +5141,11 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
             /* Skip aliased (non-root) variables */
             if (ctx->var_alias && ctx->var_alias[i] != i) continue;
             Variable *v = &ctx->vars[i];
+            if (VAR_IS_TIER2(v->flags)) {
+                /* Declared full range (above): never a singleton. */
+                mask |= (1ULL << i);
+                continue;
+            }
             int64_t lo = var_lo64(ctx, v);
             int64_t hi = var_hi64(ctx, v);
             if (lo != hi) mask |= (1ULL << i);
@@ -5917,9 +5945,14 @@ typedef struct {
     dvs_expr_t      *st;
     uint32_t         n_st, st_cap;
     int              bad, oom;
+    int              wide;         /* _wide_gate: `bad` = names a tier-2 var */
 } KnownWalk;
 
 static void _kw_id(KnownWalk *w, uint32_t id) {
+    if (w->wide) {
+        if (id < w->ctx->n_vars && VAR_IS_TIER2(w->ctx->vars[id].flags)) w->bad = 1;
+        return;
+    }
     int ok = id < w->base ? w->ctx->vars[id].width != 0
                           : id < w->hi && w->mine[id - w->base];
     if (!ok) w->bad = 1;
@@ -6022,6 +6055,58 @@ static void _kw_root(KnownWalk *w, dvs_expr_t root) {
     while (w->n_st && !w->bad && !w->oom) _kw_visit(w, w->st[--w->n_st]);
 }
 
+/* Walk everything in `sp` that names variables: constraints, softs,
+ * alldiffs, sources and dists. Stops at the first `bad`. */
+static void _kw_problem(KnownWalk *w, dvs_problem_t *sp) {
+    for (dvs_expr_t c = sp->constraints_head; c != EXPR_NULL && !w->bad && !w->oom; ) {
+        const ConstraintSpec *cs = (const ConstraintSpec *)dvs_pool_ptr(&sp->pool, c);
+        _kw_root(w, cs->root);
+        c = cs->next;
+    }
+    for (dvs_expr_t c = sp->softs_head; c != EXPR_NULL && !w->bad && !w->oom; ) {
+        const SoftSpec *ss = (const SoftSpec *)dvs_pool_ptr(&sp->pool, c);
+        _kw_root(w, ss->root);
+        c = ss->next;
+    }
+    for (dvs_expr_t c = sp->allDiff_head; c != EXPR_NULL && !w->bad; ) {
+        const AllDiffSpec *ad = (const AllDiffSpec *)dvs_pool_ptr(&sp->pool, c);
+        const uint32_t *ids = (const uint32_t *)(ad + 1);
+        for (uint32_t i = 0; i < ad->n_vars; i++) _kw_id(w, ids[i]);
+        c = ad->next;
+    }
+    for (dvs_expr_t c = sp->sources_head; c != EXPR_NULL && !w->bad; ) {
+        const SourceSpec *ss = (const SourceSpec *)dvs_pool_ptr(&sp->pool, c);
+        const uint32_t *ids = source_spec_vars(sp, c);
+        for (uint32_t i = 0; i < ss->n_vars; i++) _kw_id(w, ids[i]);
+        c = ss->next;
+    }
+    for (dvs_expr_t c = sp->dists_head; c != EXPR_NULL && !w->bad && !w->oom; ) {
+        const DistSpec *ds = (const DistSpec *)dvs_pool_ptr(&sp->pool, c);
+        _kw_id(w, ds->var_id);
+        for (uint32_t i = 0; i < dist_spec_n_exprs(ds); i++) _kw_root(w, dist_spec_expr(ds, i));
+        c = ds->next;
+    }
+}
+
+/* ---- The wide gate ----
+ * Called by _solver_compile_body once tier-2 variables are initialised,
+ * before anything reads a constraint. 0 when every constraint, soft,
+ * alldiff, source and dist naming a tier-2 variable is one the wide
+ * propagators enforce; DVS_COMPILE_UNSUPPORTED_WIDTH otherwise; -1 when
+ * memory runs out. The supported set is empty so far: only unconstrained
+ * wide variables pass. Items 4.4-4.6 add var-const compares, var-var
+ * compares and add/sub, by skipping those roots before the walk. */
+static int _wide_gate(const dvs_ctx_t *ctx, dvs_problem_t *sp) {
+    KnownWalk w;
+    memset(&w, 0, sizeof w);
+    w.ctx = ctx; w.sp = sp; w.wide = 1;
+    _kw_problem(&w, sp);
+    if (w.seen) DVS_RELEASE(ctx->alloc, w.seen, (size_t)w.seen_cap * sizeof *w.seen);
+    if (w.st)   DVS_RELEASE(ctx->alloc, w.st,   (size_t)w.st_cap * sizeof *w.st);
+    if (w.oom) return -1;
+    return w.bad ? DVS_COMPILE_UNSUPPORTED_WIDTH : 0;
+}
+
 /* 0 if every name in `sp` exists, DVS_COMPILE_BAD_VAR if one does not, -1 if
  * memory ran out. `base` is the context's n_vars before the add. */
 static int _add_names_known(const dvs_ctx_t *ctx, dvs_problem_t *sp, uint32_t base) {
@@ -6046,34 +6131,7 @@ static int _add_names_known(const dvs_ctx_t *ctx, dvs_problem_t *sp, uint32_t ba
         }
     }
     w.mine = mine;
-    for (dvs_expr_t c = sp->constraints_head; c != EXPR_NULL && !w.bad && !w.oom; ) {
-        const ConstraintSpec *cs = (const ConstraintSpec *)dvs_pool_ptr(&sp->pool, c);
-        _kw_root(&w, cs->root);
-        c = cs->next;
-    }
-    for (dvs_expr_t c = sp->softs_head; c != EXPR_NULL && !w.bad && !w.oom; ) {
-        const SoftSpec *ss = (const SoftSpec *)dvs_pool_ptr(&sp->pool, c);
-        _kw_root(&w, ss->root);
-        c = ss->next;
-    }
-    for (dvs_expr_t c = sp->allDiff_head; c != EXPR_NULL && !w.bad; ) {
-        const AllDiffSpec *ad = (const AllDiffSpec *)dvs_pool_ptr(&sp->pool, c);
-        const uint32_t *ids = (const uint32_t *)(ad + 1);
-        for (uint32_t i = 0; i < ad->n_vars; i++) _kw_id(&w, ids[i]);
-        c = ad->next;
-    }
-    for (dvs_expr_t c = sp->sources_head; c != EXPR_NULL && !w.bad; ) {
-        const SourceSpec *ss = (const SourceSpec *)dvs_pool_ptr(&sp->pool, c);
-        const uint32_t *ids = source_spec_vars(sp, c);
-        for (uint32_t i = 0; i < ss->n_vars; i++) _kw_id(&w, ids[i]);
-        c = ss->next;
-    }
-    for (dvs_expr_t c = sp->dists_head; c != EXPR_NULL && !w.bad && !w.oom; ) {
-        const DistSpec *ds = (const DistSpec *)dvs_pool_ptr(&sp->pool, c);
-        _kw_id(&w, ds->var_id);
-        for (uint32_t i = 0; i < dist_spec_n_exprs(ds); i++) _kw_root(&w, dist_spec_expr(ds, i));
-        c = ds->next;
-    }
+    _kw_problem(&w, sp);
     if (mine) DVS_RELEASE(ctx->alloc, mine, nm);
     if (w.seen) DVS_RELEASE(ctx->alloc, w.seen, (size_t)w.seen_cap * sizeof *w.seen);
     if (w.st) DVS_RELEASE(ctx->alloc, w.st, (size_t)w.st_cap * sizeof *w.st);

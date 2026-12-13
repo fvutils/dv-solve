@@ -153,6 +153,14 @@ First milestone:
     accept 65..128-bit vars for compare/add/sub/eq first (int128 tier),
     with wide propagators and explanations, then re-run this A/B, since
     generalized propagators touch hotter code than the tags did.
+- Milestone 2 (65..128-bit vars in the search), in progress:
+  - 4.2 compile gate: with `dvs_wide_accept` (dvs_wide.h; off by default,
+    tests turn it on) `dvs_solver_compile` makes a 65..128-bit variable
+    tier-2 at full range, and `_wide_gate` (dvs_compile.c, a `KnownWalk`
+    mode) refuses the problem if any constraint, soft, alldiff, source or
+    dist names it. Wider than 128 bits and incremental adds still refuse.
+    Tier-2 vars are excluded from eq/CSE aliasing (64-bit domain merge).
+    Test: tests/c/test_wide_gate.c. Users see no change yet.
 
 
 Goal: CDCL handles variables of any width natively, instead of rejecting
