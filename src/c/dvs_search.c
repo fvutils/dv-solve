@@ -4931,6 +4931,18 @@ int dvs_solver_get_value_wide(const dvs_ctx_t *ctx, uint32_t var_id,
                               uint64_t *limbs, uint32_t n_limbs) {
     if (!ctx || !limbs || n_limbs == 0 || var_id >= ctx->n_vars) return -1;
     for (uint32_t i = 0; i < n_limbs; i++) limbs[i] = 0;
+    for (uint32_t i = 0; i < ctx->n_wide_split; i++) {
+        const DvsWideSplit *sp = &ctx->wide_split[i];   /* item B2: limbs */
+        if (sp->var != var_id) continue;
+        for (uint32_t k = 0; k < sp->n_limbs && k < n_limbs; k++) {
+            uint32_t id = k ? sp->first + k - 1 : sp->var;
+            uint64_t x = (uint64_t)dvs_solver_get_value(ctx, id);
+            uint32_t wd = ctx->vars[id].width;
+            if (wd && wd < 64) x &= ((uint64_t)1 << wd) - 1;
+            limbs[k] = x;
+        }
+        return 0;
+    }
     const Variable *v = &ctx->vars[_alias_root(ctx, var_id)];
     if (VAR_IS_TIER2(v->flags)) {
         const uint64_t *w = var_lo_wide(ctx, v);

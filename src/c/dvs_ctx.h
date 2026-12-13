@@ -137,6 +137,15 @@ typedef struct {
     uint8_t  _pad[2];
 } DvsSliceMemo;
 
+/* A wide (> 64-bit) variable used only through constant selects that each
+ * lie within one 64-bit limb (item B2): it is solved as narrow limb
+ * variables. Limb 0 (bits 63:0) is the variable's own slot; limb i >= 1 is
+ * variable first + i - 1. dvs_solver_get_value_wide assembles the value. */
+typedef struct {
+    uint32_t var, first;
+    uint32_t width, n_limbs;
+} DvsWideSplit;
+
 /* g <-> x is one of the n variables at spool ref `elems` (`x inside {q}`,
  * an OR of `x == t`): the value picker draws x from their values while g is
  * 1 and they are fixed, and avoids them while g is 0 (_pick_in_set). prop
@@ -341,6 +350,9 @@ typedef struct dvs_ctx_s {
     DvsSliceMemo      *slice_memo;
     uint32_t           n_slice_memo;
     uint32_t           slice_memo_cap;
+    DvsWideSplit      *wide_split;
+    uint32_t           n_wide_split;
+    uint32_t           wide_split_cap;
     DvsInSet          *in_sets;
     uint32_t           n_in_sets;
     uint32_t           in_sets_cap;

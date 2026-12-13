@@ -84,6 +84,7 @@ static int _init_const_singleton(dvs_ctx_t *ctx, Variable *v, int64_t cv,
  * constraint on the variable supported; otherwise, and on every add path,
  * the answer is DVS_COMPILE_UNSUPPORTED_WIDTH. */
 static int _wide_gate(const dvs_ctx_t *ctx, dvs_problem_t *sp, int strict);
+static int _wide_split_scan(const dvs_ctx_t *ctx, dvs_problem_t *sp, uint8_t *cand, uint32_t n);
 
 /* ------------------------------------------------------------------ */
 /* Helper: should a variable use 64-bit propagators?                   */
@@ -2430,6 +2431,29 @@ static void _note_ext_memo(dvs_ctx_t *ctx, uint32_t src, uint32_t r,
     ctx->ext_memo[ctx->n_ext_memo++] = (DvsExtMemo){ .src = src, .r = r, .to = to, .sgn = sgn };
 }
 
+/* The DvsWideSplit entry of var `id`, or NULL (item B2). */
+static const DvsWideSplit *_wide_split_of(const dvs_ctx_t *ctx, uint32_t id) {
+    for (uint32_t i = 0; i < ctx->n_wide_split; i++)
+        if (ctx->wide_split[i].var == id) return &ctx->wide_split[i];
+    return NULL;
+}
+
+/* `operand[hi:lo]` with operand a split wide variable, as a select of one
+ * of its limbs: the limb's id, with *hi / *lo made limb-relative. EXPR_NULL
+ * when operand is not a split variable or the select crosses a limb (the
+ * wide gate refuses those). */
+static uint32_t _split_limb(const dvs_ctx_t *ctx, dvs_problem_t *sp,
+                            dvs_expr_t operand, uint32_t *hi, uint32_t *lo) {
+    uint32_t id;
+    if (!ctx->n_wide_split || !_is_var(sp, operand, &id)) return EXPR_NULL;
+    const DvsWideSplit *s = _wide_split_of(ctx, id);
+    if (!s || *hi < *lo || *hi >= s->width || *hi / 64 != *lo / 64) return EXPR_NULL;
+    uint32_t i = *lo / 64;
+    *hi -= 64 * i;
+    *lo -= 64 * i;
+    return i ? s->first + i - 1 : s->var;
+}
+
 /* r == a[hi:lo], at 64 bits when either needs it. Returns the
  * propagator's id, or EXPR_NULL. */
 static uint32_t _add_slice(dvs_ctx_t *ctx, uint32_t r, uint32_t a,
@@ -2708,6 +2732,9 @@ static uint32_t _value_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp,
     }
     if (k == EXPR_EXTRACT) {
         ExprExtract *ex = (ExprExtract *)dvs_pool_ptr(&sp->pool, ref);
+        uint32_t sh = ex->hi_bit, sl = ex->lo_bit;
+        uint32_t limb = _split_limb(ctx, sp, ex->operand, &sh, &sl);
+        if (limb != EXPR_NULL) return _slice_var(ctx, limb, sh, sl, EXPR_NULL);
         if (ex->hi_bit > 63) return EXPR_NULL;   /* wider than a CDCL var */
         uint32_t src_id = _value_to_var(ctx, sp, ex->operand, 0);
         if (src_id == EXPR_NULL) return EXPR_NULL;
@@ -3993,15 +4020,17 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
                 ExprVar *ev = (ExprVar *)dvs_pool_ptr(&sp->pool, var_side);
                 uint32_t r_id = _resolve(ctx, ev->var_id);
                 ExprExtract *ex = (ExprExtract *)dvs_pool_ptr(&sp->pool, ex_side);
-                uint32_t operand_id;
-                if (ex->hi_bit < 64 && _is_var(sp, ex->operand, &operand_id)) {
-                    operand_id = _resolve(ctx, operand_id);
+                uint32_t operand_id, sh = ex->hi_bit, sl = ex->lo_bit;
+                uint32_t limb = _split_limb(ctx, sp, ex->operand, &sh, &sl);
+                if (limb != EXPR_NULL
+                        || (sh < 64 && _is_var(sp, ex->operand, &operand_id))) {
+                    operand_id = limb != EXPR_NULL ? limb : _resolve(ctx, operand_id);
                     /* r is then the select's value itself: share it. */
-                    if (ctx->vars[r_id].width == ex->hi_bit - ex->lo_bit + 1
+                    if (ctx->vars[r_id].width == sh - sl + 1
                             && !(ctx->vars[r_id].flags & VAR_SIGNED))
-                        _slice_var(ctx, operand_id, ex->hi_bit, ex->lo_bit, r_id);
+                        _slice_var(ctx, operand_id, sh, sl, r_id);
                     else
-                        _add_slice(ctx, r_id, operand_id, ex->hi_bit, ex->lo_bit);
+                        _add_slice(ctx, r_id, operand_id, sh, sl);
                     return 1;
                 }
             }
@@ -5326,6 +5355,40 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
     /* Initialise unassigned_mask -- set after variable init below */
     ctx->unassigned_mask = 0;
 
+    /* Item B2: wide variables named only through selects that each lie
+     * within one 64-bit limb are solved as narrow limb variables. split[id]
+     * marks them (_wide_split_scan clears any other use). */
+    uint8_t *split = NULL;
+    ctx->n_wide_split = 0;
+    if (dvs_wide_accept && dvs_wide_split && !getenv("DV_NO_WIDE_SPLIT")) {
+        uint32_t n_cand = 0;
+        for (dvs_expr_t r = sp->vars_head; r != EXPR_NULL; ) {
+            const VarSpec *vs = (const VarSpec *)dvs_pool_ptr(&sp->pool, r);
+            if (vs->var_id < n && vs->width > 64 && vs->hi == INT64_MAX
+                    && (vs->lo == 0 || vs->lo == INT64_MIN)) {
+                if (!split) {
+                    split = (uint8_t *)DVS_ALLOC(ctx->alloc, n);
+                    if (!split) return -1;
+                    memset(split, 0, n);
+                }
+                split[vs->var_id] = 1;
+                n_cand++;
+            }
+            r = vs->next;
+        }
+        if (split && _wide_split_scan(ctx, sp, split, n) != 0) {
+            DVS_RELEASE(ctx->alloc, split, n);
+            return -1;
+        }
+        if (split && ctx->wide_split_cap < n_cand) {
+            DvsWideSplit *t = (DvsWideSplit *)dvs_ctx_resize(ctx, ctx->wide_split,
+                                  ctx->wide_split_cap * sizeof *t, n_cand * sizeof *t);
+            if (!t) { DVS_RELEASE(ctx->alloc, split, n); return -1; }
+            ctx->wide_split = t;
+            ctx->wide_split_cap = n_cand;
+        }
+    }
+
     /* Walk the VarSpec linked list (stored in sp's pool) */
     dvs_expr_t ref = sp->vars_head;
     int have_wide = 0;
@@ -5355,7 +5418,15 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
         }
 
         int rc;
-        if (vs->width < 32) {
+        if (split && split[id]) {
+            /* Limb 0 (bits 63:0) in the variable's own slot, unsigned: the
+             * selects read bits. The upper limbs are made after this loop. */
+            rc = _init_tier1(ctx, v, 64, (uint8_t)(flags & ~VAR_SIGNED), 0,
+                             (int64_t)UINT64_MAX);
+            ctx->wide_split[ctx->n_wide_split++] = (DvsWideSplit){
+                .var = id, .first = 0, .width = vs->width,
+                .n_limbs = (vs->width + 63) / 64 };
+        } else if (vs->width < 32) {
             _init_tier0(v, vs->width, flags, vs->lo, vs->hi);
             rc = 0;
         } else if (vs->width == 32 && (flags & VAR_SIGNED)) {
@@ -5403,14 +5474,27 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
             return DVS_COMPILE_UNSUPPORTED_WIDTH;
         }
 
-        if (rc != 0) return -1;
+        if (rc != 0) { if (split) DVS_RELEASE(ctx->alloc, split, n); return -1; }
         ref = vs->next;
+    }
+    if (split) DVS_RELEASE(ctx->alloc, split, n);
+
+    /* The split variables' upper limbs: aux, decided once nothing else is
+     * open; their values are free bits unless a select constrains them. */
+    for (uint32_t i = 0; i < ctx->n_wide_split; i++) {
+        DvsWideSplit *s = &ctx->wide_split[i];
+        for (uint32_t k = 1; k < s->n_limbs; k++) {
+            uint32_t bits = s->width - 64 * k > 64 ? 64 : s->width - 64 * k;
+            uint32_t id = _new_bits_var(ctx, bits);
+            if (id == EXPR_NULL) return -1;
+            if (k == 1) s->first = id;
+        }
     }
 
     /* A wide variable is accepted only when everything that names it is
      * something the wide propagators enforce; else refuse the whole
      * problem (never compile it with a constraint left unenforced). */
-    if (have_wide) {
+    if (have_wide || ctx->n_wide_split) {
         int grc = _wide_gate(ctx, sp, 0);
         if (grc != 0) return grc;
     }
@@ -6232,12 +6316,22 @@ typedef struct {
     uint32_t         n_st, st_cap;
     int              bad, oom;
     int              wide;         /* _wide_gate: `bad` = names a tier-2 var
-                                    * (1: outside the supported set, 2: at all) */
+                                    * (1: outside the supported set, 2: at all);
+                                    * 3: _wide_split_scan (clears cand[id]) */
+    uint8_t         *cand;         /* wide == 3: cand[id], id < hi: may split */
+    int              in_source;    /* walking a SourceSpec's ids */
 } KnownWalk;
 
 static void _kw_id(KnownWalk *w, uint32_t id) {
+    if (w->wide == 3) {
+        /* A source group is a randomization hint, not a use: limb 0 keeps
+         * the variable's id, so its group still holds it. */
+        if (id < w->hi && !w->in_source) w->cand[id] = 0;
+        return;
+    }
     if (w->wide) {
         if (id < w->ctx->n_vars && VAR_IS_TIER2(w->ctx->vars[id].flags)) w->bad = 1;
+        else if (!w->in_source && _wide_split_of(w->ctx, id)) w->bad = 1;
         return;
     }
     int ok = id < w->base ? w->ctx->vars[id].width != 0
@@ -6310,7 +6404,20 @@ static void _kw_visit(KnownWalk *w, dvs_expr_t r) {
         break;
     }
     case EXPR_EXTEND:  _kw_push(w, ((const ExprExtend *)n)->operand); break;
-    case EXPR_EXTRACT: _kw_push(w, ((const ExprExtract *)n)->operand); break;
+    case EXPR_EXTRACT: {
+        /* A select within one limb of a split (or, scanning, splittable)
+         * wide variable is a narrow use of it (item B2). */
+        const ExprExtract *ex = (const ExprExtract *)n;
+        uint32_t id, h = ex->hi_bit, l = ex->lo_bit;
+        if (w->wide == 3 && _is_var(sp, ex->operand, &id) && id < w->hi && w->cand[id]
+                && h >= l && h / 64 == l / 64)
+            break;   /* bounds rechecked by the gate (_split_limb) */
+        if ((w->wide == 1 || w->wide == 2)
+                && _split_limb(w->ctx, sp, ex->operand, &h, &l) != EXPR_NULL)
+            break;
+        _kw_push(w, ex->operand);
+        break;
+    }
     case EXPR_SV_CAST: _kw_push(w, ((const ExprSvCast *)n)->operand); break;
     case EXPR_CAST:    _kw_push(w, ((const ExprCast *)n)->operand); break;
     case EXPR_CONCAT:  _kw_push(w, ((const ExprConcat *)n)->hi);
@@ -6369,7 +6476,9 @@ static void _kw_problem(KnownWalk *w, dvs_problem_t *sp) {
     for (dvs_expr_t c = sp->sources_head; c != EXPR_NULL && !w->bad; ) {
         const SourceSpec *ss = (const SourceSpec *)dvs_pool_ptr(&sp->pool, c);
         const uint32_t *ids = source_spec_vars(sp, c);
+        w->in_source = 1;
         for (uint32_t i = 0; i < ss->n_vars; i++) _kw_id(w, ids[i]);
+        w->in_source = 0;
         c = ss->next;
     }
     for (dvs_expr_t c = sp->dists_head; c != EXPR_NULL && !w->bad && !w->oom; ) {
@@ -6399,6 +6508,18 @@ static int _wide_gate(const dvs_ctx_t *ctx, dvs_problem_t *sp, int strict) {
     if (w.st)   DVS_RELEASE(ctx->alloc, w.st,   (size_t)w.st_cap * sizeof *w.st);
     if (w.oom) return -1;
     return w.bad ? DVS_COMPILE_UNSUPPORTED_WIDTH : 0;
+}
+
+/* Item B2: clear cand[id] (id < n) for each variable `sp` names other than
+ * through a select within one 64-bit limb. -1 if memory runs out. */
+static int _wide_split_scan(const dvs_ctx_t *ctx, dvs_problem_t *sp, uint8_t *cand, uint32_t n) {
+    KnownWalk w;
+    memset(&w, 0, sizeof w);
+    w.ctx = ctx; w.sp = sp; w.wide = 3; w.cand = cand; w.hi = n;
+    _kw_problem(&w, sp);
+    if (w.seen) DVS_RELEASE(ctx->alloc, w.seen, (size_t)w.seen_cap * sizeof *w.seen);
+    if (w.st)   DVS_RELEASE(ctx->alloc, w.st,   (size_t)w.st_cap * sizeof *w.st);
+    return w.oom ? -1 : 0;
 }
 
 /* 0 if every name in `sp` exists, DVS_COMPILE_BAD_VAR if one does not, -1 if
@@ -6464,7 +6585,7 @@ static int _solver_add_constraint_body(dvs_ctx_t *ctx, dvs_problem_t *aux_sp,
     /* An add naming a tier-2 variable: only what the wide paths enforce,
      * and nothing guarded (the guarded compile reads 64-bit bounds). */
     for (uint32_t i = 0; i < ctx->n_vars; i++) {
-        if (!VAR_IS_TIER2(ctx->vars[i].flags)) continue;
+        if (!VAR_IS_TIER2(ctx->vars[i].flags) && !ctx->n_wide_split) continue;
         int grc = _wide_gate(ctx, aux_sp, guard != EXPR_NULL);
         if (grc != 0) return grc;
         break;

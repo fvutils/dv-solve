@@ -161,6 +161,9 @@ int dvs_var_init_wide(dvs_ctx_t *ctx, Variable *v, uint32_t width,
  *  On by default; 0 restores the old DVS_COMPILE_UNSUPPORTED_WIDTH refusal
  *  of every variable wider than 64 bits. */
 extern int dvs_wide_accept;
+/* Item B2: split a wide var used only through limb-local selects into narrow
+ * limb vars (off: also env DV_NO_WIDE_SPLIT=1). */
+extern int dvs_wide_split;
 
 /** Write one bound of a tier-2 variable (no trail entry): `is_lb` selects
  *  lo or hi. Used by backtrack and by conflict-analysis rewinds. */
