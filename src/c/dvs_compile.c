@@ -2599,7 +2599,7 @@ static int _split_cmp_match(const DvsCatScan *cs, dvs_problem_t *sp, dvs_expr_t 
         k[0] = (uint64_t)c->value;
     } else if (*(const ExprKind *)kn == EXPR_CONST_WIDE) {
         const ExprConstWide *c = (const ExprConstWide *)kn;
-        if (c->is_signed || c->n_limbs == 0) return 0;
+        if (c->is_signed || c->n_limbs == 0 || (c->width && c->width != w)) return 0;
         for (uint32_t i = 0; i < c->n_limbs; i++) {
             if (i < nl) k[i] = c->limbs[i];
             else if (c->limbs[i]) return 0;
@@ -3480,7 +3480,45 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
             if (y != UINT32_MAX && !ys) return 0;
             uint32_t g = _split_cmp_guard(ctx, _wide_split_of(ctx, v), ys, sop, kv);
             if (g == EXPR_NULL) return 0;
-            return ctx_tighten_lb64(ctx, g, 1) == PROP_CONFLICT ? -1 : 1;
+            if (ctx_tighten_lb64(ctx, g, 1) == PROP_CONFLICT) return -1;
+            /* The guard alone gives the limbs no bounds: a window
+             * B <= v <= T was a search over free 64-bit limbs (timeouts in
+             * test_wide_gate). Bound the limbs directly, from the top limb
+             * down while the limbs above are fixed to K's. */
+            const DvsWideSplit *s = _wide_split_of(ctx, v);
+            int lo_side = sop == DVS_BIN_GT || sop == DVS_BIN_GTE;
+            int eq = sop == DVS_BIN_EQ;
+            for (uint32_t i = s->n_limbs; i-- > 0 && sop != DVS_BIN_NEQ; ) {
+                uint32_t l = i ? s->first + i - 1 : s->var;
+                if (ys) {
+                    /* Top limb (or every limb for ==) against y's. */
+                    uint32_t yl = i ? ys->first + i - 1 : ys->var;
+                    dvs_binop_t o = eq ? DVS_BIN_EQ : lo_side ? DVS_BIN_GTE : DVS_BIN_LTE;
+                    uint32_t gl = _reify_cmp_var_var(ctx, o, l, yl);
+                    if (gl == EXPR_NULL) return 0;
+                    if (ctx_tighten_lb64(ctx, gl, 1) == PROP_CONFLICT) return -1;
+                    if (!eq) break;
+                    continue;
+                }
+                const Variable *lv = &ctx->vars[l];
+                uint64_t ki = kv[i];
+                if (i == 0 && sop == DVS_BIN_GT) {
+                    if (ki == (lv->width >= 64 ? ~(uint64_t)0 : (((uint64_t)1 << lv->width) - 1)))
+                        return -1;
+                    ki++;
+                } else if (i == 0 && sop == DVS_BIN_LT) {
+                    if (ki == 0) return -1;
+                    ki--;
+                }
+                if ((eq || lo_side) && ctx_tighten_lb64(ctx, l, (int64_t)ki) == PROP_CONFLICT)
+                    return -1;
+                if ((eq || !lo_side) && ctx_tighten_ub64(ctx, l, (int64_t)ki) == PROP_CONFLICT)
+                    return -1;
+                if (!eq && !((uint64_t)var_lo64(ctx, lv) == kv[i]
+                             && (uint64_t)var_hi64(ctx, lv) == kv[i]))
+                    break;
+            }
+            return 1;
         }
     }
 
