@@ -1432,6 +1432,116 @@ uint32_t prop_add_wide_ne_const(dvs_ctx_t *ctx, uint32_t x_id, const uint64_t *k
     return ref;
 }
 
+/* ------------------------------------------------------------------ */
+/* Wide var-var compares: x <= y, x < y, x == y, x != y, x and y       */
+/* tier-2 variables of one width (65..128) and one signedness.         */
+/*   ws.var_ids[0] = x, ws.var_ids[1] = y                               */
+/* ------------------------------------------------------------------ */
+typedef struct { Propagator hdr; PropWatchSect ws; uint8_t strict; } WideLe_t;
+
+/* out = a +/- 1 on v's width-bit pattern (2 words); 0 when that steps
+ * past the end of v's order (max + 1, min - 1). */
+static int _wide2_step(const Variable *v, const uint64_t *a, uint64_t *out, int up) {
+    out[0] = a[0]; out[1] = a[1];
+    if (up) { if (++out[0] == 0) out[1]++; }
+    else    { if (out[0]-- == 0) out[1]--; }
+    out[1] &= (v->width >= 128) ? ~(uint64_t)0
+                                : ((uint64_t)1 << (v->width - 64)) - 1;
+    return up ? var_wide_lt(v, a, out) : var_wide_lt(v, out, a);
+}
+
+/* Raise var's lower bound (is_lb) or lower its upper bound to b, when
+ * that is tighter than the bound it has. */
+static PropResult _wide2_tighten(dvs_ctx_t *ctx, uint32_t id, int is_lb,
+                                 const uint64_t *b) {
+    const Variable *v = &ctx->vars[id];
+    const uint64_t *cur = is_lb ? var_lo_wide(ctx, v) : var_hi_wide(ctx, v);
+    if (is_lb ? !var_wide_lt(v, cur, b) : !var_wide_lt(v, b, cur)) return PROP_OK;
+    return dvs_wide_tighten(ctx, id, is_lb, b);
+}
+
+static PropResult _fire_wide_le(Propagator *self, dvs_ctx_t *ctx) {
+    WideLe_t *p = (WideLe_t *)self;
+    uint32_t xid = p->ws.var_ids[0], yid = p->ws.var_ids[1];
+    const Variable *vx = &ctx->vars[xid], *vy = &ctx->vars[yid];
+    uint64_t xlo[2], yhi[2];
+    memcpy(xlo, var_lo_wide(ctx, vx), sizeof xlo);
+    memcpy(yhi, var_hi_wide(ctx, vy), sizeof yhi);
+    if (p->strict) {   /* x < y: y >= xlo + 1, x <= yhi - 1 */
+        uint64_t t[2];
+        if (!_wide2_step(vx, xlo, t, 1)) return PROP_CONFLICT;
+        memcpy(xlo, t, sizeof t);
+        if (!_wide2_step(vy, yhi, t, 0)) return PROP_CONFLICT;
+        memcpy(yhi, t, sizeof t);
+    }
+    PropResult r = _wide2_tighten(ctx, yid, 1, xlo);
+    if (r != PROP_OK) return r;
+    return _wide2_tighten(ctx, xid, 0, yhi);
+}
+
+uint32_t prop_add_wide_le(dvs_ctx_t *ctx, uint32_t x_id, uint32_t y_id, int strict,
+                          uint8_t priority) {
+    uint32_t ids[2] = { x_id, y_id };
+    uint32_t ref = _alloc_prop(ctx, _fire_wide_le, priority, 2, ids, sizeof(WideLe_t));
+    if (ref == EXPR_NULL) return EXPR_NULL;
+    ((WideLe_t *)dvs_spool_ptr(&ctx->pool, ref))->strict = strict ? 1 : 0;
+    return ref;
+}
+
+typedef struct { Propagator hdr; PropWatchSect ws; } WideEq_t;
+
+static PropResult _fire_wide_eq(Propagator *self, dvs_ctx_t *ctx) {
+    WideEq_t *p = (WideEq_t *)self;
+    uint32_t xid = p->ws.var_ids[0], yid = p->ws.var_ids[1];
+    const Variable *vx = &ctx->vars[xid], *vy = &ctx->vars[yid];
+    uint64_t lo[2], hi[2];
+    memcpy(lo, var_lo_wide(ctx, vx), sizeof lo);
+    memcpy(hi, var_hi_wide(ctx, vx), sizeof hi);
+    const uint64_t *ylo = var_lo_wide(ctx, vy), *yhi = var_hi_wide(ctx, vy);
+    if (var_wide_lt(vx, lo, ylo)) memcpy(lo, ylo, sizeof lo);
+    if (var_wide_lt(vx, yhi, hi)) memcpy(hi, yhi, sizeof hi);
+    if (var_wide_lt(vx, hi, lo)) return PROP_CONFLICT;
+    PropResult r;
+    if ((r = _wide2_tighten(ctx, xid, 1, lo)) != PROP_OK) return r;
+    if ((r = _wide2_tighten(ctx, xid, 0, hi)) != PROP_OK) return r;
+    if ((r = _wide2_tighten(ctx, yid, 1, lo)) != PROP_OK) return r;
+    return _wide2_tighten(ctx, yid, 0, hi);
+}
+
+uint32_t prop_add_wide_eq(dvs_ctx_t *ctx, uint32_t x_id, uint32_t y_id, uint8_t priority) {
+    uint32_t ids[2] = { x_id, y_id };
+    return _alloc_prop(ctx, _fire_wide_eq, priority, 2, ids, sizeof(WideEq_t));
+}
+
+/* x != y: once one side is fixed, step the other's bound past that value
+ * when it sits at an end. */
+static PropResult _wide_ne_side(dvs_ctx_t *ctx, uint32_t fid, uint32_t oid) {
+    const Variable *vf = &ctx->vars[fid], *vo = &ctx->vars[oid];
+    const uint64_t *flo = var_lo_wide(ctx, vf), *fhi = var_hi_wide(ctx, vf);
+    if (flo[0] != fhi[0] || flo[1] != fhi[1]) return PROP_OK;
+    uint64_t k[2] = { flo[0], flo[1] }, nb[2];
+    const uint64_t *lo = var_lo_wide(ctx, vo), *hi = var_hi_wide(ctx, vo);
+    int at_lo = lo[0] == k[0] && lo[1] == k[1];
+    int at_hi = hi[0] == k[0] && hi[1] == k[1];
+    if (at_lo && at_hi) return PROP_CONFLICT;
+    if (!at_lo && !at_hi) return PROP_OK;
+    if (!_wide2_step(vo, k, nb, at_lo)) return PROP_CONFLICT;
+    return dvs_wide_tighten(ctx, oid, at_lo, nb);
+}
+
+static PropResult _fire_wide_ne(Propagator *self, dvs_ctx_t *ctx) {
+    WideEq_t *p = (WideEq_t *)self;
+    uint32_t xid = p->ws.var_ids[0], yid = p->ws.var_ids[1];
+    PropResult r = _wide_ne_side(ctx, xid, yid);
+    if (r != PROP_OK) return r;
+    return _wide_ne_side(ctx, yid, xid);
+}
+
+uint32_t prop_add_wide_ne(dvs_ctx_t *ctx, uint32_t x_id, uint32_t y_id, uint8_t priority) {
+    uint32_t ids[2] = { x_id, y_id };
+    return _alloc_prop(ctx, _fire_wide_ne, priority, 2, ids, sizeof(WideEq_t));
+}
+
 static PropResult _fire_bounds_add_64(Propagator *self, dvs_ctx_t *ctx) {
     PropWatchSect *ws  = PROP_WS(self);
     uint32_t       rid = ws->var_ids[0];
@@ -5527,6 +5637,9 @@ const char *prop_fire_name(PropResult (*fire)(Propagator *, dvs_ctx_t *)) {
     FN_NAME(_fire_bounds_eq_64);
     FN_NAME(_fire_bounds_ne_64);
     FN_NAME(_fire_wide_ne_const);
+    FN_NAME(_fire_wide_le);
+    FN_NAME(_fire_wide_eq);
+    FN_NAME(_fire_wide_ne);
     FN_NAME(_fire_bounds_add_64);
     FN_NAME(_fire_bounds_mul_64);
     FN_NAME(_fire_bounds_div_64);

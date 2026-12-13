@@ -200,6 +200,15 @@ First milestone:
     scan) and backtracks chronologically. Wide-aware learning is outline
     item 5.4. Trap check rerun with != and `use_lcg=1` (test_wide_gate) and the
     Python tests: clean. Python test: `test_wide_100bit_not_equal_constant`.
+  - 4.5 two wide variables compared: a top-level `x OP y` (== != < <= > >=)
+    with x and y tier-2 vars of one width and signedness (`_wide_vv_match`,
+    dvs_compile.c; > and >= swap sides) compiles to `_fire_wide_le` (strict
+    for <), `_fire_wide_eq` or `_fire_wide_ne` (dvs_prop_templates.c), bounds
+    reasoning on the 2-word patterns; `x OP x` is decided at compile. Mixed
+    widths or signedness, and wide vs narrow vars, still refuse. No
+    explanations (learning is off with tier-2 vars). test_wide_gate
+    `_vv_tests` (counts of distinct pairs, signed across zero, top of range,
+    unsat); trap check clean; smt2 output identical to base on 231 files.
 
 
 Goal: CDCL handles variables of any width natively, instead of rejecting

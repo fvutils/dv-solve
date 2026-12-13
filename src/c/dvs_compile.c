@@ -789,6 +789,45 @@ static int _compile_wide_var_const(dvs_ctx_t *ctx, uint32_t vid, dvs_binop_t op,
     return 1;
 }
 
+/* `x OP y` with x and y tier-2 variables of one width and signedness (the
+ * compare is then in their order). OP is turned into EQ, NEQ, LT or LTE by
+ * swapping the sides of > and >=. */
+static int _wide_vv_match(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t root,
+                          uint32_t *xid, uint32_t *yid, dvs_binop_t *op) {
+    const void *n = dvs_pool_ptr(&sp->pool, root);
+    if (*(const ExprKind *)n != EXPR_BINARY) return 0;
+    const ExprBinary *b = (const ExprBinary *)n;
+    dvs_binop_t o = (dvs_binop_t)b->op;
+    if (o != DVS_BIN_EQ && o != DVS_BIN_NEQ && o != DVS_BIN_LT && o != DVS_BIN_LTE
+            && o != DVS_BIN_GT && o != DVS_BIN_GTE) return 0;
+    uint32_t x = _wide_var_at(ctx, sp, b->lhs);
+    if (x == UINT32_MAX) return 0;
+    uint32_t y = _wide_var_at(ctx, sp, b->rhs);
+    if (y == UINT32_MAX) return 0;
+    const Variable *vx = &ctx->vars[x], *vy = &ctx->vars[y];
+    if (vx->width != vy->width
+            || (vx->flags & VAR_SIGNED) != (vy->flags & VAR_SIGNED)) return 0;
+    if (o == DVS_BIN_GT || o == DVS_BIN_GTE) {
+        uint32_t t = x; x = y; y = t;
+        o = (o == DVS_BIN_GT) ? DVS_BIN_LT : DVS_BIN_LTE;
+    }
+    *xid = x; *yid = y; *op = o;
+    return 1;
+}
+
+/* Enforce `x OP y` (from _wide_vv_match): 1 done, -1 unsat, 0 out of memory. */
+static int _compile_wide_var_var(dvs_ctx_t *ctx, uint32_t x, uint32_t y, dvs_binop_t op) {
+    if (x == y)   /* x == x, x <= x hold; x < x, x != x never do */
+        return (op == DVS_BIN_EQ || op == DVS_BIN_LTE) ? 1 : -1;
+    uint32_t ref;
+    switch (op) {
+    case DVS_BIN_EQ:  ref = prop_add_wide_eq(ctx, x, y, 0); break;
+    case DVS_BIN_NEQ: ref = prop_add_wide_ne(ctx, x, y, 0); break;
+    default:          ref = prop_add_wide_le(ctx, x, y, op == DVS_BIN_LT, 0); break;
+    }
+    return ref == EXPR_NULL ? 0 : 1;
+}
+
 /* Helper: compile a constraint body in a guard-gated context.
  * Unlike _compile_constraint, this avoids compile-time bound tightening for
  * var-const patterns (which is irreversible and can't be gated). Instead,
@@ -3073,6 +3112,9 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
         uint32_t wv; dvs_binop_t wop; uint64_t kw[2];
         if (_wide_cmp_match(ctx, sp, root, &wv, &wop, kw))
             return _compile_wide_var_const(ctx, wv, wop, kw);
+        uint32_t wy;
+        if (_wide_vv_match(ctx, sp, root, &wv, &wy, &wop))
+            return _compile_wide_var_var(ctx, wv, wy, wop);
     }
 
     /* (assert CONST): trivially decided at compile time. */
@@ -6225,8 +6267,9 @@ static void _kw_root(KnownWalk *w, dvs_expr_t root) {
 static void _kw_problem(KnownWalk *w, dvs_problem_t *sp) {
     for (dvs_expr_t c = sp->constraints_head; c != EXPR_NULL && !w->bad && !w->oom; ) {
         const ConstraintSpec *cs = (const ConstraintSpec *)dvs_pool_ptr(&sp->pool, c);
-        uint32_t wv; dvs_binop_t wop; uint64_t kw[2];
-        if (!(w->wide == 1 && _wide_cmp_match(w->ctx, sp, cs->root, &wv, &wop, kw)))
+        uint32_t wv, wy; dvs_binop_t wop; uint64_t kw[2];
+        if (!(w->wide == 1 && (_wide_cmp_match(w->ctx, sp, cs->root, &wv, &wop, kw)
+                               || _wide_vv_match(w->ctx, sp, cs->root, &wv, &wy, &wop))))
             _kw_root(w, cs->root);
         c = cs->next;
     }
@@ -6261,8 +6304,9 @@ static void _kw_problem(KnownWalk *w, dvs_problem_t *sp) {
  * alldiff, source and dist naming a tier-2 variable is one the wide
  * propagators enforce; DVS_COMPILE_UNSUPPORTED_WIDTH otherwise; -1 when
  * memory runs out. Supported so far: a hard constraint that is a tier-2
- * variable compared (== < <= > >=) with a constant (_wide_cmp_match).
- * Items 4.5-4.6 add var-var compares and add/sub the same way, by
+ * variable compared (== != < <= > >=) with a constant (_wide_cmp_match)
+ * or with another tier-2 variable of its width and signedness
+ * (_wide_vv_match). Item 4.6 adds add/sub the same way, by
  * skipping those roots before the walk. */
 static int _wide_gate(const dvs_ctx_t *ctx, dvs_problem_t *sp, int strict) {
     KnownWalk w;

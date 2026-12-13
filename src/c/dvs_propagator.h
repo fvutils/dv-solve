@@ -336,6 +336,12 @@ uint32_t prop_add_bounds_ne_64(dvs_ctx_t *ctx, uint32_t x_id, uint32_t y_id, uin
  * little-endian words. Steps x's bound past K when it reaches it. */
 uint32_t prop_add_wide_ne_const(dvs_ctx_t *ctx, uint32_t x_id, const uint64_t *k,
                                 uint8_t priority);
+/* x <= y (x < y when strict), x == y, x != y for tier-2 x and y of one
+ * width (65..128) and signedness, on their wide bounds. */
+uint32_t prop_add_wide_le(dvs_ctx_t *ctx, uint32_t x_id, uint32_t y_id, int strict,
+                          uint8_t priority);
+uint32_t prop_add_wide_eq(dvs_ctx_t *ctx, uint32_t x_id, uint32_t y_id, uint8_t priority);
+uint32_t prop_add_wide_ne(dvs_ctx_t *ctx, uint32_t x_id, uint32_t y_id, uint8_t priority);
 uint32_t prop_add_bounds_add_64(dvs_ctx_t *ctx, uint32_t r_id, uint32_t a_id, uint32_t b_id, uint8_t priority);
 /** Modular BV add with constant: r = (x + c) mod 2^width. width is 1..64. */
 uint32_t prop_add_bvadd_const_64(dvs_ctx_t *ctx, uint32_t r_id, uint32_t x_id,

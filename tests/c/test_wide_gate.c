@@ -307,8 +307,118 @@ static void _cmp_tests(void) {
         CHECK(_cmp_solve(70, 1, s, 4, &nd) == DVS_COMPILE_OK && nd == 1);
     }
 }
+
+/* Var-var compares (item 4.5). Vars 0 and 1 are `w` bits (signed if sgn),
+ * each limited to [base, base + span] (base a w-bit pattern, compared in
+ * their order); constraint i is `var l[i] OP var r[i]`. Solves 60 seeds and
+ * checks every pair; returns the compile code, or 1000 + the solve result
+ * when a solve does not succeed. *n_distinct gets the distinct pairs. */
+typedef struct { dvs_binop_t op; int l, r; } VV;
+static int _vv_solve(uint16_t w, int sgn, u128 base, int span,
+                     const VV *c, int nc, int *n_distinct) {
+    u128 mask = w >= 128 ? ~(u128)0 : (((u128)1 << w) - 1);
+    u128 top = (base + (u128)span) & mask;
+    dvs_builder_t *b = dvs_builder_create(0, NULL);
+    dvs_builder_add_var(b, 0, w, sgn, sgn ? INT64_MIN : 0, INT64_MAX);
+    dvs_builder_add_var(b, 1, w, sgn, sgn ? INT64_MIN : 0, INT64_MAX);
+    for (uint32_t v = 0; v < 2; v++) {
+        uint64_t lb[2] = { (uint64_t)base, (uint64_t)(base >> 64) };
+        uint64_t ub[2] = { (uint64_t)top, (uint64_t)(top >> 64) };
+        dvs_builder_add_constraint(b, BIN(b, DVS_BIN_GTE, V(b, v),
+            dvs_builder_expr_const_wide(b, 2, lb, w, (uint8_t)sgn)));
+        dvs_builder_add_constraint(b, BIN(b, DVS_BIN_LTE, V(b, v),
+            dvs_builder_expr_const_wide(b, 2, ub, w, (uint8_t)sgn)));
+    }
+    for (int i = 0; i < nc; i++)
+        dvs_builder_add_constraint(b, BIN(b, c[i].op, V(b, (uint32_t)c[i].l),
+                                          V(b, (uint32_t)c[i].r)));
+    size_t sz = 0;
+    dvs_problem_t *p = dvs_builder_finalize(b, &sz);
+    dvs_ctx_t *ctx = dvs_solver_new(NULL);
+    int rc = dvs_solver_compile(ctx, p);
+    dvs_builder_free_problem(b, p, sz);
+    dvs_builder_destroy(b);
+    u128 sb = sgn ? (u128)1 << (w - 1) : 0;
+    u128 seen[60]; int ns = 0;
+    for (int s = 0; rc == DVS_COMPILE_OK && s < 60; s++) {
+        dvs_solve_opts_t o = {0};
+        o.seed = (uint64_t)s;
+        if (s % 3 == 1) o.fair_pick = 1;
+        if (s % 3 == 2) o.canonical = 1;
+        if (s % 2) o.use_lcg = 1;
+        dvs_result_t r = dvs_solver_solve(ctx, &o);
+        if (r != DVS_SOLVE_OK) { rc = 1000 + (int)r; break; }
+        u128 x[2];
+        for (uint32_t v = 0; v < 2; v++) {
+            uint64_t g[2];
+            CHECK(dvs_solver_get_value_wide(ctx, v, g, 2) == 0);
+            x[v] = ((u128)g[1] << 64) | g[0];
+            CHECK((x[v] & ~mask) == 0);
+            CHECK(((x[v] ^ sb) >= (base ^ sb)) && ((x[v] ^ sb) <= (top ^ sb)));
+        }
+        for (int i = 0; i < nc; i++) {
+            u128 a = x[c[i].l] ^ sb, bk = x[c[i].r] ^ sb;
+            int ok = 0;
+            switch (c[i].op) {
+            case DVS_BIN_EQ:  ok = a == bk; break;
+            case DVS_BIN_LT:  ok = a <  bk; break;
+            case DVS_BIN_LTE: ok = a <= bk; break;
+            case DVS_BIN_GT:  ok = a >  bk; break;
+            case DVS_BIN_GTE: ok = a >= bk; break;
+            case DVS_BIN_NEQ: ok = a != bk; break;
+            default: break;
+            }
+            if (!ok) {
+                fprintf(stderr, "vv w=%u sgn=%d seed=%d cmp %d violated\n", w, sgn, s, i);
+                failures++;
+            }
+        }
+        u128 key = ((x[0] - base) & 0xffff) | (((x[1] - base) & 0xffff) << 16);
+        int dup = 0;
+        for (int j = 0; j < ns; j++) if (seen[j] == key) dup = 1;
+        if (!dup) seen[ns++] = key;
+        dvs_solver_reset(ctx);
+    }
+    dvs_solver_free(ctx);
+    if (n_distinct) *n_distinct = ns;
+    return rc;
+}
+
+static void _vv_tests(void) {
+    const u128 B = ((u128)1 << 90) + 7;
+    int nd = 0;
+    /* window of 4 values each: x < y has 6 pairs, x <= y 10, == 4, != 12 */
+    { VV c = { DVS_BIN_LT, 0, 1 };
+      CHECK(_vv_solve(100, 0, B, 3, &c, 1, &nd) == DVS_COMPILE_OK && nd == 6); }
+    { VV c = { DVS_BIN_GTE, 1, 0 };
+      CHECK(_vv_solve(100, 0, B, 3, &c, 1, &nd) == DVS_COMPILE_OK && nd == 10); }
+    { VV c = { DVS_BIN_EQ, 0, 1 };
+      CHECK(_vv_solve(128, 0, B, 3, &c, 1, &nd) == DVS_COMPILE_OK && nd == 4); }
+    { VV c = { DVS_BIN_NEQ, 1, 0 };
+      CHECK(_vv_solve(100, 0, B, 3, &c, 1, &nd) == DVS_COMPILE_OK && nd == 12); }
+    /* window of 2: x != y forces both ends, two pairs */
+    { VV c = { DVS_BIN_NEQ, 0, 1 };
+      CHECK(_vv_solve(65, 0, B & (((u128)1 << 65) - 1), 1, &c, 1, &nd) == DVS_COMPILE_OK
+            && nd == 2); }
+    /* signed, window across zero: -2..1 */
+    { VV c[2] = { { DVS_BIN_GT, 0, 1 }, { DVS_BIN_NEQ, 0, 1 } };
+      u128 m2 = (((u128)1 << 72) - 1) - 1;    /* -2 as 72 bits */
+      CHECK(_vv_solve(72, 1, m2, 3, c, 2, &nd) == DVS_COMPILE_OK && nd == 6); }
+    /* x < y at the top of the unsigned range: x = max-1, y = max */
+    { VV c = { DVS_BIN_LT, 0, 1 };
+      CHECK(_vv_solve(128, 0, ~(u128)0 - 1, 1, &c, 1, &nd) == DVS_COMPILE_OK && nd == 1); }
+    /* unsat: x < y and y < x; x < x */
+    { VV c[2] = { { DVS_BIN_LT, 0, 1 }, { DVS_BIN_LT, 1, 0 } };
+      CHECK(_vv_solve(100, 0, B, 3, c, 2, &nd) == 1000 + DVS_SOLVE_UNSAT); }
+    { VV c = { DVS_BIN_LT, 0, 0 };
+      int rc = _vv_solve(100, 0, B, 3, &c, 1, &nd);
+      CHECK(rc != DVS_COMPILE_OK); }
+    { VV c = { DVS_BIN_LTE, 1, 1 };
+      CHECK(_vv_solve(100, 0, B, 3, &c, 1, &nd) == DVS_COMPILE_OK && nd == 16); }
+}
 #else
 static void _cmp_tests(void) {}
+static void _vv_tests(void) {}
 #endif
 
 int main(void) {
@@ -360,8 +470,13 @@ int main(void) {
     CHECK(_try(128, 0, WIDE_LT) == DVS_COMPILE_OK);
     _cmp_tests();
 
+    /* Two wide variables compared (item 4.5): one width and sign only. */
+    CHECK(_try(100, 0, WIDE_EQ_WIDE) == DVS_COMPILE_OK);
+    _vv_tests();
+
     /* Other constraints naming a wide variable: refused. */
-    CHECK(_try(100, 0, WIDE_EQ_WIDE) == DVS_COMPILE_UNSUPPORTED_WIDTH);
+    CHECK(_try(70, 0, WIDE_EQ_WIDE) == DVS_COMPILE_UNSUPPORTED_WIDTH);
+    CHECK(_try(100, 1, WIDE_EQ_WIDE) == DVS_COMPILE_UNSUPPORTED_WIDTH);
     CHECK(_try(70, 0, WIDE_IN_ITE) == DVS_COMPILE_UNSUPPORTED_WIDTH);
 
     /* Wider than the int128 tier: refused even unconstrained. */
