@@ -298,12 +298,14 @@ them; the dvs_bv library already supports them.
 Status legend: [ ] open, [x] done (with commit). Updated as each item finishes.
 
 A. Wide-variable test and benchmark corpus
-- [ ] A1 Survey real SystemVerilog constraints with >64-bit rand vars (crypto
+- [x] A1 Survey real SystemVerilog constraints with >64-bit rand vars (crypto
   keys/IVs/nonces, AXI/CHI/PCIe/Ethernet data and address, IPv6, ECC/CRC,
   UVM RAL wide registers, OpenTitan and other open UVM testbenches, forum
   examples, CRV papers). Sources (URL, license) and the constraint shapes,
   restated in our own words, go in `docs/design/wide_vars_corpus.md`.
-  Draft written from memory (no web tools); sources still to be verified online.
+  Checked online: real open testbenches mostly leave wide values free or
+  fixed, or split them into 32-bit words; wide arithmetic shapes come from
+  forums, tool tests and fuzzing.
 - [x] A2 Classify the shapes by operator (compare, add/sub, bitwise, shifts,
   extract/concat, mul, inside/dist, unique, arrays of wide) -> operator priority.
 - [ ] A3 Corpus as tests: smt2 files and Python/API cases with expected
