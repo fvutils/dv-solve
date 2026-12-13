@@ -203,3 +203,26 @@ int literal_wide_same(const dvs_ctx_t *ctx, Literal a, Literal b) {
     return memcmp(literal_wide_words(ctx, a), literal_wide_words(ctx, b),
                   var_wide_nl(&ctx->vars[a.var_id]) * sizeof(uint64_t)) == 0;
 }
+
+/* ------------------------------------------------------------------ */
+/* Snapshot copies (compile's initial_vars, dvs_solver_reset)          */
+/* ------------------------------------------------------------------ */
+
+static size_t _wn_bytes(const WideBoundsN *wn) {
+    return sizeof(WideBoundsN) + 2u * (size_t)wn->n_limbs * sizeof(uint64_t);
+}
+
+uint32_t dvs_wide_clone(dvs_ctx_t *ctx, uint32_t off) {
+    size_t sz = _wn_bytes((const WideBoundsN *)dvs_spool_ptr(&ctx->pool, off));
+    uint32_t r = dvs_spool_alloc(&ctx->pool, (uint32_t)sz,
+                                 (uint32_t)_Alignof(WideBoundsN));
+    if (r == EXPR_NULL) return EXPR_NULL;
+    /* the pool may have moved: take both pointers after the alloc */
+    memcpy(dvs_spool_ptr(&ctx->pool, r), dvs_spool_ptr(&ctx->pool, off), sz);
+    return r;
+}
+
+void dvs_wide_copy(dvs_ctx_t *ctx, uint32_t dst, uint32_t src) {
+    const WideBoundsN *s = (const WideBoundsN *)dvs_spool_ptr(&ctx->pool, src);
+    memcpy(dvs_spool_ptr(&ctx->pool, dst), s, _wn_bytes(s));
+}

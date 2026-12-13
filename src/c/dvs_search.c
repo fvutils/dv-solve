@@ -19,6 +19,7 @@
 #include "dvs_explain.h"
 #include "dvs_diffcycle.h"
 #include "dvs_linprobe.h"
+#include "dvs_wide.h"
 
 #ifdef DVS_STEP_CHECK
 #include <stdio.h>
@@ -350,6 +351,14 @@ static inline uint64_t _dom_size(const dvs_ctx_t *ctx, uint32_t i,
     return dom;
 }
 
+/* _dom_size of any variable; a tier-2 one's is hi - lo saturated at
+ * UINT64_MAX (it has no var_n_values). */
+static inline uint64_t _var_dom(const dvs_ctx_t *ctx, uint32_t i) {
+    const Variable *v = &ctx->vars[i];
+    if (DVS_UNLIKELY(VAR_IS_TIER2(v->flags))) return var_wide_span_sat(ctx, v);
+    return _dom_size(ctx, i, var_lo64(ctx, v), var_hi64(ctx, v));
+}
+
 /* Solve order (dvs_builder_set_var_order): a variable's stage key, with the
  * unordered variables, stage 0, last. */
 #define DVS_ORDER_LAST 65536u
@@ -466,9 +475,8 @@ static inline int _mrv_less(const dvs_ctx_t *ctx, uint32_t a, uint32_t b) {
     int ca = _mrv_class(ctx, a), cb = _mrv_class(ctx, b);
     if (ca != cb) return ca < cb;
     if (!ca) { uint32_t ta = _tier(ctx, a), tb = _tier(ctx, b); if (ta != tb) return ta > tb; }
-    const Variable *va = &ctx->vars[a], *vb = &ctx->vars[b];
-    uint64_t da = _dom_size(ctx, a, var_lo64(ctx, va), var_hi64(ctx, va));
-    uint64_t db = _dom_size(ctx, b, var_lo64(ctx, vb), var_hi64(ctx, vb));
+    uint64_t da = _var_dom(ctx, a);
+    uint64_t db = _var_dom(ctx, b);
     if (da != db) return da < db;
     return a < b;
 }
@@ -539,8 +547,7 @@ static int _mrv_build(dvs_ctx_t *ctx) {
     ctx->mrv_n = 0;
     for (uint32_t i = 0; i < ctx->mrv_cap; i++) ctx->mrv_pos[i] = MRV_NONE;
     for (uint32_t i = 0; i < ctx->n_vars; i++) {
-        const Variable *v = &ctx->vars[i];
-        if (var_lo64(ctx, v) == var_hi64(ctx, v)) continue;
+        if (var_fixed(ctx, &ctx->vars[i])) continue;
         ctx->mrv_pos[i] = ctx->mrv_n; ctx->mrv_heap[ctx->mrv_n++] = i;
     }
     for (uint32_t k = ctx->mrv_n / 2; k-- > 0;) _mrv_down(ctx, k);
@@ -550,8 +557,7 @@ static int _mrv_build(dvs_ctx_t *ctx) {
 static uint32_t _mrv_select(dvs_ctx_t *ctx) {
     while (ctx->mrv_n) {
         uint32_t x = ctx->mrv_heap[0];
-        const Variable *v = &ctx->vars[x];
-        if (var_lo64(ctx, v) == var_hi64(ctx, v)) { _mrv_pop_top(ctx); continue; }
+        if (var_fixed(ctx, &ctx->vars[x])) { _mrv_pop_top(ctx); continue; }
         return x;
     }
     return EXPR_NULL;
@@ -593,9 +599,7 @@ static uint32_t _select_unassigned_scan(dvs_ctx_t *ctx) {
                 Variable *v = &ctx->vars[i];
                 if ((v->flags & VAR_AUX) || _is_defined(ctx, i)) continue;
                 if (stage && _order_key(ctx, i) != stage) continue;
-                int64_t lo = var_lo64(ctx, v);
-                int64_t hi = var_hi64(ctx, v);
-                if (lo == hi) continue;
+                if (var_fixed(ctx, v)) continue;
                 uint32_t t = _tier(ctx, i);
                 if (best_v == EXPR_NULL || t > best_t ||
                     (t == best_t && L->vsids.activity[i] > best_a)) {
@@ -635,11 +639,9 @@ static uint32_t _select_unassigned_scan(dvs_ctx_t *ctx) {
             uint32_t i = (uint32_t)__builtin_ctzll(m);
             m &= m - 1;  /* clear lowest set bit */
             Variable *v = &ctx->vars[i];
-            int64_t lo = var_lo64(ctx, v);
-            int64_t hi = var_hi64(ctx, v);
-            if (lo == hi) continue;  /* singleton -- already assigned */
+            if (var_fixed(ctx, v)) continue;  /* singleton -- already assigned */
             if (_grp_waits(ctx, i)) continue;
-            uint64_t dom = _dom_size(ctx, i, lo, hi);
+            uint64_t dom = _var_dom(ctx, i);
             if ((v->flags & VAR_AUX) || _is_defined(ctx, i)) {
                 /* Aux is a low-priority decision: prefer real vars first. */
                 if (best_aux == EXPR_NULL || dom < best_aux_dom) { best_aux_dom = dom; best_aux = i; }
@@ -659,11 +661,9 @@ static uint32_t _select_unassigned_scan(dvs_ctx_t *ctx) {
     } else {
         for (uint32_t i = 0; i < ctx->n_vars; i++) {
             Variable *v = &ctx->vars[i];
-            int64_t lo = var_lo64(ctx, v);
-            int64_t hi = var_hi64(ctx, v);
-            if (lo == hi) continue;
+            if (var_fixed(ctx, v)) continue;
             if (_grp_waits(ctx, i)) continue;
-            uint64_t dom = _dom_size(ctx, i, lo, hi);
+            uint64_t dom = _var_dom(ctx, i);
             if ((v->flags & VAR_AUX) || _is_defined(ctx, i)) {
                 if (best_aux == EXPR_NULL || dom < best_aux_dom) { best_aux_dom = dom; best_aux = i; }
                 continue;
@@ -2726,6 +2726,91 @@ static uint8_t _bound_decision(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts,
     return _split_upper_first(ctx, opts, lo, v, hi) ? 2 : 1;
 }
 
+/* ---- Tier-2 (65..128-bit) decisions -------------------------------
+ * A tier-2 variable is decided to one value: seed 0 takes lo, a seeded solve
+ * draws uniformly from [lo, hi]. The value is kept in ctx->wlit and the
+ * decision record's tried_value is its word offset. The heuristic tiers
+ * (box, enum, canon, shave, bound decisions, phase saving) are off while any
+ * tier-2 variable exists. */
+static Literal _wide_dec_lit(uint32_t x, int is_lb, int strict, int64_t off) {
+    Literal L;
+    L.var_id  = x;
+    L.is_lb   = (uint8_t)(is_lb ? 1 : 0);
+    L.lflags  = (uint8_t)(LIT_WIDE | (strict ? LIT_STRICT : 0));
+    L._pad[0] = L._pad[1] = 0;
+    L.bound   = off;
+    return L;
+}
+
+/* Decide x: push a level and fix x. -1 when the value table is full. */
+static int _decide_wide(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts,
+                        uint32_t x, PropResult *pr) {
+    const Variable *v = &ctx->vars[x];
+    const uint64_t *lo = var_lo_wide(ctx, v);
+    uint64_t val[2] = { lo[0], lo[1] };
+    if (opts && opts->seed != 0) {
+        uint64_t sp[2], r0, r1;
+        var_wide_span128(ctx, v, sp);
+        uint64_t m1 = sp[1] ? (~(uint64_t)0 >> __builtin_clzll(sp[1])) : 0;
+        uint64_t m0 = sp[1] ? ~(uint64_t)0
+                    : (sp[0] ? (~(uint64_t)0 >> __builtin_clzll(sp[0])) : 0);
+        do {   /* rejection: under 2 draws on average */
+            r1 = _rand64(ctx) & m1;
+            r0 = _rand64(ctx) & m0;
+        } while (r1 > sp[1] || (r1 == sp[1] && r0 > sp[0]));
+        val[0] = lo[0] + r0;
+        val[1] = lo[1] + r1 + (val[0] < lo[0] ? 1u : 0u);
+        uint32_t r = (uint32_t)v->width - 64u;
+        if (r < 64u) val[1] &= ((uint64_t)1 << r) - 1u;
+    }
+    Literal L;
+    if (dvs_wide_lit(ctx, x, 1, 0, val, &L)) return -1;
+    uint32_t di = ctx->decision_level;
+    ctx->decisions[di].var_id       = x;
+    ctx->decisions[di].tried_value  = L.bound;
+    ctx->decisions[di].is_split     = 0;
+    ctx->decisions[di].upper_first  = 0;
+    ctx->decisions[di].second_phase = 0;
+    ctx->decisions[di].bound        = 0;
+    trail_push_level(ctx);
+    ctx->conflict_prop_ref   = EXPR_NULL;   /* see the narrow decision push */
+    ctx->conflict_clause_idx = EXPR_NULL;
+    *pr = clause_tighten_wide(ctx, L);
+    if (*pr == PROP_OK) {
+        L.is_lb = 0;
+        *pr = clause_tighten_wide(ctx, L);
+    }
+    return 0;
+}
+
+/* The chronological answer to a conflict under tier-2 decision d, after the
+ * backtrack to d's parent level: as the narrow path, exclude the value at a
+ * domain edge, else split around it (x < val, then x > val, or the reverse),
+ * and fail upward once both halves are done. */
+static PropResult _undecide_wide(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts,
+                                 DecisionRecord *d) {
+    uint32_t x = d->var_id;
+    const Variable *v = &ctx->vars[x];
+    Literal up = _wide_dec_lit(x, 1, 1, d->tried_value);   /* x > val */
+    Literal dn = _wide_dec_lit(x, 0, 1, d->tried_value);   /* x < val */
+    if (d->is_split && !d->second_phase) {
+        d->second_phase = 1;
+        trail_push_level(ctx);
+        return clause_tighten_wide(ctx, d->upper_first ? dn : up);
+    }
+    if (d->is_split) { d->is_split = 0; return PROP_CONFLICT; }
+    const uint64_t *lo = var_lo_wide(ctx, v), *hi = var_hi_wide(ctx, v);
+    const uint64_t *val = ctx->wlit + d->tried_value;
+    if (var_wide_lt(v, hi, lo)) return PROP_CONFLICT;
+    if (!var_wide_lt(v, lo, val)) return clause_tighten_wide(ctx, up);
+    if (!var_wide_lt(v, val, hi)) return clause_tighten_wide(ctx, dn);
+    d->is_split     = 1;
+    d->second_phase = 0;
+    d->upper_first  = (uint8_t)((opts && opts->seed != 0) ? (_rand64(ctx) & 1u) : 0u);
+    trail_push_level(ctx);
+    return clause_tighten_wide(ctx, d->upper_first ? up : dn);
+}
+
 /* The number of solutions left once a square's root is decided, when what is
  * left is one fixed product: r == a * b with r fixed to K and a, b free, and
  * every other free variable a copy of a or of b. Each divisor d of K in a's
@@ -3969,7 +4054,9 @@ static dvs_result_t _solver_solve_core(dvs_ctx_t *ctx, const dvs_solve_opts_t *o
         if (ps_lim > ctx->n_vars) ps_lim = ctx->n_vars;
         int init_lo = _phase_init_lo();
         for (uint32_t i = 0; i < ps_lim; i++) {
-            ctx->phase_save[i] = var_lo64(ctx, &ctx->vars[i]);
+            /* tier-2: no 64-bit phase; its decisions never read one */
+            ctx->phase_save[i] = VAR_IS_TIER2(ctx->vars[i].flags)
+                                 ? 0 : var_lo64(ctx, &ctx->vars[i]);
             ctx->phase_set[i]  = (uint8_t)init_lo;
         }
     }
@@ -4042,8 +4129,15 @@ static dvs_result_t _solver_solve_core(dvs_ctx_t *ctx, const dvs_solve_opts_t *o
      * Sign-aware: an unsigned domain straddling 2^63 (lo < 2^63 <= hi)
      * has lo "positive" and hi "negative" as int64, so a bare `lo > hi`
      * would wrongly call it empty. */
+    int has_wide = 0;   /* tier-2 variables: the heuristic tiers skip them */
     for (uint32_t i = 0; i < ctx->n_vars; i++) {
         const Variable *vi = &ctx->vars[i];
+        if (DVS_UNLIKELY(VAR_IS_TIER2(vi->flags))) {
+            has_wide = 1;
+            if (var_wide_lt(vi, var_hi_wide(ctx, vi), var_lo_wide(ctx, vi)))
+                return DVS_SOLVE_UNSAT;
+            continue;
+        }
         if (var_b_gt(vi, var_lo64(ctx, vi), var_hi64(ctx, vi)))
             return DVS_SOLVE_UNSAT;
     }
@@ -4063,7 +4157,7 @@ static dvs_result_t _solver_solve_core(dvs_ctx_t *ctx, const dvs_solve_opts_t *o
     /* Pre-search bounds shaving (L2): tighten domains beyond what
      * individual propagator fixed-point can achieve. */
     uint32_t max_si = opts ? opts->max_shave_iters : 1000;
-    if (max_si > 0) {
+    if (max_si > 0 && !has_wide) {
         PropResult sr = bounds_shave(ctx, max_si);
         if (ABORTED()) return DVS_SOLVE_TIMEOUT;   /* a probe's verdict is void */
         if (sr == PROP_CONFLICT) return DVS_SOLVE_UNSAT;
@@ -4072,14 +4166,14 @@ static dvs_result_t _solver_solve_core(dvs_ctx_t *ctx, const dvs_solve_opts_t *o
      * _hole_dead); at the root, one with nothing but holes left is UNSAT. */
     const int holes = _any_holes(ctx);
     if (holes && _hole_dead(ctx)) return DVS_SOLVE_UNSAT;
-    if (opts && opts->canonical) return _canon_search(ctx, opts, base, _deadline);
+    if (opts && opts->canonical && !has_wide) return _canon_search(ctx, opts, base, _deadline);
 
     /* Box-rejection tier: uniform over solutions when it succeeds. With a
      * solve order, the search decides the ordered stages first, and the
      * tier then draws the unordered variables given them (box_stage_left
      * bounds how often a solve tries that, as backtracking re-enters it). */
     const int box_ok = opts && opts->seed != 0 && ctx->fair_pick
-                       && !opts->seq_pick;
+                       && !opts->seq_pick && !has_wide;
     uint32_t box_stage_left = (box_ok && ctx->var_order) ? 4u : 0u;
     if (box_ok) {
         /* Every tier below is uniform over solutions, so any mix of them
@@ -4154,6 +4248,11 @@ static dvs_result_t _solver_solve_core(dvs_ctx_t *ctx, const dvs_solve_opts_t *o
             for (uint32_t _di = 0; _di < ctx->n_vars; _di++) {
                 if (ctx->var_alias && ctx->var_alias[_di] != _di) continue;
                 if (ctx->vars[_di].flags & VAR_AUX) continue;
+                if (VAR_IS_TIER2(ctx->vars[_di].flags)) {
+                    assert(var_wide_fixed(ctx, &ctx->vars[_di])
+                           && "DVS_SOLVE_OK but non-singleton domain");
+                    continue;
+                }
                 int64_t _lo = var_lo64(ctx, &ctx->vars[_di]);
                 int64_t _hi = var_hi64(ctx, &ctx->vars[_di]);
                 (void)_lo; (void)_hi;
@@ -4178,6 +4277,15 @@ static dvs_result_t _solver_solve_core(dvs_ctx_t *ctx, const dvs_solve_opts_t *o
             box_stage_left--;
             if (_box_sample(ctx, ctx->decision_level, 1, DVS_BOX_TRIES)) return DVS_SOLVE_OK;
             if (ABORTED()) return DVS_SOLVE_TIMEOUT;
+        }
+        if (DVS_UNLIKELY(VAR_IS_TIER2(ctx->vars[x_id].flags))) {
+            if (ctx->decision_level >= ctx->max_depth) {
+                ctx->bail_reason = DVS_BAIL_MAX_DEPTH;
+                return DVS_SOLVE_TIMEOUT;
+            }
+            if (_decide_wide(ctx, opts, x_id, &pr)) return DVS_SOLVE_TIMEOUT;
+            if (pr == PROP_OK) pr = dvs_solver_propagate(ctx);
+            goto conflict;
         }
         int64_t v = _pick_value(ctx, x_id, opts);
 
@@ -4354,6 +4462,15 @@ static dvs_result_t _solver_solve_core(dvs_ctx_t *ctx, const dvs_solve_opts_t *o
             DecisionRecord *d   = &ctx->decisions[cur - 1];
             uint32_t        dv  = d->var_id;
             int64_t         val = d->tried_value;
+
+            if (DVS_UNLIKELY(VAR_IS_TIER2(ctx->vars[dv].flags))) {
+                trail_backtrack(ctx, cur - 1);
+                ctx->conflict_prop_ref   = EXPR_NULL;
+                ctx->conflict_clause_idx = EXPR_NULL;
+                pr = _undecide_wide(ctx, opts, d);
+                if (pr == PROP_OK) pr = dvs_solver_propagate(ctx);
+                continue;
+            }
 
             /* Backtrack to the previous level */
             trail_backtrack(ctx, cur - 1);
@@ -4890,6 +5007,13 @@ static void _solver_reset(dvs_ctx_t *ctx) {
         Variable *iv = &ctx->initial_vars[i];
         uint32_t live_off = v->holes_offset;
         int tier1 = VAR_IS_TIER1(v->flags) && live_off != 0 && iv->holes_offset != 0;
+        if (VAR_IS_TIER2(v->flags) && live_off != 0 && iv->holes_offset != 0
+                && iv->holes_offset != live_off) {
+            dvs_wide_copy(ctx, live_off, iv->holes_offset);
+            *v = *iv;
+            v->holes_offset = live_off;
+            continue;
+        }
         *v = *iv;   /* restore lo/hi/flags/width (and holes_offset := saved copy) */
         if (tier1) {
             WideBounds64 *saved = (WideBounds64 *)dvs_spool_ptr(&ctx->pool, iv->holes_offset);
@@ -4920,10 +5044,7 @@ static void _solver_reset(dvs_ctx_t *ctx) {
     ctx->unassigned_mask = 0;
     if (n <= 64) {
         for (uint32_t i = 0; i < n; i++) {
-            Variable *v = &ctx->vars[i];
-            int64_t lo = var_lo64(ctx, v);
-            int64_t hi = var_hi64(ctx, v);
-            if (lo != hi) ctx->unassigned_mask |= (1ULL << i);
+            if (!var_fixed(ctx, &ctx->vars[i])) ctx->unassigned_mask |= (1ULL << i);
         }
     }
 

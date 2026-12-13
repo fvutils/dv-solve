@@ -5658,6 +5658,11 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
                         /* Point initial_vars[i].holes_offset to the saved copy */
                         ctx->initial_vars[i].holes_offset = wb_ref;
                     }
+                } else if (VAR_IS_TIER2(v->flags) && v->holes_offset != 0) {
+                    /* Same for a tier-2 var's WideBoundsN. */
+                    uint32_t wb_ref = dvs_wide_clone(ctx, v->holes_offset);
+                    if (wb_ref != EXPR_NULL)
+                        ctx->initial_vars[i].holes_offset = wb_ref;
                 }
             }
         } else {

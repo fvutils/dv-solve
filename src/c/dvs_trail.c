@@ -302,7 +302,7 @@ void trail_backtrack(dvs_ctx_t *ctx, uint32_t target_level) {
         uint64_t mask = 0;
         for (uint32_t i = 0; i < ctx->n_vars; i++) {
             if (ctx->vars[i].flags & VAR_AUX) continue;
-            if (var_lo64(ctx, &ctx->vars[i]) != var_hi64(ctx, &ctx->vars[i]))
+            if (!var_fixed(ctx, &ctx->vars[i]))
                 mask |= (1ULL << i);
         }
         ctx->unassigned_mask = mask;

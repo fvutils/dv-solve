@@ -83,6 +83,41 @@ static inline dvs_u128 var_hi128(const dvs_ctx_t *ctx, const Variable *v) {
     return dvs_u128_ld(var_hi_wide(ctx, v));
 }
 
+/** Tier-2 variable decided: lo == hi. */
+static inline int var_wide_fixed(const dvs_ctx_t *ctx, const Variable *v) {
+    const uint64_t *lo = var_lo_wide(ctx, v), *hi = var_hi_wide(ctx, v);
+    if (v->width <= 128u) return lo[0] == hi[0] && lo[1] == hi[1];
+    for (uint32_t i = 0, n = var_wide_nl(v); i < n; i++)
+        if (lo[i] != hi[i]) return 0;
+    return 1;
+}
+
+/** Any variable decided (lo == hi), tier-2 or not. */
+static inline int var_fixed(const dvs_ctx_t *ctx, const Variable *v) {
+    if (VAR_IS_TIER2(v->flags)) return var_wide_fixed(ctx, v);
+    return var_lo64(ctx, v) == var_hi64(ctx, v);
+}
+
+/** hi - lo of a tier-2 variable as a w-bit pattern (the domain has this
+ *  many values plus one), in `out[0..1]`. Width <= 128 only. */
+static inline void var_wide_span128(const dvs_ctx_t *ctx, const Variable *v,
+                                    uint64_t *out) {
+    const uint64_t *lo = var_lo_wide(ctx, v), *hi = var_hi_wide(ctx, v);
+    uint64_t d0 = hi[0] - lo[0];
+    uint64_t d1 = hi[1] - lo[1] - (hi[0] < lo[0] ? 1u : 0u);
+    uint32_t r = (uint32_t)v->width - 64u;          /* 1..64 bits in word 1 */
+    if (r < 64u) d1 &= ((uint64_t)1 << r) - 1u;
+    out[0] = d0; out[1] = d1;
+}
+
+/** hi - lo saturated to UINT64_MAX: the search's domain-size measure. */
+static inline uint64_t var_wide_span_sat(const dvs_ctx_t *ctx, const Variable *v) {
+    if (v->width > 128u) return UINT64_MAX;
+    uint64_t s[2];
+    var_wide_span128(ctx, v, s);
+    return s[1] ? UINT64_MAX : s[0];
+}
+
 /** Pattern `a` below pattern `b` in `v`'s order (signed or unsigned). */
 static inline int var_wide_lt(const Variable *v, const uint64_t *a,
                               const uint64_t *b) {
@@ -131,6 +166,13 @@ extern int dvs_wide_accept;
  *  lo or hi. Used by backtrack and by conflict-analysis rewinds. */
 void dvs_var_set_wide(dvs_ctx_t *ctx, const Variable *v, int is_lb,
                       const uint64_t *val);
+
+/** A copy of the WideBoundsN at pool offset `off`: the new offset, or
+ *  EXPR_NULL when the pool is full. */
+uint32_t dvs_wide_clone(dvs_ctx_t *ctx, uint32_t off);
+
+/** Copy the WideBoundsN at `src` over the one at `dst` (same width). */
+void dvs_wide_copy(dvs_ctx_t *ctx, uint32_t dst, uint32_t src);
 
 #ifdef __cplusplus
 }
