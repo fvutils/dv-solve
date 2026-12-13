@@ -82,7 +82,7 @@ def test_reset_reuse(tmp_path):
     build_dir.mkdir()
     subprocess.run(["cmake", str(PKG), "-DCMAKE_BUILD_TYPE=Release"],
                    cwd=build_dir, check=True, capture_output=True)
-    subprocess.run(["cmake", "--build", str(build_dir), "--parallel"],
+    subprocess.run(["cmake", "--build", str(build_dir)],
                    check=True, capture_output=True)
     hits = sorted((build_dir / "lib").glob("libdv_solve.so*"), key=lambda p: len(p.name))
     if not hits:

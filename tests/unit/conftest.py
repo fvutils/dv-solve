@@ -35,7 +35,7 @@ def _build_library(build_dir: Path) -> Path:
 
     # Build
     subprocess.run(
-        ["cmake", "--build", str(build_dir), "--parallel"],
+        ["cmake", "--build", str(build_dir)],
         check=True,
         capture_output=True,
     )
@@ -68,8 +68,7 @@ def _build_debug_library(build_dir: Path) -> Path:
     )
 
     subprocess.run(
-        ["cmake", "--build", str(build_dir), "--target", "dv_solve_debug",
-         "--parallel"],
+        ["cmake", "--build", str(build_dir), "--target", "dv_solve_debug"],
         check=True,
         capture_output=True,
     )

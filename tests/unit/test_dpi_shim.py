@@ -124,7 +124,7 @@ def libdpi(tmp_path_factory):
         cwd=build_dir, check=True, capture_output=True,
     )
     subprocess.run(
-        ["cmake", "--build", str(build_dir), "--parallel"],
+        ["cmake", "--build", str(build_dir)],
         check=True, capture_output=True,
     )
 

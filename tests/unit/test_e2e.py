@@ -40,7 +40,7 @@ def _build_lib(build_dir: Path) -> Path:
         cwd=build_dir, check=True, capture_output=True,
     )
     subprocess.run(
-        ["cmake", "--build", str(build_dir), "--parallel"],
+        ["cmake", "--build", str(build_dir)],
         check=True, capture_output=True,
     )
     hits = sorted((build_dir / "lib").glob("libdv_solve.so*"), key=lambda p: len(p.name))
