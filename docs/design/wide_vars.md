@@ -872,12 +872,21 @@ slower), so it was dropped.
 
 - [x] F1 Doc cleanup: E3 ticked (heap dropped on purpose), the original
   goal/value-layout intro given its own heading (section 0a below).
-- [ ] F2 slices_* on CDCL. Diagnose first (trace conflicts on a small
-  slices_* file). Candidates: split a wide var at the union of its slice cut
-  points (not fixed 64-bit limbs) so each slice/concat is whole chunks and a
-  rotation becomes chunk equalities; or propagate bit-level fixed/equal info
-  across overlapping slices. Route slices_* to CDCL only if no file is >10%
-  slower and the set total is faster; else record findings, keep routing.
+- [x] F2 slices_* on CDCL: findings recorded, routing kept (no code change).
+  The CDCL compile still refuses cross-limb extracts (UNSUPPORTED_WIDTH,
+  rc=-3) and the default route escalates to the bit-blaster, whose GF(2)
+  affine pass (bb-affine) solves every rotation/slice system by Gaussian
+  elimination in under 0.1 ms (slices_n004_w256_sat: 240 equations, 0.05 ms).
+  On ws1 slices_* (18 files, reps 5) default and wide-off both decide 18/18
+  at ~1 ms per file (process start-up); the refused CDCL compile costs
+  ~0.1 ms. Splitting at the union of slice cut points would turn rotations
+  into chunk equalities, but the cut points close over a rotation chain
+  towards 1-bit chunks, i.e. a bit-blast on CDCL, which cannot beat 0.05 ms;
+  the E5.2 rewrite to per-limb concats was correct but 1.66x slower. The
+  gate (set total faster) cannot be met, so slices stay on the bit-blaster.
+  CDCL would only matter for slices mixed with arithmetic the affine pass
+  cannot take; ws1 has none (mix_* extracts stay inside one 64-bit limb
+  and compile on CDCL).
 - [ ] F3 Bench mix_* at n 64/128/256, widths 256/512, CDCL vs bit-blaster
   (30 s cap); recheck uniq_n064+ and sorted_n1024 sat against the E5.3
   budget (still falling back?). Tune the budget only if the data says so.
