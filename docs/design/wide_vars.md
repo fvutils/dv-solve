@@ -743,6 +743,21 @@ build + callgrind):
   instead of the linear scan. Helps all large problems, narrow included; seeded
   values must stay identical where the order rules say so, else document and
   justify. Full narrow A/B.
+  - [x] E3.1 Conflict-analysis cost first: gprof after E2 (uniq w256, -pg -g
+    line profile) put ~45% in `_analyze`, mostly O(n_vars) work per conflict:
+    the `_mk_index` prefix sum over all 2*n_vars slots, the cur-level emit loop
+    walking the whole trail, and the minimize/LBD passes walking back from
+    `trail_top` per literal. Now `_mk_index` resets and lays out only the slots
+    with above-root entries (`mk_touch`; bucket = `mk_start..mk_cur`), the
+    minimize/bt-level/LBD lookups use the bucket's newest entry
+    (`_mk_newest`; `_root_has` walks only the level-0 part), and the emit loop
+    stops below cur_level. Same results by construction (trail ordered by
+    level). Outputs identical (843 tree files, 105 ws1 files vs 6097948),
+    seeds identical, narrow d2_interleave total 0.9999. Pure CDCL:
+    uniq_n032_w256_sat 243 -> 139 ms, uniq_n032_w96_sat 174 -> 115 ms,
+    uniq_n008_w256_unsat 199 -> 175 ms; ws1 total 2.70 -> 2.38 s (with
+    process start).
+  - [ ] E3.2 The heap itself (`_select_unassigned_scan` ~8% before E3.1).
 - [x] E4 Index the slice memo by source var; `_link_slices` cost proportional
   to that source's overlaps only. Done first: gprof of many_n256_w256_sat after
   E1 showed compile, not search: `_slice_var` 62% (linear memo scans, ~12k

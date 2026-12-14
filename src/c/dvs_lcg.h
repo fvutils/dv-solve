@@ -279,7 +279,10 @@ typedef struct {
     struct TrailEntry **mk_ent;
     uint32_t  mk_cap;
     uint32_t *mk_start;      /* 2 * n_vars + 1 bucket offsets */
-    uint32_t *mk_cur;        /* 2 * n_vars fill cursors */
+    uint32_t *mk_cur;        /* 2 * n_vars bucket ends (see _mk_index) */
+    uint32_t *mk_touch;      /* the n_touch slots with a non-empty bucket */
+    uint32_t  n_touch;
+    struct TrailEntry *mk_root; /* newest level-0 trail entry (or NULL) */
     /* Bounds temporarily rewound during analysis (see _rewind_before), to
      * be restored before it returns. One block: val[cap], var[cap],
      * kind[cap]. */

@@ -383,10 +383,11 @@ int lcg_init_alloc(LCGCtx *lcg, uint32_t n_vars, dvs_alloc_t *alloc) {
     lcg->body_pos = (uint32_t *)_zalloc(alloc, 2u * n_vars, sizeof(uint32_t));
     lcg->mk_start = (uint32_t *)_zalloc(alloc, 2u * n_vars + 1u, sizeof(uint32_t));
     lcg->mk_cur = (uint32_t *)_zalloc(alloc, 2u * n_vars, sizeof(uint32_t));
+    lcg->mk_touch = (uint32_t *)_zalloc(alloc, 2u * n_vars, sizeof(uint32_t));
     lcg->learnt_cap = MAX_CLAUSE_LITS;
     lcg->learnt_buf = (Literal *)_zalloc(alloc, lcg->learnt_cap, sizeof(Literal));
     if (!lcg->seen || !lcg->seen_lit || !lcg->body_pos || !lcg->learnt_buf ||
-        !lcg->mk_start || !lcg->mk_cur) {
+        !lcg->mk_start || !lcg->mk_cur || !lcg->mk_touch) {
         lcg_destroy(lcg);
         return -1;
     }
@@ -411,6 +412,7 @@ int lcg_reserve_vars(LCGCtx *lcg, dvs_alloc_t *alloc, uint32_t n) {
         _agrow(a, &lcg->body_pos, o2, n2, sizeof(uint32_t)) ||
         _agrow(a, &lcg->mk_start, o2 + 1u, n2 + 1u, sizeof(uint32_t)) ||
         _agrow(a, &lcg->mk_cur, o2, n2, sizeof(uint32_t)) ||
+        _agrow(a, &lcg->mk_touch, o2, n2, sizeof(uint32_t)) ||
         _agrow(a, &vs->activity, old, n, sizeof(double)) ||
         _agrow(a, &db->watch_lb, db->n_watch_vars, n, sizeof(WatchList)) ||
         _agrow(a, &db->watch_ub, db->n_watch_vars, n, sizeof(WatchList)) ||
@@ -535,6 +537,7 @@ void lcg_destroy(LCGCtx *lcg) {
         _afree(a, lcg->body_pos, n2 * sizeof(uint32_t));
         _afree(a, lcg->mk_start, (n2 + 1u) * sizeof(uint32_t));
         _afree(a, lcg->mk_cur, n2 * sizeof(uint32_t));
+        _afree(a, lcg->mk_touch, n2 * sizeof(uint32_t));
         _afree(a, lcg->mk_ent, lcg->mk_cap * sizeof(TrailEntry *));
         _afree(a, lcg->undo_val, (size_t)lcg->undo_cap * UNDO_ROW);
         _afree(a, lcg->learnt_buf, lcg->learnt_cap * sizeof(Literal));
@@ -611,15 +614,25 @@ static int _lit_stronger(const dvs_ctx_t *ctx, Literal a, Literal b) {
  * ordered by level, so the walk stops at the first level-0 entry. Returns -1
  * when out of memory (the caller bails to chronological backtracking). */
 static int _mk_index(LCGCtx *lcg, dvs_ctx_t *ctx) {
-    uint32_t ns = 2u * ctx->n_vars, n = 0;
-    memset(lcg->mk_start, 0, (ns + 1u) * sizeof(uint32_t));
-    for (TrailEntry *t = ctx->trail_top; t && t->decision_level > 0; t = t->prev) {
-        if ((t->kind != TRAIL_LB && t->kind != TRAIL_UB) || t->var_id >= ctx->n_vars)
+    /* Bucket `slot` is mk_ent[mk_start[slot] .. mk_cur[slot]); both are 0
+     * for a slot with no above-root entry. Only the slots the last call
+     * filled (mk_touch) are reset, so the cost follows the above-root trail,
+     * not the number of variables. */
+    for (uint32_t k = 0; k < lcg->n_touch; k++) {
+        lcg->mk_start[lcg->mk_touch[k]] = 0;
+        lcg->mk_cur[lcg->mk_touch[k]] = 0;
+    }
+    lcg->n_touch = 0;
+    uint32_t n = 0;
+    TrailEntry *t0 = ctx->trail_top;
+    for (; t0 && t0->decision_level > 0; t0 = t0->prev) {
+        if ((t0->kind != TRAIL_LB && t0->kind != TRAIL_UB) || t0->var_id >= ctx->n_vars)
             continue;
-        lcg->mk_start[SEEN_IX(t->var_id, t->kind == TRAIL_LB) + 1u]++;
+        uint32_t s = SEEN_IX(t0->var_id, t0->kind == TRAIL_LB);
+        if (lcg->mk_cur[s]++ == 0) lcg->mk_touch[lcg->n_touch++] = s;
         n++;
     }
-    for (uint32_t i = 1; i <= ns; i++) lcg->mk_start[i] += lcg->mk_start[i - 1];
+    lcg->mk_root = t0;
     if (n > lcg->mk_cap) {
         uint32_t cap = n + n / 2u + 64u;
         TrailEntry **ne = (TrailEntry **)DVS_RESIZE(lcg->vsids.alloc, lcg->mk_ent,
@@ -628,12 +641,41 @@ static int _mk_index(LCGCtx *lcg, dvs_ctx_t *ctx) {
         lcg->mk_ent = ne;
         lcg->mk_cap = cap;
     }
-    memcpy(lcg->mk_cur, lcg->mk_start + 1, ns * sizeof(uint32_t));
+    /* mk_cur: count -> bucket end; mk_start: bucket end, the fill cursor
+     * that walks down to the bucket start. */
+    uint32_t pos = 0;
+    for (uint32_t k = 0; k < lcg->n_touch; k++) {
+        uint32_t s = lcg->mk_touch[k];
+        pos += lcg->mk_cur[s];
+        lcg->mk_cur[s] = pos;
+        lcg->mk_start[s] = pos;
+    }
     for (TrailEntry *t = ctx->trail_top; t && t->decision_level > 0; t = t->prev) {
         if ((t->kind != TRAIL_LB && t->kind != TRAIL_UB) || t->var_id >= ctx->n_vars)
             continue;
-        lcg->mk_ent[--lcg->mk_cur[SEEN_IX(t->var_id, t->kind == TRAIL_LB)]] = t;
+        lcg->mk_ent[--lcg->mk_start[SEEN_IX(t->var_id, t->kind == TRAIL_LB)]] = t;
     }
+    return 0;
+}
+
+/* The newest trail entry of `kind` (TRAIL_LB/UB) on var_id, if it is above
+ * the root; NULL when the newest is a level-0 entry or there is none. The
+ * same as walking back from trail_top for the first match and dropping it
+ * at level 0, which made the minimize/LBD passes quadratic in the trail. */
+static TrailEntry *_mk_newest(const LCGCtx *lcg, const dvs_ctx_t *ctx,
+                              uint32_t var_id, uint8_t kind) {
+    if (var_id >= ctx->n_vars) return NULL;
+    uint32_t slot = SEEN_IX(var_id, kind == TRAIL_LB);
+    uint32_t s = lcg->mk_start[slot], e = lcg->mk_cur[slot];
+    return e > s ? lcg->mk_ent[e - 1u] : NULL;
+}
+
+/* Does a level-0 trail entry of `kind` exist on var_id? Walks only the
+ * root part of the trail (below the above-root entries _mk_index saw). */
+static int _root_has(const LCGCtx *lcg, const dvs_ctx_t *ctx, uint32_t var_id, uint8_t kind) {
+    if (var_id >= ctx->n_vars) return 0;
+    for (const TrailEntry *t = lcg->mk_root; t; t = t->prev)
+        if (t->var_id == var_id && t->kind == kind) return 1;
     return 0;
 }
 
@@ -646,7 +688,7 @@ static int _mk_index(LCGCtx *lcg, dvs_ctx_t *ctx) {
  * bound climbing one value per round makes that tens of thousands long.) */
 static TrailEntry *_lit_maker(const LCGCtx *lcg, dvs_ctx_t *ctx, Literal l) {
     uint32_t slot = SEEN_IX(l.var_id, l.is_lb);
-    uint32_t lo = lcg->mk_start[slot], hi = lcg->mk_start[slot + 1u];
+    uint32_t lo = lcg->mk_start[slot], hi = lcg->mk_cur[slot];
     /* Invariant: entries before lo do not satisfy l; entries from hi do. */
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2u;
@@ -1207,7 +1249,9 @@ static int _analyze(LCGCtx *lcg, dvs_ctx_t *ctx, Literal *out_lits, uint32_t *ou
     {
         int uip_set = 0;
         e = ctx->trail_top;
-        while (e) {
+        /* The trail is ordered by level: below the first entry under
+         * cur_level there is none at it (do not walk the whole trail). */
+        while (e && e->decision_level >= cur_level) {
             if (e->decision_level != cur_level) { e = e->prev; continue; }
             uint32_t e_slot = SEEN_IX(e->var_id, (e->kind == TRAIL_LB) ? 1 : 0);
             if (lcg->seen[e_slot]) {
@@ -1265,12 +1309,7 @@ static int _analyze(LCGCtx *lcg, dvs_ctx_t *ctx, Literal *out_lits, uint32_t *ou
             uint8_t ant_kind  = ant_is_lb ? TRAIL_LB : TRAIL_UB;
 
             /* Find the trail entry that makes ant=~L currently true. */
-            TrailEntry *te = NULL;
-            for (TrailEntry *t = ctx->trail_top; t; t = t->prev) {
-                if (t->var_id == L.var_id && t->kind == ant_kind) {
-                    te = t; break;
-                }
-            }
+            TrailEntry *te = _mk_newest(lcg, ctx, L.var_id, ant_kind);
 
             int redundant = 0;
             if (te && te->decision_level > 0) {
@@ -1288,14 +1327,8 @@ static int _analyze(LCGCtx *lcg, dvs_ctx_t *ctx, Literal *out_lits, uint32_t *ou
                             if (neg.var_id >= ctx->n_vars) { redundant = 0; break; }
                             if (IMPLIED_BY_LEARNT(neg, read)) continue;
                             uint8_t nk = neg.is_lb ? TRAIL_LB : TRAIL_UB;
-                            uint16_t nlvl = 0;
-                            int found = 0;
-                            for (TrailEntry *t = ctx->trail_top; t; t = t->prev) {
-                                if (t->var_id == neg.var_id && t->kind == nk) {
-                                    nlvl = t->decision_level; found = 1; break;
-                                }
-                            }
-                            if (found && nlvl == 0) continue;
+                            if (!_mk_newest(lcg, ctx, neg.var_id, nk)
+                                && _root_has(lcg, ctx, neg.var_id, nk)) continue;
                             redundant = 0; break;
                         }
                     }
@@ -1313,14 +1346,8 @@ static int _analyze(LCGCtx *lcg, dvs_ctx_t *ctx, Literal *out_lits, uint32_t *ou
                                 if (a.var_id >= ctx->n_vars) { redundant = 0; break; }
                                 if (IMPLIED_BY_LEARNT(a, read)) continue;
                                 uint8_t ak = a.is_lb ? TRAIL_LB : TRAIL_UB;
-                                uint16_t alvl = 0;
-                                int found = 0;
-                                for (TrailEntry *t = ctx->trail_top; t; t = t->prev) {
-                                    if (t->var_id == a.var_id && t->kind == ak) {
-                                        alvl = t->decision_level; found = 1; break;
-                                    }
-                                }
-                                if (found && alvl == 0) continue;
+                                if (!_mk_newest(lcg, ctx, a.var_id, ak)
+                                    && _root_has(lcg, ctx, a.var_id, ak)) continue;
                                 redundant = 0; break;
                             }
                         }
@@ -1350,12 +1377,8 @@ static int _analyze(LCGCtx *lcg, dvs_ctx_t *ctx, Literal *out_lits, uint32_t *ou
                 Literal L = lcg->learnt_buf[i];
                 if (L.var_id >= ctx->n_vars) continue;
                 uint8_t look = L.is_lb ? TRAIL_UB : TRAIL_LB;
-                for (TrailEntry *t = ctx->trail_top; t; t = t->prev) {
-                    if (t->var_id == L.var_id && t->kind == look) {
-                        if (t->decision_level > bt_level) bt_level = t->decision_level;
-                        break;
-                    }
-                }
+                TrailEntry *t = _mk_newest(lcg, ctx, L.var_id, look);
+                if (t && t->decision_level > bt_level) bt_level = t->decision_level;
             }
         }
     }
@@ -1381,13 +1404,9 @@ static int _analyze(LCGCtx *lcg, dvs_ctx_t *ctx, Literal *out_lits, uint32_t *ou
              * captured during ADD_EXPL_LIT. Just look up the most
              * recent matching entry on the OPPOSITE kind. */
             uint8_t look = (k == TRAIL_LB) ? TRAIL_UB : TRAIL_LB;
-            uint16_t lvl = 0;
-            for (TrailEntry *t = ctx->trail_top; t; t = t->prev) {
-                if (t->var_id == lit.var_id && t->kind == look) {
-                    lvl = t->decision_level; break;
-                }
-            }
-            if (lvl == 0) continue;
+            TrailEntry *lt = _mk_newest(lcg, ctx, lit.var_id, look);
+            if (!lt) continue;
+            uint16_t lvl = lt->decision_level;
             int hit = 0;
             for (uint32_t s = 0; s < n_seen; s++) {
                 if (seen_levels[s] == lvl) { hit = 1; break; }
