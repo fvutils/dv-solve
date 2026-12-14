@@ -505,6 +505,10 @@ typedef struct {
      * unsigned divisions whose result CDCL leaves unpinned -> wrong model). The
      * bitblast engine handles these exactly, so the solve is forced onto it. */
     int                  needs_bitblast;
+    /* needs_bitblast set for a reason other than width (wide-var, wide-arith,
+     * wide-const): CDCL would be unsound here. DV_WIDE_CDCL=1 lets a problem
+     * flagged only for width try CDCL first; this keeps the others on bitblast. */
+    int                  nb_hard;
 
     /* Logic set via (set-logic ...). Used by engine auto-routing in
      * _cmd_check_sat: QF_UFBV / QF_ABV / QF_AUFBV default to the

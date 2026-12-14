@@ -451,8 +451,26 @@ C. Add/sub fixes and routing
   zero-extended 16-bit len against a bound: interval reasoning over two
   vars of different widths, not offsets) need a model, not a refutation,
   so they go to C2 (bit-blaster retry).
-- [ ] C2 Engine fallback to the bit-blaster when a wide add/sub solve stalls
+- [x] C2 Engine fallback to the bit-blaster when a wide add/sub solve stalls
   (step/conflict budget) instead of returning unknown.
+  Survey: the retry already existed. `_check_sat_cdcl` (smt2_frontend.c)
+  escalates a CDCL `DVS_SOLVE_TIMEOUT` and a refused compile to
+  `_check_sat_bitblast` unless DV_NO_BITBLAST is set (the audit mode the
+  corpus test's cdcl arm uses, which is why it shows `unknown`). And no user
+  path reached CDCL with a wide problem: any >64-bit var, wide constant or
+  >=64-bit arithmetic sets `needs_bitblast` (nb=wide-var / wide-arith /
+  wide-const), which `_engine_is_bitblast` obeys even under `--engine=cdcl`.
+  So users never saw `unknown`; they never ran wide CDCL either.
+  Change: `needs_bitblast` now records whether a non-width reason set it
+  (`nb_hard`: sext64, flush-failed). With DV_WIDE_CDCL=1, a problem flagged
+  only for width goes to CDCL first on the one-shot QF_BV work budget
+  (`SMT2_QFBV_CDCL_WORK`, ~20 ms; not under `--engine`/DV_ENGINE, which keep
+  the 10 s budget), then the existing escalation. Default off: routing is C3.
+  Result: all 15 files in cdcl_unknown.txt answer in 10-50 ms
+  (route: cdcl, then bitblast); the corpus test gained a cdcl-first run
+  that must answer all 115 files (it does). DV_NO_BITBLAST=1 still gives the
+  raw CDCL answer, so cdcl_unknown.txt keeps its 15 lines. ctest 55/55;
+  smt2 output identical to base on 843 files (knob off).
 - [ ] C3 Benchmark CDCL vs bit-blaster on the corpus; recommend whether normal
   routing should send wide problems to CDCL.
 - [ ] C4 Narrow problems unchanged vs base 32138b2 (repeat the 5.2 checks:

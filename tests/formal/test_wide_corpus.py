@@ -9,9 +9,11 @@ Files in ``smt2/wide_corpus/`` (see the README there):
     seeds 1..300).
 
 The expected answer is the file-name suffix (also checked against z3 when it
-is on PATH). Each file runs on two engines of dv-solve-smt2:
+is on PATH). Each file runs three ways of dv-solve-smt2:
 
   * bitblast: ``--engine=bitblast``; must answer, and match.
+  * cdcl-first: default engine with DV_WIDE_CDCL=1: CDCL on a short budget,
+    then the bit-blaster; must answer every file, and match.
   * cdcl: ``--engine=cdcl`` with DV_NO_BITBLAST=1, so a refused compile
     answers "unknown" instead of quietly falling back to the bit-blaster.
     Must match; "unknown" is allowed (xfail) only for files listed in
@@ -89,6 +91,8 @@ def _status(out: str) -> str:
 
 
 def _solve(engine: str, text: str, timeout: float = TIMEOUT_S) -> str:
+    if engine == "cdcl-first":   # default engine, wide problems try CDCL first
+        return _run([str(_BIN)], text, {"DV_WIDE_CDCL": "1"}, timeout)
     extra = {"DV_NO_BITBLAST": "1"} if engine == "cdcl" else None
     return _run([str(_BIN), f"--engine={engine}"], text, extra, timeout)
 
@@ -131,6 +135,15 @@ def test_wide_corpus(smt2_file: Path):
     if bb == "sat":
         why = _model_holds(text, bb_out)
         assert why is None, f"bitblast {why}"
+
+    # CDCL first with the bit-blaster as retry (DV_WIDE_CDCL=1): a stall or a
+    # refused compile escalates, so every file must be answered, listed or not.
+    cf_out = _solve("cdcl-first", text)
+    cf = _status(cf_out)
+    assert cf == exp, f"cdcl-first answered {cf}, expected {exp}"
+    if cf == "sat":
+        why = _model_holds(text, cf_out)
+        assert why is None, f"cdcl-first {why}"
 
     # A listed file gets LISTED_TIMEOUT_S: CDCL's own give-up on the fuzz
     # files takes ~10 s each, and a timeout counts as the listed unknown.

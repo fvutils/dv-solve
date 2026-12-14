@@ -2176,7 +2176,7 @@ static SMT2_NOINLINE TaggedExpr _tr_indexed_app(Smt2Frontend *fe, const Sexpr *s
          * time UNSAT (verified: sext(x32)->64 == 5 is wrongly unsat). The
          * bit-blast engine lowers sign-extend exactly, so force it. */
         if (sign && new_width >= 64)
-            { fe->needs_bitblast = 1; if (!fe->nb_why) fe->nb_why = "sext64"; }
+            { fe->needs_bitblast = 1; fe->nb_hard = 1; if (!fe->nb_why) fe->nb_why = "sext64"; }
 
         /* Fold zero-extend of a constant: the value is unchanged, but
          * making it a real EXPR_CONST lets downstream passes (e.g. the
@@ -6039,7 +6039,10 @@ static int _engine_is_bitblast(Smt2Frontend *fe) {
     /* A problem that lowered a CDCL-unsound construct (e.g. signed div/rem)
      * MUST bitblast — even under an explicit DV_ENGINE=cdcl, since CDCL would
      * return a wrong model here. This overrides the env, deliberately. */
-    if (fe->needs_bitblast) return 1;
+    /* DV_WIDE_CDCL=1 (milestone 3, C2): a problem flagged only for its width
+     * tries CDCL first; a stall or refused compile escalates to bitblast below
+     * (_check_sat_cdcl), so the user still gets sat/unsat, never unknown. */
+    if (fe->needs_bitblast && (fe->nb_hard || !getenv("DV_WIDE_CDCL"))) return 1;
     if (fe->shape_bb) return 1;   /* this check-sat's shape belongs to bitblast */
     if (fe->qfbv_bb) return 1;    /* one-shot QF_BV routed by its operator mix */
     const char *e = getenv("DV_ENGINE");
@@ -6554,7 +6557,7 @@ static int _cmd_check_sat_body(Smt2Frontend *fe, const Sexpr *cmd) {
         /* The context missed part of the assertion set; it was handed off all
          * the same, so a later check-sat would solve without it. Bit-blast
          * from here on (B87). */
-        fe->needs_bitblast = 1;
+        fe->needs_bitblast = 1; fe->nb_hard = 1;
         if (!fe->nb_why) fe->nb_why = "flush-failed";
         SMT2_EMIT_UNKNOWN(fe, "incomplete: an assertion could not be added to the CDCL context; later checks bit-blast");
         fflush(fe->out);
@@ -7681,7 +7684,7 @@ static int _cmd_push(Smt2Frontend *fe, const Sexpr *cmd) {
              * for the assertion set: bit-blast from here on, and keep the
              * scope. Returning here dropped it, and the next pop removed the
              * enclosing scope with its assertions -- a wrong `sat` (B87). */
-            fe->needs_bitblast = 1;
+            fe->needs_bitblast = 1; fe->nb_hard = 1;
             if (!fe->nb_why) fe->nb_why = "flush-failed";
             crc = -1;
         }
@@ -8107,7 +8110,7 @@ static int _cmd_check_sat_assuming(Smt2Frontend *fe, const Sexpr *cmd) {
     fe->has_result = 0;
     int frc = _flush_aux(fe);
     if (frc < 0 && frc != -2) {
-        fe->needs_bitblast = 1;            /* the context missed some (B87) */
+        fe->needs_bitblast = 1; fe->nb_hard = 1;            /* the context missed some (B87) */
         if (!fe->nb_why) fe->nb_why = "flush-failed";
         SMT2_EMIT_UNKNOWN(fe, "incomplete: an assertion could not be added to the CDCL context; later checks bit-blast");
         fflush(fe->out);
