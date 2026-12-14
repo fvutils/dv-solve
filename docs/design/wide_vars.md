@@ -816,6 +816,18 @@ build + callgrind):
   n=1024 (118784 internal vars), falls back and costs more
   (many_n1024_w256_sat 0.77 -> 1.39 s; sorted_n1024_w512_unsat times out,
   while with DV_QFBV_CDCL_WORK=5000000 it is unsat in 0.4 s). See E5.3.
+- [x] E5.3 The CDCL-first budget for width-only wide problems is now
+  max(105200, 24 x CDCL vars) work units (`_wide_cdcl_work`). Measured need
+  at n=1024: sorted_w256 (86088 vars) between 1.0M and 1.5M units, the
+  others <= 1.0-1.5M; 24/var gives 2.1M / 2.9M. Below 4384 vars the budget
+  is unchanged, and the set of files that run out of it on ws1-nomix64 and
+  seed-2 ws2 is identical to E5.1. Cutoff `SMT2_WIDE_SPLIT_BITS` raised
+  131072 -> 1048576 (twice the largest measured, n=1024 x 512). Big set
+  seed 1 (1 rep): wide-off 130.1 s / 30 decided, default 69.9 s / 33
+  (sorted_n1024 unsat 15 s timeout -> 0.27-0.35 s, many_n1024_w512_sat
+  1.47 -> 0.82 s). Only slices_* are within noise of +10% (3 ms; CDCL
+  refuses their compile, E5.2). Sat models at n=1024 valid (z3); 843 tree
+  outputs identical to E5.1.
 - [ ] E6 Narrow problems unchanged vs base 32138b2 (D4 checks). If E3 changes
   seeds or outputs, stop and report rather than accept.
 

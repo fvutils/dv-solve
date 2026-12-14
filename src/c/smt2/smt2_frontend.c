@@ -6031,12 +6031,12 @@ static int _wide_cdcl_forced(void) {
 
 /* D1 set this at 4096 bits (CDCL lost 1.2-3x from 32 256-bit vars on, in
  * splitting them). After E1-E4 (scaled bench, seeds 1 and 2, n up to 1024,
- * widths 256/512) CDCL-first wins or ties up to 512 vars of 256 bits; past
- * that the compile runs out of propagator ids (DVS_MAX_PROPS) and the
- * fallback pays for it (many_n1024_w256 1.3 s vs 0.77 s). Above this many
- * bits of > 128-bit vars a width-only problem goes straight to the
- * bit-blaster. */
-#define SMT2_WIDE_SPLIT_BITS 131072u
+ * widths 256/512) CDCL-first wins or ties up to 512 vars of 256 bits. E5.1
+ * (20-bit prop ids) and E5.3 (budget scaled with vars, _wide_cdcl_work) made
+ * it win or tie up to 1024 vars of 512 bits (524288 bits, the largest
+ * measured); the cutoff sits at twice that. Above this many bits of > 128-bit
+ * vars a width-only problem goes straight to the bit-blaster. */
+#define SMT2_WIDE_SPLIT_BITS 1048576u
 static int _wide_split_too_big(const Smt2Frontend *fe) {
     if (_wide_cdcl_forced()) return 0;
     const char *e = getenv("DV_WIDE_SPLIT_BITS");
@@ -6266,6 +6266,14 @@ static void _shape_record(Smt2Frontend *fe, uint64_t ns) {
 #define SMT2_PROBE_WORK         2000000ull   /* Verilator CDCL probe: ~50 ms  */
 #define SMT2_QFBV_CDCL_WORK     1050000ull   /* one-shot QF_BV: ~20 ms        */
 #define SMT2_WIDE_CDCL_WORK     105200ull    /* width-only wide: ~2 ms (C3)   */
+/* E5.3: past ~6500 CDCL vars the fixed budget runs out before the first
+ * conflict (n=1024 x 256-bit: 86k-180k vars, needs 1-1.5M units). Scale it
+ * with the compiled problem: SMT2_WIDE_CDCL_PER_VAR units per CDCL var. */
+#define SMT2_WIDE_CDCL_PER_VAR  24ull
+static uint64_t _wide_cdcl_work(const Smt2Frontend *fe) {
+    uint64_t w = SMT2_WIDE_CDCL_PER_VAR * (uint64_t)fe->ctx->n_vars;
+    return w > SMT2_WIDE_CDCL_WORK ? w : SMT2_WIDE_CDCL_WORK;
+}
 static uint64_t _check_sat_cost_ns(const Smt2Frontend *fe, const Smt2BbWork *b0,
                                    const Smt2BbWork *b1) {
     uint64_t psz = fe->problem ? fe->problem->pool.used : 0;
@@ -6702,8 +6710,11 @@ static int _cmd_check_sat_body(Smt2Frontend *fe, const Sexpr *cmd) {
         const char *ms = getenv("DV_QFBV_CDCL_MS");
         work_budget = ev && *ev ? strtoull(ev, NULL, 10)
                     : ms && *ms ? strtoull(ms, NULL, 10) * SMT2_WORK_PER_MS
-                    : fe->needs_bitblast ? SMT2_WIDE_CDCL_WORK
+                    : fe->needs_bitblast ? _wide_cdcl_work(fe)
                     :             SMT2_QFBV_CDCL_WORK;
+        if (getenv("DV_LOG"))
+            fprintf(fe->err, "cdcl-budget: work=%llu vars=%u props=%u\n",
+                    (unsigned long long)work_budget, fe->ctx->n_vars, fe->ctx->n_props);
     }
 
     uint64_t fires0 = fe->ctx->prop_fires, confl0 = fe->ctx->conflict_count;
