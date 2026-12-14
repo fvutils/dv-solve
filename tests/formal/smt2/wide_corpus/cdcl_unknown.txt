@@ -14,4 +14,3 @@ fuzz_w287_sat
 fuzz_w298_sat
 s14_no_wrap_sat
 s14_no_wrap_unsat
-s14_wrap_sat

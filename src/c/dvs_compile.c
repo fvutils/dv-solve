@@ -906,6 +906,73 @@ static int _wide_arith_match(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t
     return 0;
 }
 
+/* Item D3.3: a leaf of a wide term -- a tier-2 unsigned var (kind 0), a
+ * constant (1), or zero_extend(n) of an unsigned narrow var n of at most 63
+ * bits (2) -- at one width, m->width (0: not yet known). */
+typedef struct {
+    dvs_binop_t op; int sub; uint32_t width;
+    uint8_t  kind[2];        /* 0 tier-2 var, 1 constant, 2 zext(narrow) */
+    uint32_t id[2];          /* kind 0, 2: the var */
+    uint64_t k[2][2];        /* kind 1: the constant (width-bit) */
+    uint64_t kw[2];          /* K */
+} WideSumCmp;
+
+static int _wide_sum_leaf(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t e,
+                          WideSumCmp *m, int i) {
+    uint32_t x = _wide_var_at(ctx, sp, e);
+    m->k[i][0] = m->k[i][1] = 0;
+    if (x != UINT32_MAX) {
+        const Variable *v = &ctx->vars[x];
+        if (v->flags & VAR_SIGNED) return 0;
+        if (m->width && m->width != v->width) return 0;
+        m->width = v->width; m->kind[i] = 0; m->id[i] = x;
+        return 1;
+    }
+    const void *n = dvs_pool_ptr(&sp->pool, e);
+    if (*(const ExprKind *)n == EXPR_EXTEND) {
+        const ExprExtend *x2 = (const ExprExtend *)n;
+        if (x2->sign_extend || x2->to_bits <= 64 || x2->to_bits > 128
+                || x2->from_bits == 0 || x2->from_bits > 63) return 0;
+        if (m->width && m->width != x2->to_bits) return 0;
+        const void *on = dvs_pool_ptr(&sp->pool, x2->operand);
+        if (*(const ExprKind *)on != EXPR_VAR) return 0;
+        uint32_t id = ((const ExprVar *)on)->var_id;
+        if (id >= ctx->n_vars) return 0;
+        const Variable *v = &ctx->vars[id];
+        if (VAR_IS_TIER2(v->flags) || (v->flags & VAR_SIGNED)
+                || v->width == 0 || v->width > 63 || v->width > x2->from_bits) return 0;
+        m->width = x2->to_bits; m->kind[i] = 2; m->id[i] = id;
+        return 1;
+    }
+    uint32_t kwid; int ksg;
+    if (!_wide_const_val(sp, e, &kwid, &ksg, m->k[i])) return 0;
+    m->kind[i] = 1; m->id[i] = kwid;   /* width checked once m->width is known */
+    return 1;
+}
+
+/* `x == zero_extend(n)` (either side), x a tier-2 unsigned var, n an
+ * unsigned narrow var of at most 63 bits (the frontend names each extended
+ * term so): *xid, *nid. Enforced by prop_add_wide_zext. */
+static int _wide_zext_match(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t root,
+                            uint32_t *xid, uint32_t *nid) {
+    const void *n = dvs_pool_ptr(&sp->pool, root);
+    if (*(const ExprKind *)n != EXPR_BINARY) return 0;
+    const ExprBinary *b = (const ExprBinary *)n;
+    if ((dvs_binop_t)b->op != DVS_BIN_EQ) return 0;
+    for (int side = 0; side < 2; side++) {
+        uint32_t x = _wide_var_at(ctx, sp, side ? b->rhs : b->lhs);
+        if (x == UINT32_MAX || (ctx->vars[x].flags & VAR_SIGNED)) continue;
+        WideSumCmp m;
+        memset(&m, 0, sizeof m);
+        m.width = ctx->vars[x].width;
+        if (!_wide_sum_leaf(ctx, sp, side ? b->lhs : b->rhs, &m, 0) || m.kind[0] != 2)
+            continue;
+        *xid = x; *nid = m.id[0];
+        return 1;
+    }
+    return 0;
+}
+
 /* ---- Item C1: offsets between wide variables ----
  * Top-level roots `r == a + K`, `r == K + a`, `r == a - K`, `r == a`,
  * `r == a - a`, `v == K` put tier-2 variables in classes, each member
@@ -4041,6 +4108,9 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
             return prop_add_wide_arith(ctx, sid, (const uint64_t (*)[2])ak,
                                        ctx->vars[sid[0]].width, sub, 0)
                    == EXPR_NULL ? 0 : 1;
+        uint32_t zx, zn;
+        if (_wide_zext_match(ctx, sp, root, &zx, &zn))
+            return prop_add_wide_zext(ctx, zx, zn, 0) == EXPR_NULL ? 0 : 1;
     }
 
     /* (assert CONST): trivially decided at compile time. */
@@ -7309,7 +7379,8 @@ static void _kw_top(KnownWalk *w, dvs_problem_t *sp, dvs_expr_t root) {
     if (!is_cat
             && !(w->wide == 1 && (_wide_cmp_match(w->ctx, sp, root, &wv, &wop, kw)
                            || _wide_vv_match(w->ctx, sp, root, &wv, &wy, &wop)
-                           || _wide_arith_match(w->ctx, sp, root, sid, ak, &sub))))
+                           || _wide_arith_match(w->ctx, sp, root, sid, ak, &sub)
+                           || _wide_zext_match(w->ctx, sp, root, &wv, &wy))))
         _kw_root(w, root);
 }
 

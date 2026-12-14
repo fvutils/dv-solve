@@ -348,6 +348,9 @@ uint32_t prop_add_wide_ne(dvs_ctx_t *ctx, uint32_t x_id, uint32_t y_id, uint8_t 
 uint32_t prop_add_wide_arith(dvs_ctx_t *ctx, const uint32_t *sid,
                              const uint64_t (*k)[2], uint32_t width, int sub,
                              uint8_t priority);
+/* w == zero_extend(n): w tier-2 unsigned (65..128), n an unsigned narrow
+ * var of at most 63 bits; bounds copied both ways. */
+uint32_t prop_add_wide_zext(dvs_ctx_t *ctx, uint32_t w_id, uint32_t n_id, uint8_t priority);
 uint32_t prop_add_bounds_add_64(dvs_ctx_t *ctx, uint32_t r_id, uint32_t a_id, uint32_t b_id, uint8_t priority);
 /** Modular BV add with constant: r = (x + c) mod 2^width. width is 1..64. */
 uint32_t prop_add_bvadd_const_64(dvs_ctx_t *ctx, uint32_t r_id, uint32_t x_id,

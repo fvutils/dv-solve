@@ -1410,7 +1410,18 @@ int explain_wide_bounds(Propagator *self, dvs_ctx_t *ctx,
     out->n_lits = 0;
     for (uint32_t i = 0; i < nw; i++) {
         const Variable *v = &ctx->vars[wv[i]];
-        if (!VAR_IS_TIER2(v->flags) || out->n_lits + 2 > MAX_EXPLAIN_LITS) return -1;
+        if (out->n_lits + 2 > MAX_EXPLAIN_LITS) return -1;
+        if (!VAR_IS_TIER2(v->flags)) {   /* a narrow var (WideZext): int64 bounds */
+            if (v->width > 64) return -1;
+            for (int lb = 1; lb >= 0; lb--) {
+                Literal *L = &out->lits[out->n_lits++];
+                L->var_id = wv[i];
+                L->is_lb  = (uint8_t)lb;
+                L->bound  = lb ? var_lo64(ctx, v) : var_hi64(ctx, v);
+                L->_pad[0] = L->_pad[1] = L->lflags = 0;
+            }
+            continue;
+        }
         if (dvs_wide_lit(ctx, wv[i], 1, 0, var_lo_wide(ctx, v), &out->lits[out->n_lits++]))
             return -1;
         if (dvs_wide_lit(ctx, wv[i], 0, 0, var_hi_wide(ctx, v), &out->lits[out->n_lits++]))
@@ -1677,6 +1688,45 @@ uint32_t prop_add_wide_arith(dvs_ctx_t *ctx, const uint32_t *sid,
     p->width = width;
     p->sub = sub ? 1 : 0;
     return ref;
+}
+
+/* ------------------------------------------------------------------ */
+/* WideZext:  w == zero_extend(n), w tier-2 unsigned, n an unsigned    */
+/* narrow var of at most 63 bits (its int64 bounds are its values).    */
+/*   ws.var_ids[0] = w, ws.var_ids[1] = n                               */
+/* ------------------------------------------------------------------ */
+typedef struct { Propagator hdr; PropWatchSect ws; } WideZext_t;
+
+static PropResult _fire_wide_zext(Propagator *self, dvs_ctx_t *ctx) {
+    WideZext_t *p = (WideZext_t *)self;
+    uint32_t wid = p->ws.var_ids[0], nid = p->ws.var_ids[1];
+    const Variable *vw = &ctx->vars[wid], *vn = &ctx->vars[nid];
+    const uint64_t *wlo = var_lo_wide(ctx, vw), *whi = var_hi_wide(ctx, vw);
+    if (wlo[1] != 0) return PROP_CONFLICT;          /* w >= 2^64 > any n */
+    int64_t nlo = var_lo64(ctx, vn), nhi = var_hi64(ctx, vn);
+    int64_t lo = nlo, hi = nhi;
+    if (wlo[0] > (uint64_t)lo) {
+        if (wlo[0] > (uint64_t)nhi) return PROP_CONFLICT;
+        lo = (int64_t)wlo[0];
+    }
+    if (whi[1] == 0 && whi[0] < (uint64_t)hi) {
+        if (whi[0] < (uint64_t)lo) return PROP_CONFLICT;
+        hi = (int64_t)whi[0];
+    }
+    if (lo > hi) return PROP_CONFLICT;
+    PropResult r;
+    if (lo != nlo && (r = ctx_tighten_lb64(ctx, nid, lo)) != PROP_OK) return r;
+    if (hi != nhi && (r = ctx_tighten_ub64(ctx, nid, hi)) != PROP_OK) return r;
+    uint64_t b[2] = { (uint64_t)lo, 0 };
+    if ((r = _wide2_tighten(ctx, wid, 1, b)) != PROP_OK) return r;
+    b[0] = (uint64_t)hi;
+    return _wide2_tighten(ctx, wid, 0, b);
+}
+
+uint32_t prop_add_wide_zext(dvs_ctx_t *ctx, uint32_t w_id, uint32_t n_id, uint8_t priority) {
+    uint32_t ids[2] = { w_id, n_id };
+    return _wide_explained(ctx, _alloc_prop(ctx, _fire_wide_zext, priority, 2, ids,
+                                            sizeof(WideZext_t)));
 }
 
 static PropResult _fire_bounds_add_64(Propagator *self, dvs_ctx_t *ctx) {
@@ -5782,6 +5832,7 @@ const char *prop_fire_name(PropResult (*fire)(Propagator *, dvs_ctx_t *)) {
     FN_NAME(_fire_wide_eq);
     FN_NAME(_fire_wide_ne);
     FN_NAME(_fire_wide_arith);
+    FN_NAME(_fire_wide_zext);
     FN_NAME(_fire_bounds_add_64);
     FN_NAME(_fire_bounds_mul_64);
     FN_NAME(_fire_bounds_div_64);
