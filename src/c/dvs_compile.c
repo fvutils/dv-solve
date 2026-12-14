@@ -6573,17 +6573,17 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
         /* Ids must be exactly 0..n-1, each declared once. A gap leaves a
          * zero-initialised slot that expressions could name; a duplicate
          * overwrites one declaration with another. */
-        if (id >= n || vs->width == 0) return DVS_COMPILE_BAD_VAR;
+        if (id >= n || vs->width == 0) { if (split) DVS_RELEASE(ctx->alloc, split, n); return DVS_COMPILE_BAD_VAR; }
 
         Variable *v = &ctx->vars[id];
-        if (v->width != 0) return DVS_COMPILE_BAD_VAR;   /* declared twice */
+        if (v->width != 0) { if (split) DVS_RELEASE(ctx->alloc, split, n); return DVS_COMPILE_BAD_VAR; }   /* declared twice */
         uint8_t  flags = VAR_DECLARED;
         if (vs->is_signed) flags |= VAR_SIGNED;
         if (vs->kind == DVS_VAR_AUX) flags |= VAR_AUX;
         if (vs->order) {
             if (!ctx->var_order) {
                 ctx->var_order = (uint16_t *)DVS_ALLOC(ctx->alloc, n * sizeof *ctx->var_order);
-                if (!ctx->var_order) return -1;
+                if (!ctx->var_order) { if (split) DVS_RELEASE(ctx->alloc, split, n); return -1; }
                 memset(ctx->var_order, 0, n * sizeof *ctx->var_order);
                 ctx->var_order_n = n;
             }
@@ -6644,6 +6644,7 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
              * bit-blaster handles these widths correctly, and a caller that
              * escalates on this code gets a right answer rather than a wrong
              * one from here. */
+            if (split) DVS_RELEASE(ctx->alloc, split, n);
             return DVS_COMPILE_UNSUPPORTED_WIDTH;
         }
 

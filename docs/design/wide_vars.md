@@ -840,8 +840,19 @@ build + callgrind):
   has no bit-level reasoning across misaligned slices (rotations: 130k
   conflicts in 10 s) and the default route got 1.66x slower, so it was
   dropped. 843 tree outputs identical to E5.3; models valid (z3).
-- [ ] E6 Narrow problems unchanged vs base 32138b2 (D4 checks). If E3 changes
-  seeds or outputs, stop and report rather than accept.
+- [x] E6 Narrow problems unchanged vs base 32138b2 (D4 checks). All 843 tree
+  smt2 outputs identical to base 32138b2 (not only narrow files); seed_values
+  (200 seeds) identical to base; narrow one-shot timing d2_interleave
+  min-of-5 total 1.0007x base, per-file geomean 0.9968x; -DDVS_NO_INT128
+  test_wide_trail OK; ctest 55/55. ASan (build-asan) on ws1-nomix64 (99
+  files) and big1nomix chain_n256 (4): no memory errors, but LeakSanitizer
+  found the `split` array (n bytes) leaked in `_solver_compile_body` when
+  compile returns early (UNSUPPORTED_WIDTH, the slices_* route to the
+  bit-blaster; also BAD_VAR / NOMEM). Fixed: those returns release it;
+  ASan rerun clean.
+
+Milestone 5 done: E1-E6 above. Open: slices_* (misaligned cross-limb
+selects) still go to the bit-blaster.
 
 
 Goal: CDCL handles variables of any width natively, instead of rejecting
