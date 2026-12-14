@@ -6029,11 +6029,14 @@ static int _wide_cdcl_forced(void) {
     return e && strcmp(e, "1") == 0;
 }
 
-/* D1 (scaled bench, seed 1): 256-bit problems win on CDCL-first up to 16
- * vars (4096 bits of > 128-bit vars) and lose 1.2-3x from 32 vars on, all
- * of it in splitting them for CDCL. Above this many bits of > 128-bit vars
- * a width-only problem goes straight to the bit-blaster. */
-#define SMT2_WIDE_SPLIT_BITS 4096u
+/* D1 set this at 4096 bits (CDCL lost 1.2-3x from 32 256-bit vars on, in
+ * splitting them). After E1-E4 (scaled bench, seeds 1 and 2, n up to 1024,
+ * widths 256/512) CDCL-first wins or ties up to 512 vars of 256 bits; past
+ * that the compile runs out of propagator ids (DVS_MAX_PROPS) and the
+ * fallback pays for it (many_n1024_w256 1.3 s vs 0.77 s). Above this many
+ * bits of > 128-bit vars a width-only problem goes straight to the
+ * bit-blaster. */
+#define SMT2_WIDE_SPLIT_BITS 131072u
 static int _wide_split_too_big(const Smt2Frontend *fe) {
     if (_wide_cdcl_forced()) return 0;
     const char *e = getenv("DV_WIDE_SPLIT_BITS");

@@ -185,15 +185,15 @@ FAMILIES = {
 WIDTHS = [96, 128, 256]
 
 
-def generate(seed, out, families=None):
+def generate(seed, out, families=None, sizes=None, widths=None):
     out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
     files = []
-    for fam, (fn, sizes) in FAMILIES.items():
+    for fam, (fn, fam_sizes) in FAMILIES.items():
         if families and fam not in families:
             continue
-        for n in sizes:
-            for w in WIDTHS:
+        for n in (sizes or fam_sizes):
+            for w in (widths or WIDTHS):
                 for sat in (True, False):
                     rng = random.Random("%d/%s/%d/%d/%d" % (seed, fam, n, w, sat))
                     txt = fn(rng, n, w, sat)
@@ -228,11 +228,16 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--out", required=True)
     ap.add_argument("--families", default="", help="comma list (default all)")
+    ap.add_argument("--sizes", default="",
+                    help="comma list of N/L overriding every family's sizes (e.g. 256,1024)")
+    ap.add_argument("--widths", default="", help="comma list of widths (default 96,128,256)")
     ap.add_argument("--check", default="", help="path to z3: check every answer")
     ap.add_argument("--check_timeout", type=int, default=60)
     a = ap.parse_args(argv)
     fams = [f for f in a.families.split(",") if f]
-    files = generate(a.seed, a.out, fams)
+    sizes = [int(x) for x in a.sizes.split(",") if x]
+    widths = [int(x) for x in a.widths.split(",") if x]
+    files = generate(a.seed, a.out, fams, sizes, widths)
     print("wrote", len(files), "files to", a.out)
     if a.check:
         z3 = shutil.which(a.check) or a.check

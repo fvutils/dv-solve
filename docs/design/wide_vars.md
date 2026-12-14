@@ -785,10 +785,26 @@ build + callgrind):
   0.34 -> 0.05 s (bit-blaster 0.25 / 0.17 s), many_n256_w128 0.12 -> 0.05 s,
   mix_n064_w256_sat 0.11 -> 0.04 s; ws1 total 4.3 -> 3.1 s (the rest is
   uniq_* search, unchanged).
-- [ ] E5 Re-run the scaled bench (seeds 1 and 2, plus n up to 1024, widths
+- [x] E5 Re-run the scaled bench (seeds 1 and 2, plus n up to 1024, widths
   256/512) and the corpus; remove or raise the D1.2 SMT2_WIDE_SPLIT_BITS /
   DV_WIDE_SPLIT_BITS cutoff if CDCL no longer loses. Budget only if the data
-  says so.
+  says so. Done: cutoff raised 4096 -> 131072 bits (512 vars of 256 bits);
+  budget unchanged. `gen_wide_scaled.py --sizes/--widths` make the big sets
+  (seed 1/2, families many/chain/sorted/slices at n 256/1024, uniq at
+  64/128, widths 256/512; mix left out: the bit-blaster takes 7-9 s at
+  n=64 already). Seed 2 standard set: default 22.8 s -> 4.9 s total
+  (mix_n064_w256 7.3 s -> 0.015 s, sorted_n128_w256_unsat 1.15 -> 0.009 s);
+  cdcl-first never >30% slower than wide-off on any file. Big sets (1 rep):
+  seed 1 wide-off 129.7 s / 30 decided, new default 105.4 s / 31; seed 2
+  129.6 / 30 vs 107.8 / 31; no file >10% slower. Why not removed: past ~512
+  256-bit vars the CDCL compile fails with DVS_COMPILE_NOMEM (guess: the
+  65535 propagator-id cap, `DVS_MAX_PROPS`, Propagator.prop_id is 16 bits)
+  and the fallback costs: many_n1024_w256 1.3 s vs 0.77 s bit-blasted.
+  Other CDCL gaps seen: bvadd/bvsub on > 128-bit vars fails compile
+  (rc=-3, so every chain_*_w256/w512 file falls back, cheaply); uniq_n064+
+  and sorted_n1024 sat run out of the CDCL-first budget and fall back.
+  Sat models change on files now routed to CDCL (10 of ws1+ws2, all checked
+  valid with z3); answers and the 843 tree files are unchanged.
 - [ ] E6 Narrow problems unchanged vs base 32138b2 (D4 checks). If E3 changes
   seeds or outputs, stop and report rather than accept.
 
