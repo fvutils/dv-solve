@@ -903,11 +903,39 @@ slower), so it was dropped.
   Fallback costs ~2 ms on a 0.15-4.7 s solve (default = wide-off). A 64x
   budget would win 0.1-0.45 s on three uniq_n032 files but D1.3 showed 4x
   already costs the tree corpus 1.13x, so the budget stays.
-- [ ] F4 Full A/B of HEAD vs base 32138b2 as in item 1 (perf collect
+- [x] F4 Full A/B of HEAD vs base 32138b2 as in item 1 (perf collect
   calib/sat-core/rand-core, ab_compare, simbench, bench_inproc /
   bench_vlt_replay); table beside the milestone-1 baseline. Gate: <2%
   geomean slowdown, no item >5% beyond noise (recheck flagged items
   interleaved with more reps).
+  **Passes.** HEAD a6b2c39 (perf `build/` rebuilt), both builds run fresh
+  on the same host, load 1.5-5. B/A = HEAD/base; "M1 noise" is base vs
+  head0 (no wide-var code) from item 1:
+
+  | measure | HEAD/base | M1 noise (head0/base) |
+  |---|---|---|
+  | sat-core geomean, 237 fixtures (base run first) | 0.999 (groups 0.966..1.052) | 0.974 |
+  | rand-core geomean, 100 (dv arms) | 1.010 (groups 1.004..1.017) | 0.998 |
+  | calib z3 ops / php10 | 1.032 / 0.990 (same z3 binary) | 1.011 / 0.999 |
+  | ab_compare swizzle / api / fixtures / field | 1.000 / 1.014 / 0.992 / 1.013 | 0.997 / 1.003 / 0.985 / 1.005 |
+  | narrow one-shot tier1+verilator+gaps, interleaved min-of-20: total / per-file geomean | 0.990 / 0.997 | - |
+  | simbench us/call, 2 runs: mul_div_64 | 313, 293 -> 314, 312 | 298 -> 353 |
+  | simbench wide_add_64 | 14.0, 13.9 -> 13.9, 14.1 | 14.1 -> 13.9 |
+  | simbench unique_64 (6 alternating runs) | 218 avg -> 226 avg (1.035) | 215 -> 215 |
+  | bench_vlt_replay unique_64, 4 alternating: text / api / api-cache per call | 0.978 / 0.988 / 1.020 | - |
+  | bench_inproc rt_sign_extend_64 / t_constraint_struct_complex / t_constraint_assoc_arr_basic | 1.014 / 0.983 / 0.999 | - |
+  | bench_inproc w128_range_sat (base) vs HEAD `DV_WIDE_CDCL=0` | 0.997 | 0.995 |
+
+  sat-core items above 1.08 in the collect run (16, all tier1/tier2/
+  verilator/wide fixtures of 0.4-2.4 ms, tier1 group 1.052) were rerun
+  interleaved, min-of-20: B/A 0.79..1.06 (w2_range_unsat 0.79; the 1.06 is
+  w128_concat_sat at 0.42 -> 0.45 ms, median 1.01), so the tier1 group
+  reading was drift during the run. The one steady change is unique_64 on a
+  reused API context (simbench and bench_vlt_replay api-cache): 2-3.5%
+  slower in every alternating run, below the 5% item gate; the text and api
+  passes of the same session are not slower. On HEAD w128_range_sat no
+  longer reaches the bit-blaster (it solves on CDCL), so bench_inproc
+  measures it only with `DV_WIDE_CDCL=0`.
 - [ ] F5 Merge readiness: rebase-check against main (report conflicts, no
   push), remove dead code and stale knobs, docs in sync with code, a short
   user-facing note on wide-var support and its knobs.
