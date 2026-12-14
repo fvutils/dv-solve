@@ -540,6 +540,31 @@ C. Add/sub fixes and routing
   test_dvs_bv with -DDVS_NO_INT128 under ASan/UBSan, test_wide_trail
   portable build, test_dvs_bv_diff (incl. the noint128 driver) all pass.
 
+### Milestone 4 plan: scale, narrow overhead, remaining CDCL unknowns
+
+Order: D1 and D2 first (they gate merging), then D3. Clean up dead code,
+stale TODOs and obsolete knobs from milestones 1-3 as they are touched.
+
+- [ ] D1 Scaled wide benchmarks. The corpus is tiny (all < 125 ms, start-up
+  dominated), so the CDCL-first default and its ~2 ms budget
+  (SMT2_WIDE_CDCL_WORK) are untested at scale. A seeded generator in the repo
+  makes scaled cases: arrays of wide fields (unique, sorted, per-element
+  ranges), many wide vars, long wide add/sub chains, slices/concat at scale,
+  wide+narrow mixes, sat and unsat. Run through wide_corpus_bench (bitblast /
+  cdcl-first / wide-off arms), measure in-process solve time where start-up
+  hides the signal, and revisit the budget and routing with the data.
+- [ ] D2 Track down the ab_compare fixtures overhead seen in C4 (B/A
+  1.013-1.025 vs base; milestone 2 ended at 0.999): bisect the milestone-3
+  commits and/or profile the one-shot path (compile gate, split scan, routing
+  check on narrow problems). Fix it or show it is noise with repeat runs.
+  End with the 5.2/C4 checks (smt2 identity, seeded values, ab_compare,
+  sat-core).
+- [ ] D3 Clear the 15 xfails in tests/formal/smt2/wide_corpus/cdcl_unknown.txt:
+  S3 wide == under `=>`, S14 no-wrap/wrap (base + len <= K), fuzz w127/w283
+  wrap-around unsat, 8 fuzz sat files with long wide add chains. Remove lines
+  as files become decided on CDCL; corpus bench default-route time must not
+  rise.
+
 
 Goal: CDCL handles variables of any width natively, instead of rejecting
 `width > 64` at compile time (`DVS_COMPILE_UNSUPPORTED_WIDTH`) and falling back
