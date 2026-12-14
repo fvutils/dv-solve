@@ -887,9 +887,22 @@ slower), so it was dropped.
   CDCL would only matter for slices mixed with arithmetic the affine pass
   cannot take; ws1 has none (mix_* extracts stay inside one 64-bit limb
   and compile on CDCL).
-- [ ] F3 Bench mix_* at n 64/128/256, widths 256/512, CDCL vs bit-blaster
+- [x] F3 Bench mix_* at n 64/128/256, widths 256/512, CDCL vs bit-blaster
   (30 s cap); recheck uniq_n064+ and sorted_n1024 sat against the E5.3
   budget (still falling back?). Tune the budget only if the data says so.
+  Findings: budget kept (no code change). mix_* (seed 1, 12 files) all
+  route to CDCL and decide within budget: default 12/12 in 0.74 s total
+  (n064 7 ms, n128 23-33 ms, n256 0.13-0.17 s); wide-off (bit-blaster)
+  decides 5/12 in 239 s (n064 4.5-11 s; n128/n256 mostly 30 s timeouts;
+  n256_w512 kissat out of memory at 512 MiB realloc). sorted_n256/n1024
+  (w256/512, sat and unsat) solve on CDCL within budget, 10-195 ms.
+  uniq_* sat (n032+) still exhaust the budget and fall back every time:
+  pure CDCL needs ~4000 conflicts on uniq_n032 (0.04 s, ~64x the budget;
+  4x and 16x budgets still fall back), and cannot do uniq_n064 in 10 s
+  while the bit-blaster takes 4.7 s; n064_w512 and n128 time out on both.
+  Fallback costs ~2 ms on a 0.15-4.7 s solve (default = wide-off). A 64x
+  budget would win 0.1-0.45 s on three uniq_n032 files but D1.3 showed 4x
+  already costs the tree corpus 1.13x, so the budget stays.
 - [ ] F4 Full A/B of HEAD vs base 32138b2 as in item 1 (perf collect
   calib/sat-core/rand-core, ab_compare, simbench, bench_inproc /
   bench_vlt_replay); table beside the milestone-1 baseline. Gate: <2%
