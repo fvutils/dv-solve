@@ -527,8 +527,18 @@ C. Add/sub fixes and routing
   bit-blaster). Now capped at the all-ones pattern. Regression files
   tests/formal/smt2/wide/w64_extract_top_sat, w128_halves_top_sat. After the
   fix, smt2 output vs base: 843 files, 0 diffs.
-- [ ] C4 Narrow problems unchanged vs base 32138b2 (repeat the 5.2 checks:
+- [x] C4 Narrow problems unchanged vs base 32138b2 (repeat the 5.2 checks:
   smt2 output identity, seeded values, A/B speed); -DDVS_NO_INT128 path tested.
+  At c558667 (build/ rebuilt): dv-solve-smt2 output identical to base on all
+  843 .smt2 files; seed_values 200 seeds identical to seed-base.txt;
+  ab_compare B/A over three runs swizzle 1.010 / 1.002, api 0.960 / 0.958,
+  field 0.98, fixtures 1.025 / 1.018 / 1.013 (reps 9; per-file median
+  1.008). The fixtures are ~4 ms one-shot process runs; the per-file
+  outliers (up to 1.16) flip sign when rerun 100x, but the total stayed
+  above 1.0 three times, so up to ~1-2% one-shot overhead is possible and
+  was not tracked down (milestone 2 ended at 0.999). No-int128:
+  test_dvs_bv with -DDVS_NO_INT128 under ASan/UBSan, test_wide_trail
+  portable build, test_dvs_bv_diff (incl. the noint128 driver) all pass.
 
 
 Goal: CDCL handles variables of any width natively, instead of rejecting
