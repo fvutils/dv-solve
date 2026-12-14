@@ -553,17 +553,35 @@ stale TODOs and obsolete knobs from milestones 1-3 as they are touched.
   wide+narrow mixes, sat and unsat. Run through wide_corpus_bench (bitblast /
   cdcl-first / wide-off arms), measure in-process solve time where start-up
   hides the signal, and revisit the budget and routing with the data.
-- [ ] D2 Track down the ab_compare fixtures overhead seen in C4 (B/A
-  1.013-1.025 vs base; milestone 2 ended at 0.999): bisect the milestone-3
-  commits and/or profile the one-shot path (compile gate, split scan, routing
-  check on narrow problems). Fix it or show it is noise with repeat runs.
-  End with the 5.2/C4 checks (smt2 identity, seeded values, ab_compare,
-  sat-core).
+- [x] D2 Track down the ab_compare fixtures overhead seen in C4 (B/A
+  1.013-1.025 vs base; milestone 2 ended at 0.999). Result: not extra work;
+  code placement plus run-order bias. Measured at c558667 (no code change):
+  - ab_compare fixtures, A/B order alternated, 6 runs: head/base 1.013,
+    1.001, 1.017, 1.000, 0.999, 0.994 (geomean ~1.004). The high values all
+    came with base as A, so ab_compare's fixed A-then-B order biases it.
+    Head vs the milestone-2 end (a7735c9), 6 runs: geomean ~0.997, so
+    milestone 3 added nothing.
+  - Per-fixture min-of-20/30 wall time, builds interleaved call by call
+    (3 runs): per-file geomean head/base 1.000, 1.000, 0.998; totals
+    1.002-1.006, carried by a few bit-blast sampling files: alignedaddr
+    +4%, product4_chain_sat +3%, array_symbolic_index_sat +1.6% (60 reps).
+    The same files are as slow at a7735c9, so they predate milestone 3.
+  - gprof (-pg builds, 300 runs of the two slow files): base and head make
+    the same number of calls to every function, hot time is bb_eval /
+    bb_self_width / bb_signed (dvs_bbsolver.c, unchanged since base), and
+    the normalized disassembly of bb_eval is identical. Only its address
+    moved, since the binary grew by ~140 KB of wide-var code. Nothing to fix
+    in source; a layout shift like this can go either way with any change.
+  The narrow-identity checks (smt2 output, seeds, ab_compare, sat-core) are
+  rerun at the end of the milestone, after D1/D3 change code (item D4).
 - [ ] D3 Clear the 15 xfails in tests/formal/smt2/wide_corpus/cdcl_unknown.txt:
   S3 wide == under `=>`, S14 no-wrap/wrap (base + len <= K), fuzz w127/w283
   wrap-around unsat, 8 fuzz sat files with long wide add chains. Remove lines
   as files become decided on CDCL; corpus bench default-route time must not
   rise.
+- [ ] D4 Narrow problems unchanged vs base 32138b2 after D1/D3 (5.2/C4
+  checks: smt2 output identity on all .smt2 files, seeded values,
+  ab_compare, sat-core); -DDVS_NO_INT128 paths tested.
 
 
 Goal: CDCL handles variables of any width natively, instead of rejecting
