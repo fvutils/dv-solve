@@ -1,16 +1,7 @@
 # Files on which CDCL (--engine=cdcl, DV_NO_BITBLAST=1) answers unknown today.
 # test_wide_corpus.py xfails these; remove a line once CDCL answers the file.
 # s* shapes: refused compile (>128-bit vars, n-ary distinct, extract, bvand,
-#   wide = under =>, 129-bit add); fuzz_*: wrap-around add/sub search gives up (C1/C2).
-fuzz_w127_unsat
-fuzz_w136_sat
-fuzz_w155_sat
-fuzz_w187_sat
-fuzz_w191_sat
-fuzz_w231_sat
+#   wide = under =>, 129-bit add); fuzz_w274: `v0 >= v0 + 10` creeps 10 per round (needs a compile-time rewrite).
 fuzz_w274_sat
-fuzz_w283_unsat
-fuzz_w287_sat
-fuzz_w298_sat
 s14_no_wrap_sat
 s14_no_wrap_unsat

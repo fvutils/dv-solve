@@ -639,6 +639,26 @@ stale TODOs and obsolete knobs from milestones 1-3 as they are touched.
     mismatches, 58 still unknown. Corpus default arm new/old 0.961 (same
     host conditions; an earlier run vs d13-corp-105200 read 1.31 from host
     noise, uniform on 1.3 ms files that never reach the new code).
+  - Part 2 (S14 wrap, e00e11e): `w == zero_extend(n)` (n unsigned <= 63
+    bits) compiles to the new prop_add_wide_zext. s14_wrap_sat decided.
+    200 random `base +/- zext(len) OP K` files (128-bit base, 8-40-bit len,
+    $L/d3/gen_zext.py) vs z3: 0 mismatches, 0 bad models, 2 unknown.
+    s14_no_wrap_{sat,unsat} dropped: they need a 129-bit sum.
+  - Part 3 (fuzz_w*): a tier-2 value decision tried lo, then excluded one
+    value per conflict, so a 2^w domain whose solutions sit at the top
+    (w274: v1 == v0 + 10 && v0 >= v1) or that is empty (w127/w283: a
+    modular cycle) was enumerated. _decide_wide now makes a bound decision
+    (`x <= mid`, seeded: random half) once x has VSIDS activity and spans
+    more than DVS_BOUND_DECISION_MIN values, as _bound_decision does for
+    narrow vars (seeded solves first spend DVS_BOUND_DECISION_TRIES failed
+    value draws). 9 of 10 fuzz_w files decided in ~12 ms; fuzz 300 vs the
+    bit-blaster: fails 0, unknown 1 (was 91). Left: w274, whose no-wrap
+    half is refuted only by bounds creeping 10 per round across 2^71 (a
+    guard skipping small moves was tried: then that half is never refuted;
+    reverted). Needs a compile-time rewrite of `x >= x + K`. Corpus 113
+    pass / 3 xfail (and ~6 s instead of ~4 min). Bench new/old (pre-D3
+    binary): shapes default 0.84, fuzz default 0.98 (bitblast 1.01),
+    ws1-nomix64 default 0.84.
 - [ ] D4 Narrow problems unchanged vs base 32138b2 after D1/D3 (5.2/C4
   checks: smt2 output identity on all .smt2 files, seeded values,
   ab_compare, sat-core); -DDVS_NO_INT128 paths tested.

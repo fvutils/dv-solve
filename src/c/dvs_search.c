@@ -2769,20 +2769,46 @@ static int _decide_wide(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts,
         uint32_t r = (uint32_t)v->width - 64u;
         if (r < 64u) val[1] &= ((uint64_t)1 << r) - 1u;
     }
+    /* A bound decision (as _bound_decision for narrow vars): once x has
+     * taken part in conflicts and still spans more than
+     * DVS_BOUND_DECISION_MIN values, halve its domain instead of trying one
+     * value -- `x <= mid` (1) or `x > mid` (2). Value decisions from lo
+     * enumerate a 2^w domain one value per conflict (fuzz_w274:
+     * v1 == v0 + 10 && v0 >= v1 holds only for the top 10 values of v0).
+     * A seeded solve keeps value draws until DVS_BOUND_DECISION_TRIES of
+     * them failed, as the narrow path does, for uniformity. */
+    uint8_t bound = 0;
+    {
+        const LCGCtx *Lc = (const LCGCtx *)ctx->lcg;
+        uint64_t sp[2];
+        var_wide_span128(ctx, v, sp);
+        if (Lc && Lc->enabled && x < Lc->vsids.n_vars && Lc->vsids.activity[x] > 0.0
+                && (sp[1] || sp[0] > DVS_BOUND_DECISION_MIN)
+                && !(opts && opts->seed != 0 && ctx->value_fails_on
+                     && x < ctx->value_fails_cap
+                     && ctx->value_fails[x] < DVS_BOUND_DECISION_TRIES)) {
+            uint64_t h0 = (sp[0] >> 1) | (sp[1] << 63), h1 = sp[1] >> 1;
+            val[0] = lo[0] + h0;
+            val[1] = lo[1] + h1 + (val[0] < lo[0] ? 1u : 0u);
+            uint32_t r = (uint32_t)v->width - 64u;
+            if (r < 64u) val[1] &= ((uint64_t)1 << r) - 1u;
+            bound = (uint8_t)((opts && opts->seed != 0 && (_rand64(ctx) & 1u)) ? 2 : 1);
+        }
+    }
     Literal L;
-    if (dvs_wide_lit(ctx, x, 1, 0, val, &L)) return -1;
+    if (dvs_wide_lit(ctx, x, bound != 1, bound == 2, val, &L)) return -1;
     uint32_t di = ctx->decision_level;
     ctx->decisions[di].var_id       = x;
     ctx->decisions[di].tried_value  = L.bound;
     ctx->decisions[di].is_split     = 0;
     ctx->decisions[di].upper_first  = 0;
     ctx->decisions[di].second_phase = 0;
-    ctx->decisions[di].bound        = 0;
+    ctx->decisions[di].bound        = bound;
     trail_push_level(ctx);
     ctx->conflict_prop_ref   = EXPR_NULL;   /* see the narrow decision push */
     ctx->conflict_clause_idx = EXPR_NULL;
     *pr = clause_tighten_wide(ctx, L);
-    if (*pr == PROP_OK) {
+    if (*pr == PROP_OK && !bound) {
         L.is_lb = 0;
         *pr = clause_tighten_wide(ctx, L);
     }
@@ -2799,6 +2825,11 @@ static PropResult _undecide_wide(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts,
     const Variable *v = &ctx->vars[x];
     Literal up = _wide_dec_lit(x, 1, 1, d->tried_value);   /* x > val */
     Literal dn = _wide_dec_lit(x, 0, 1, d->tried_value);   /* x < val */
+    if (d->bound) {   /* a failed bound decision: its negation holds */
+        uint8_t b = d->bound;
+        d->bound = 0;
+        return clause_tighten_wide(ctx, b == 1 ? up : _wide_dec_lit(x, 0, 0, d->tried_value));
+    }
     if (d->is_split && !d->second_phase) {
         d->second_phase = 1;
         trail_push_level(ctx);
@@ -4294,6 +4325,10 @@ static dvs_result_t _solver_solve_core(dvs_ctx_t *ctx, const dvs_solve_opts_t *o
             }
             if (_decide_wide(ctx, opts, x_id, &pr)) return DVS_SOLVE_TIMEOUT;
             if (pr == PROP_OK) pr = dvs_solver_propagate(ctx);
+            if (pr == PROP_CONFLICT && !ctx->decisions[ctx->decision_level - 1].bound
+                    && ctx->value_fails_on && x_id < ctx->value_fails_cap
+                    && ctx->value_fails[x_id] < 255)
+                ctx->value_fails[x_id]++;
             goto conflict;
         }
         int64_t v = _pick_value(ctx, x_id, opts);
