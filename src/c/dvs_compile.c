@@ -3189,6 +3189,103 @@ static uint32_t _split_cmp_guard(dvs_ctx_t *ctx, const DvsWideSplit *s,
     return acc;
 }
 
+/* Bounds of the limbs of split v from `v OP K` (K constant), top limb
+ * down while the limbs above are fixed to K's: the guard alone gives the
+ * limbs no bounds, and a window B <= v <= T was a search over free 64-bit
+ * limbs (timeouts in test_wide_gate). A window's two sides each stop at the
+ * first limb that is not fixed yet, so _split_bound_fixpoint applies them
+ * again once the other side has fixed it (item E1). -1 on a conflict, else
+ * 1 when a limb bound changed, 0 when none did. */
+static int _split_bound_limbs(dvs_ctx_t *ctx, const DvsWideSplit *s,
+                              dvs_binop_t sop, const uint64_t *kv) {
+    int lo_side = sop == DVS_BIN_GT || sop == DVS_BIN_GTE;
+    int eq = sop == DVS_BIN_EQ, changed = 0;
+    for (uint32_t i = s->n_limbs; i-- > 0 && sop != DVS_BIN_NEQ; ) {
+        uint32_t l = i ? s->first + i - 1 : s->var;
+        const Variable *lv = &ctx->vars[l];
+        uint64_t ki = kv[i];
+        if (i == 0 && sop == DVS_BIN_GT) {
+            if (ki == (lv->width >= 64 ? ~(uint64_t)0 : (((uint64_t)1 << lv->width) - 1)))
+                return -1;
+            ki++;
+        } else if (i == 0 && sop == DVS_BIN_LT) {
+            if (ki == 0) return -1;
+            ki--;
+        }
+        uint64_t lo0 = (uint64_t)var_lo64(ctx, lv), hi0 = (uint64_t)var_hi64(ctx, lv);
+        if ((eq || lo_side) && ctx_tighten_lb64(ctx, l, (int64_t)ki) == PROP_CONFLICT)
+            return -1;
+        if ((eq || !lo_side) && ctx_tighten_ub64(ctx, l, (int64_t)ki) == PROP_CONFLICT)
+            return -1;
+        if ((uint64_t)var_lo64(ctx, lv) != lo0 || (uint64_t)var_hi64(ctx, lv) != hi0)
+            changed = 1;
+        if (!eq && !((uint64_t)var_lo64(ctx, lv) == kv[i]
+                     && (uint64_t)var_hi64(ctx, lv) == kv[i]))
+            break;
+    }
+    return changed;
+}
+
+/* 1 with kv[] set when every limb of split ys is fixed (the frontend
+ * declares a wide constant as a variable), else 0. */
+static int _split_fixed_value(const dvs_ctx_t *ctx, const DvsWideSplit *ys, uint64_t *kv) {
+    for (uint32_t i = 0; i < ys->n_limbs; i++) {
+        const Variable *lv = &ctx->vars[i ? ys->first + i - 1 : ys->var];
+        if (var_lo64(ctx, lv) != var_hi64(ctx, lv)) return 0;
+        kv[i] = (uint64_t)var_lo64(ctx, lv);
+    }
+    return 1;
+}
+
+/* Item E1: re-apply the limb bounds of every top-level `v OP K` on a split
+ * v, K constant or a split var with every limb fixed (conjuncts of a top-level `and` included, as _compile_constraint splits
+ * them) until none changes (see _split_bound_limbs). -1 on a conflict or
+ * out of memory (then the compile fails: the caller's -2 means unsat, so
+ * memory failure must not reach it). */
+static int _split_bound_fixpoint(dvs_ctx_t *ctx, dvs_problem_t *sp) {
+    uint32_t cap = 64, n;
+    dvs_expr_t *stk = (dvs_expr_t *)malloc(cap * sizeof *stk);
+    if (!stk) return 0;   /* best effort: the guards still hold */
+    int rc = 0;
+    for (int pass = 0, changed = 1; changed && pass < 64 && !rc; pass++) {
+        changed = 0;
+        for (dvs_expr_t cref = sp->constraints_head; cref != EXPR_NULL && !rc; ) {
+            const ConstraintSpec *cs = (const ConstraintSpec *)dvs_pool_ptr(&sp->pool, cref);
+            cref = cs->next;
+            stk[0] = cs->root;
+            n = 1;
+            while (n && !rc) {
+                dvs_expr_t r = stk[--n];
+                const ExprKind *ck = (const ExprKind *)dvs_pool_ptr(&sp->pool, r);
+                if (ck && *ck == EXPR_BINARY && ((const ExprBinary *)ck)->op == DVS_BIN_AND) {
+                    if (n + 2 > cap) {
+                        dvs_expr_t *ns = (dvs_expr_t *)realloc(stk, 2 * cap * sizeof *stk);
+                        if (!ns) { n = 0; break; }   /* best effort */
+                        stk = ns;
+                        cap *= 2;
+                    }
+                    stk[n++] = ((const ExprBinary *)ck)->rhs;
+                    stk[n++] = ((const ExprBinary *)ck)->lhs;
+                    continue;
+                }
+                uint64_t kv[DVS_SPLIT_K_MAX];
+                dvs_binop_t sop;
+                DvsCatScan ks = { .ctx = ctx };
+                uint32_t v, y;
+                if (!_split_cmp_match(&ks, sp, r, &v, &y, &sop, kv)) continue;
+                const DvsWideSplit *ys = y == UINT32_MAX ? NULL : _wide_split_of(ctx, y);
+                if (y == UINT32_MAX || (ys && _split_fixed_value(ctx, ys, kv))) {
+                    int b = _split_bound_limbs(ctx, _wide_split_of(ctx, v), sop, kv);
+                    if (b < 0) rc = -1;
+                    else changed |= b;
+                }
+            }
+        }
+    }
+    free(stk);
+    return rc;
+}
+
 /* Item D3: `v OP K` / `v OP y` (_split_cmp_match, v split) inside a
  * boolean expression (`c => v == K`): its guard over the limbs. 1 with
  * *g set (EXPR_NULL: out of room), 0 when `ref` is not such a compare. */
@@ -3996,6 +4093,21 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
                         _slice_var(ctx, vl, vlo + seg - 1, vlo, kid);
                         b += seg;
                     }
+                    /* Item E1: fix each limb the leaf covers whole, so a
+                     * compare against v (the frontend's wide constant is
+                     * such a v) sees its value at compile time. */
+                    for (uint32_t li = 0; li < s->n_limbs; li++) {
+                        uint32_t vl = li ? s->first + li - 1 : s->var;
+                        uint32_t lb = 64 * li, lw = ctx->vars[vl].width;
+                        if (lb < off[i] || lb + lw > off[i] + lkw[i] || (lb - off[i]) % 64)
+                            continue;
+                        uint32_t b = lb - off[i];
+                        uint64_t val = b >= 64 ? 0 : lkv[i] >> b;
+                        if (lw < 64) val &= ((uint64_t)1 << lw) - 1;
+                        if (ctx_tighten_lb64(ctx, vl, (int64_t)val) == PROP_CONFLICT
+                                || ctx_tighten_ub64(ctx, vl, (int64_t)val) == PROP_CONFLICT)
+                            return -1;
+                    }
                     continue;
                 }
                 const DvsWideSplit *ls = _wide_split_of(ctx, leaf[i]);
@@ -4053,42 +4165,23 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
             uint32_t g = _split_cmp_guard(ctx, _wide_split_of(ctx, v), ys, sop, kv);
             if (g == EXPR_NULL) return 0;
             if (ctx_tighten_lb64(ctx, g, 1) == PROP_CONFLICT) return -1;
-            /* The guard alone gives the limbs no bounds: a window
-             * B <= v <= T was a search over free 64-bit limbs (timeouts in
-             * test_wide_gate). Bound the limbs directly, from the top limb
-             * down while the limbs above are fixed to K's. */
+            /* The guard alone gives the limbs no bounds: bound them
+             * directly (_split_bound_limbs; against a split y, the top limb
+             * only, or every limb for ==). */
             const DvsWideSplit *s = _wide_split_of(ctx, v);
+            if (!ys || _split_fixed_value(ctx, ys, kv))
+                return _split_bound_limbs(ctx, s, sop, kv) < 0 ? -1 : 1;
             int lo_side = sop == DVS_BIN_GT || sop == DVS_BIN_GTE;
             int eq = sop == DVS_BIN_EQ;
             for (uint32_t i = s->n_limbs; i-- > 0 && sop != DVS_BIN_NEQ; ) {
                 uint32_t l = i ? s->first + i - 1 : s->var;
-                if (ys) {
-                    /* Top limb (or every limb for ==) against y's. */
-                    uint32_t yl = i ? ys->first + i - 1 : ys->var;
-                    dvs_binop_t o = eq ? DVS_BIN_EQ : lo_side ? DVS_BIN_GTE : DVS_BIN_LTE;
-                    uint32_t gl = _reify_cmp_var_var(ctx, o, l, yl);
-                    if (gl == EXPR_NULL) return 0;
-                    if (ctx_tighten_lb64(ctx, gl, 1) == PROP_CONFLICT) return -1;
-                    if (!eq) break;
-                    continue;
-                }
-                const Variable *lv = &ctx->vars[l];
-                uint64_t ki = kv[i];
-                if (i == 0 && sop == DVS_BIN_GT) {
-                    if (ki == (lv->width >= 64 ? ~(uint64_t)0 : (((uint64_t)1 << lv->width) - 1)))
-                        return -1;
-                    ki++;
-                } else if (i == 0 && sop == DVS_BIN_LT) {
-                    if (ki == 0) return -1;
-                    ki--;
-                }
-                if ((eq || lo_side) && ctx_tighten_lb64(ctx, l, (int64_t)ki) == PROP_CONFLICT)
-                    return -1;
-                if ((eq || !lo_side) && ctx_tighten_ub64(ctx, l, (int64_t)ki) == PROP_CONFLICT)
-                    return -1;
-                if (!eq && !((uint64_t)var_lo64(ctx, lv) == kv[i]
-                             && (uint64_t)var_hi64(ctx, lv) == kv[i]))
-                    break;
+                /* Top limb (or every limb for ==) against y's. */
+                uint32_t yl = i ? ys->first + i - 1 : ys->var;
+                dvs_binop_t o = eq ? DVS_BIN_EQ : lo_side ? DVS_BIN_GTE : DVS_BIN_LTE;
+                uint32_t gl = _reify_cmp_var_var(ctx, o, l, yl);
+                if (gl == EXPR_NULL) return 0;
+                if (ctx_tighten_lb64(ctx, gl, 1) == PROP_CONFLICT) return -1;
+                if (!eq) break;
             }
             return 1;
         }
@@ -6583,6 +6676,7 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
         }
         cref = cs->next;
     }
+    if (ctx->n_wide_split && _split_bound_fixpoint(ctx, sp) < 0) return -2;
 
     if (_pow2_rewrite_on() && !getenv("DV_NO_SLICE_MOD"))
         prop_add_lowslice_mod_links(ctx);

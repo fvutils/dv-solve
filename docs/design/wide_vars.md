@@ -703,11 +703,24 @@ build + callgrind):
   enforce x >= K / x <= K / masks per limb via limb guards, so there is no
   whole-word interval and bounds are rediscovered through conflicts.
 
-- [ ] E1 Confirm the conflict cause (trace the conflicts on
-  many_n256_w256_sat), then give >128-bit vars whole-value bounds: keep a wide
-  var native (DvsBv domain, any width) when its constraints are whole-word
-  compares/masks/add-sub; split into limbs only when constraints use
-  slices/concat (or keep a word-level bound view alongside the limbs).
+- [x] E1 Confirm the conflict cause (trace the conflicts on
+  many_n256_w256_sat), then give >128-bit vars whole-value bounds.
+  Found: all conflicts (2 per var on many_n064_w256_sat) came from the
+  limb-guard ite chains of `_split_cmp_guard`. The frontend builds a wide
+  literal as a concat of 64-bit constants and the compile names it as a split
+  aux var y (`y == concat(K...)`), so `m >= K` took the var-vs-var path, which
+  bounds only m's top limb against y's; and the `y == concat` lowering only
+  sliced the constant into one-value auxes, never fixing y's limbs. Fix (no
+  native wide domain needed): the concat lowering also fixes each limb a
+  constant leaf covers whole; `v OP y` with every limb of y fixed is bounded
+  as `v OP K` (`_split_fixed_value`, `_split_bound_limbs`); and after the
+  constraint walk `_split_bound_fixpoint` re-applies the limb bounds of
+  top-level compares (conjuncts included) until none changes, so the two sides
+  of a window B <= v <= T each see the limbs the other fixed. Pure CDCL:
+  many_n256_w256_sat 2.5 s -> 0.33 s, unsat 1.7 s -> 0.33 s (bit-blaster
+  0.25 / 0.17 s); mix_n{004,016,064}_w256_sat went from unknown at 10 s to
+  sat in <=0.13 s. ws1 results agree with z3 (chain_*_w256 stay unknown on
+  pure CDCL as before); smt2 output identical on all 843 tree files.
 - [ ] E2 Revive B1 range narrowing, judged on speed this time: a wide var with
   a fixed high part plus a narrow low range (x in [BASE:BASE+N]) compiles to a
   narrow var + constant high part.
