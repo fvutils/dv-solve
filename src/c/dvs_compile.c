@@ -3335,9 +3335,79 @@ static uint32_t _new_bits_var(dvs_ctx_t *ctx, uint32_t w) {
  * (riscv-dv's illegal_instr). The links follow from the selects'
  * definitions, so the solutions are the same. Pairwise, as a word has few
  * distinct selects. Best effort: out of room, the links made so far stand. */
+/* slice_memo indexed by var (item E4). Many wide vars split into limbs
+ * give thousands of memo entries, and scanning all of them on every select
+ * made compile quadratic (many_n256_w256: 62% of the time). Chains keep
+ * index order, so lookups find what the scans found, in the same order. */
+#define SLICE_IX_W 5u
+#define SLICE_IX_MIN 16u     /* below this many entries, scan */
+
+static uint32_t *_slice_ix_slot(dvs_ctx_t *ctx, uint32_t var, int add) {
+    uint32_t mask = ctx->slice_ix_cap - 1u;
+    for (uint32_t h = (var * 2654435761u) & mask;; h = (h + 1u) & mask) {
+        uint32_t *e = &ctx->slice_ix[h * SLICE_IX_W];
+        if (e[0] == var) return e;
+        if (e[0] == EXPR_NULL) {
+            if (!add) return NULL;
+            e[0] = var; e[1] = e[2] = e[3] = e[4] = EXPR_NULL;
+            ctx->slice_ix_keys++;
+            return e;
+        }
+    }
+}
+
+/* Index the memo's new entries. 0 when the index covers the whole memo;
+ * -1 (no memory, or too few entries to bother) leaves callers to scan. */
+static int _slice_ix_sync(dvs_ctx_t *ctx) {
+    uint32_t n = ctx->n_slice_memo;
+    if (n < SLICE_IX_MIN && !ctx->slice_ix) return -1;
+    if (ctx->slice_ix_n > n) ctx->slice_ix_n = 0;          /* restored */
+    if (ctx->slice_ix_n == n && ctx->slice_ix) return 0;
+    uint32_t need = 2u * n + 8u;                            /* keys <= 2n */
+    if (!ctx->slice_ix || ctx->slice_ix_n == 0
+            || 2u * (ctx->slice_ix_keys + 2u * (n - ctx->slice_ix_n)) > ctx->slice_ix_cap) {
+        uint32_t cap = ctx->slice_ix_cap ? ctx->slice_ix_cap : 64u;
+        while (cap < 2u * need) cap *= 2u;
+        if (cap != ctx->slice_ix_cap) {
+            uint32_t *t = (uint32_t *)dvs_ctx_resize(ctx, ctx->slice_ix,
+                    (size_t)ctx->slice_ix_cap * SLICE_IX_W * sizeof(uint32_t),
+                    (size_t)cap * SLICE_IX_W * sizeof(uint32_t));
+            if (!t) return -1;
+            ctx->slice_ix = t; ctx->slice_ix_cap = cap;
+        }
+        memset(ctx->slice_ix, 0xff, (size_t)cap * SLICE_IX_W * sizeof(uint32_t));
+        ctx->slice_ix_keys = 0; ctx->slice_ix_n = 0;
+    }
+    for (uint32_t i = ctx->slice_ix_n; i < n; i++) {
+        DvsSliceMemo *m = &ctx->slice_memo[i];
+        m->snext = m->rnext = EXPR_NULL;
+        uint32_t *e = _slice_ix_slot(ctx, m->src, 1);
+        if (e[1] == EXPR_NULL) e[1] = i; else ctx->slice_memo[e[2]].snext = i;
+        e[2] = i;
+        e = _slice_ix_slot(ctx, m->r, 1);
+        if (e[3] == EXPR_NULL) e[3] = i; else ctx->slice_memo[e[4]].rnext = i;
+        e[4] = i;
+    }
+    ctx->slice_ix_n = n;
+    return 0;
+}
+
+/* First memo entry with this src (s) or r (!s), EXPR_NULL if none; or
+ * SLICE_IX_SCAN when there is no index. */
+#define SLICE_IX_SCAN (EXPR_NULL - 1u)
+static uint32_t _slice_ix_first(dvs_ctx_t *ctx, uint32_t var, int s) {
+    if (_slice_ix_sync(ctx) != 0) return SLICE_IX_SCAN;
+    const uint32_t *e = _slice_ix_slot(ctx, var, 0);
+    return e ? e[s ? 1 : 3] : EXPR_NULL;
+}
+
 static void _link_slices(dvs_ctx_t *ctx) {
     const DvsSliceMemo m = ctx->slice_memo[ctx->n_slice_memo - 1];
-    for (uint32_t i = 0; i + 1 < ctx->n_slice_memo; i++) {
+    uint32_t i0 = _slice_ix_first(ctx, m.src, 1);
+    int ix = i0 != SLICE_IX_SCAN;
+    for (uint32_t i = ix ? i0 : 0;
+         ix ? i != EXPR_NULL && i + 1 < ctx->n_slice_memo : i + 1 < ctx->n_slice_memo;
+         i = ix ? ctx->slice_memo[i].snext : i + 1) {
         const DvsSliceMemo o = ctx->slice_memo[i];
         uint32_t oh = o.hi < m.hi ? o.hi : m.hi, ol = o.lo > m.lo ? o.lo : m.lo;
         if (o.src != m.src || o.r == m.r || oh < ol) continue;
@@ -3358,7 +3428,10 @@ static void _link_slices(dvs_ctx_t *ctx) {
  * within the inner select's bits (above them it reads zeros). */
 static uint32_t _slice_var(dvs_ctx_t *ctx, uint32_t src, uint32_t hi,
                            uint32_t lo, uint32_t r) {
-    for (uint32_t i = 0; i < ctx->n_slice_memo; i++) {
+    uint32_t i0 = _slice_ix_first(ctx, src, 0);
+    int ix = i0 != SLICE_IX_SCAN;
+    for (uint32_t i = ix ? i0 : 0; ix ? i != EXPR_NULL : i < ctx->n_slice_memo;
+         i = ix ? ctx->slice_memo[i].rnext : i + 1) {
         const DvsSliceMemo *m = &ctx->slice_memo[i];
         if (m->r == src && hi <= (uint32_t)(m->hi - m->lo)) {
             src = m->src; hi += m->lo; lo += m->lo;
@@ -3366,7 +3439,10 @@ static uint32_t _slice_var(dvs_ctx_t *ctx, uint32_t src, uint32_t hi,
         }
     }
     if (r == EXPR_NULL) {
-        for (uint32_t i = 0; i < ctx->n_slice_memo; i++) {
+        i0 = _slice_ix_first(ctx, src, 1);
+        ix = i0 != SLICE_IX_SCAN;
+        for (uint32_t i = ix ? i0 : 0; ix ? i != EXPR_NULL : i < ctx->n_slice_memo;
+             i = ix ? ctx->slice_memo[i].snext : i + 1) {
             const DvsSliceMemo *m = &ctx->slice_memo[i];
             if (m->src == src && m->hi == hi && m->lo == lo) return m->r;
         }
@@ -5204,7 +5280,7 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
             for (uint32_t pi = props_before; pi < ctx->n_props; pi++) {
                 if (ctx->prop_guard_vars && pi < ctx->n_prop_refs_capacity) {
                     ctx->prop_guard_vars[pi] = gid;
-                    ctx->guard_ix_dirty = 1;
+                    if (pi < ctx->guard_ix_nprops) ctx->guard_ix_dirty = 1;
                 }
             }
         }

@@ -728,8 +728,20 @@ build + callgrind):
   instead of the linear scan. Helps all large problems, narrow included; seeded
   values must stay identical where the order rules say so, else document and
   justify. Full narrow A/B.
-- [ ] E4 Index the slice memo by source var; `_link_slices` cost proportional
-  to that source's overlaps only.
+- [x] E4 Index the slice memo by source var; `_link_slices` cost proportional
+  to that source's overlaps only. Done first: gprof of many_n256_w256_sat after
+  E1 showed compile, not search: `_slice_var` 62% (linear memo scans, ~12k
+  entries) and `_wake_var` 26% (the guard index was rebuilt on every wake
+  because compile adds props between wakes). Now the memo has a var-keyed
+  open-addressing index with src/r chains in entry order (`_slice_ix_sync`,
+  used by `_slice_var` and `_link_slices`, from 16 entries up), and the guard
+  index scans props added since its build until that costs as much as a
+  rebuild (`_guard_ix_build`; a guard written on such a prop no longer marks
+  it dirty). Same lookup and wake order, so outputs are identical (843 tree
+  files, all 105 ws1 files vs 51743a7). Pure CDCL: many_n256_w256 sat/unsat
+  0.34 -> 0.05 s (bit-blaster 0.25 / 0.17 s), many_n256_w128 0.12 -> 0.05 s,
+  mix_n064_w256_sat 0.11 -> 0.04 s; ws1 total 4.3 -> 3.1 s (the rest is
+  uniq_* search, unchanged).
 - [ ] E5 Re-run the scaled bench (seeds 1 and 2, plus n up to 1024, widths
   256/512) and the corpus; remove or raise the D1.2 SMT2_WIDE_SPLIT_BITS /
   DV_WIDE_SPLIT_BITS cutoff if CDCL no longer loses. Budget only if the data

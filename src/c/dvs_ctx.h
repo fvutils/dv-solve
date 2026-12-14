@@ -135,6 +135,8 @@ typedef struct {
     uint32_t prop;
     uint8_t  hi, lo;
     uint8_t  _pad[2];
+    uint32_t snext, rnext;  /* next entry, in index order, with this src / r
+                             * (slice_ix; EXPR_NULL ends the chain) */
 } DvsSliceMemo;
 
 /* A wide (> 64-bit) variable used only through constant selects that each
@@ -350,6 +352,11 @@ typedef struct dvs_ctx_s {
     DvsSliceMemo      *slice_memo;
     uint32_t           n_slice_memo;
     uint32_t           slice_memo_cap;
+    /* slice_memo indexed by var (item E4): open addressing, SLICE_IX_W
+     * uint32 per slot {var, src head, src tail, r head, r tail}; covers
+     * entries [0, slice_ix_n). Rebuilt when the memo shrank (restore). */
+    uint32_t          *slice_ix;
+    uint32_t           slice_ix_cap, slice_ix_keys, slice_ix_n;
     DvsWideSplit      *wide_split;
     uint32_t           n_wide_split;
     uint32_t           wide_split_cap;
@@ -414,13 +421,21 @@ typedef struct dvs_ctx_s {
      * scan of every propagator (_wake_var): guard_ix[v]..guard_ix[v+1] index
      * guard_ix_props, the prop ids guarded by v in id order. Built lazily
      * from ctx->alloc; rebuilt when the var or prop count it was built for
-     * changes or a guard is written (guard_ix_dirty). */
+     * changes or a guard is written (guard_ix_dirty). Props created since
+     * the build (ids >= guard_ix_nprops) are scanned on each wake instead,
+     * until that scanning has cost as much as a rebuild (guard_ix_scan):
+     * compile wakes vars while it adds props, and a rebuild per wake made
+     * compile quadratic (item E4). A guard written on such a prop needs no
+     * rebuild. guard_ix_orphans: some indexed prop's guard is a var the
+     * index does not cover; then any count change rebuilds, as before. */
     uint32_t          *guard_ix;
     uint32_t          *guard_ix_props;
     uint32_t           guard_ix_nvars;
     uint32_t           guard_ix_nprops;
     size_t             guard_ix_bytes;
     uint8_t            guard_ix_dirty;
+    uint8_t            guard_ix_orphans;
+    uint64_t           guard_ix_scan;
     uint32_t          *prop_constraint_id; /* constraint_id for each propagator */
     PropQueue          queue;         /* 16-level priority queue       */
     uint64_t           unassigned_mask; /* bit i set = var i unassigned */

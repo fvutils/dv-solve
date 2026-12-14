@@ -18,11 +18,25 @@ static int _guard_ix_build(dvs_ctx_t *ctx, uint32_t nv, uint32_t np) {
     if (ctx->guard_ix && !ctx->guard_ix_dirty
             && ctx->guard_ix_nvars == nv && ctx->guard_ix_nprops == np)
         return 0;
+    /* Grown since the build: the caller scans the new props (ids >= the
+     * built count) while that is cheaper than a rebuild. */
+    if (ctx->guard_ix && !ctx->guard_ix_dirty && !ctx->guard_ix_orphans
+            && ctx->guard_ix_nvars <= nv && ctx->guard_ix_nprops <= np) {
+        uint64_t d = np - ctx->guard_ix_nprops;
+        if (ctx->guard_ix_scan + d <= 2u * ((uint64_t)ctx->guard_ix_nvars
+                                            + ctx->guard_ix_nprops) + 64u) {
+            ctx->guard_ix_scan += d;
+            return 0;
+        }
+    }
     if (!ctx->pool.alloc) return -1;
     const uint32_t *g = ctx->prop_guard_vars;
     uint32_t n_guarded = 0;
-    for (uint32_t i = 0; i < np; i++)
+    uint8_t orphans = 0;
+    for (uint32_t i = 0; i < np; i++) {
         if (g[i] < nv) n_guarded++;
+        else if (g[i] != EXPR_NULL) orphans = 1;
+    }
     size_t bytes = ((size_t)nv + 1u + n_guarded) * sizeof(uint32_t);
     if (bytes > ctx->guard_ix_bytes) {
         size_t cap = ctx->guard_ix_bytes * 2u > bytes ? ctx->guard_ix_bytes * 2u : bytes;
@@ -47,6 +61,8 @@ static int _guard_ix_build(dvs_ctx_t *ctx, uint32_t nv, uint32_t np) {
     ctx->guard_ix_nvars  = nv;
     ctx->guard_ix_nprops = np;
     ctx->guard_ix_dirty  = 0;
+    ctx->guard_ix_orphans = orphans;
+    ctx->guard_ix_scan   = 0;
     return 0;
 }
 
@@ -113,12 +129,16 @@ static void _wake_var(dvs_ctx_t *ctx, uint32_t var_id) {
         uint32_t lim = ctx->n_props < ctx->n_prop_refs_capacity
                        ? ctx->n_props : ctx->n_prop_refs_capacity;
         if (_guard_ix_build(ctx, ctx->n_vars, lim) == 0) {
-            if (var_id >= ctx->guard_ix_nvars) return;
-            for (uint32_t k = ctx->guard_ix[var_id]; k < ctx->guard_ix[var_id + 1u]; k++) {
-                uint32_t i = ctx->guard_ix_props[k];
-                if (ctx->prop_refs[i] != EXPR_NULL)
+            if (var_id < ctx->guard_ix_nvars)
+                for (uint32_t k = ctx->guard_ix[var_id]; k < ctx->guard_ix[var_id + 1u]; k++) {
+                    uint32_t i = ctx->guard_ix_props[k];
+                    if (ctx->prop_refs[i] != EXPR_NULL)
+                        prop_enqueue(ctx, ctx->prop_refs[i]);
+                }
+            /* Props added since the build, in id order after the indexed ones. */
+            for (uint32_t i = ctx->guard_ix_nprops; i < lim; i++)
+                if (ctx->prop_guard_vars[i] == var_id && ctx->prop_refs[i] != EXPR_NULL)
                     prop_enqueue(ctx, ctx->prop_refs[i]);
-            }
             return;
         }
         for (uint32_t i = 0; i < lim; i++) {
@@ -162,7 +182,7 @@ void prop_set_guard(dvs_ctx_t *ctx, uint32_t prop_ref, uint32_t guard_var_id) {
     Propagator *p = (Propagator *)dvs_spool_ptr(&ctx->pool, prop_ref);
     if (ctx->prop_guard_vars && p->prop_id < ctx->n_prop_refs_capacity) {
         ctx->prop_guard_vars[p->prop_id] = guard_var_id;
-        ctx->guard_ix_dirty = 1;
+        if (p->prop_id < ctx->guard_ix_nprops) ctx->guard_ix_dirty = 1;
     }
 }
 

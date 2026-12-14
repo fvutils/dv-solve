@@ -193,6 +193,8 @@ static dvs_ctx_t *_ctx_init(dvs_ctx_t *ctx, void *pool_buf, size_t pool_size,
     ctx->slice_memo      = NULL;
     ctx->n_slice_memo    = 0;
     ctx->slice_memo_cap  = 0;
+    ctx->slice_ix        = NULL;
+    ctx->slice_ix_cap = ctx->slice_ix_keys = ctx->slice_ix_n = 0;
     ctx->wide_split      = NULL;
     ctx->n_wide_split    = 0;
     ctx->wide_split_cap  = 0;
@@ -533,6 +535,8 @@ void dvs_solver_destroy(dvs_ctx_t *ctx) {
     ctx->ext_memo = NULL; ctx->n_ext_memo = ctx->ext_memo_cap = 0;
     dvs_ctx_free(ctx, ctx->slice_memo, (size_t)ctx->slice_memo_cap * sizeof(DvsSliceMemo));
     ctx->slice_memo = NULL; ctx->n_slice_memo = ctx->slice_memo_cap = 0;
+    dvs_ctx_free(ctx, ctx->slice_ix, (size_t)ctx->slice_ix_cap * 5u * sizeof(uint32_t));
+    ctx->slice_ix = NULL; ctx->slice_ix_cap = ctx->slice_ix_keys = ctx->slice_ix_n = 0;
     dvs_ctx_free(ctx, ctx->wide_split, (size_t)ctx->wide_split_cap * sizeof(DvsWideSplit));
     ctx->wide_split = NULL; ctx->n_wide_split = ctx->wide_split_cap = 0;
     dvs_ctx_free(ctx, ctx->in_sets, (size_t)ctx->in_sets_cap * sizeof(DvsInSet));
