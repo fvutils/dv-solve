@@ -73,9 +73,12 @@ struct Propagator {
                    uint32_t var_id, uint8_t is_lb,
                    int64_t new_bound, struct Explanation *out);  /* 8 bytes */
     uint32_t    queue_next;  /* pool offset to next in FIFO queue       */
+    /* All three share one uint32_t unit. `flags` is a uint32_t bit-field
+     * rather than a uint8_t: MSVC starts a new storage unit when the
+     * declared type changes, which made the header 32 bytes there. */
     uint32_t    prop_id  : 20;  /* < DVS_MAX_PROPS                     */
     uint32_t    priority : 4;   /* 0=high (fires first), 15=low        */
-    uint8_t     flags;       /* PROP_FLAG_* bits                        */
+    uint32_t    flags    : 8;   /* PROP_FLAG_* bits                    */
 };  /* 24 bytes (16 without explain) */
 _Static_assert(sizeof(Propagator) == 24, "Propagator header must stay 24 bytes");
 

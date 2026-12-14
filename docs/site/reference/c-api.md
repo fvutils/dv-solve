@@ -935,6 +935,14 @@ The value of variable `var_id` in the solution. Valid after
 {c:func}`dvs_solver_solve` returns {c:enumerator}`DVS_SOLVE_OK <dvs_result_t.DVS_SOLVE_OK>`.
 ```
 
+```{c:function} int dvs_solver_get_value_wide(const dvs_ctx_t *ctx, uint32_t var_id, uint64_t *limbs, uint32_t n_limbs)
+The value of variable `var_id` as its raw bit pattern in little-endian
+64-bit words, with no sign extension past the variable's width: `limbs[0]`
+holds bits 0..63. Fills all `n_limbs` words, with zeros above the value.
+Use it for a variable wider than 64 bits: {c:func}`dvs_solver_get_value`
+gives only its low 64 bits. Returns 0, or -1 for a bad argument.
+```
+
 ```{c:function} void dvs_solver_get_values(const dvs_ctx_t *ctx, uint32_t n, const uint32_t *var_ids, int64_t *out)
 The values of `n` variables: `out[i]` receives the value of `var_ids[i]`.
 ```

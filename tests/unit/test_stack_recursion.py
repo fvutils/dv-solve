@@ -118,6 +118,9 @@ BOUNDED = {
     ("dvs_compile", "_flatten_or_reify"): "depth cap MAX_OR_CLAUSES",
     ("dvs_compile", "_expr_width"): "depth cap 32",
     ("dvs_compile", "_expr_has_signed"): "depth cap 32",
+    ("dvs_compile", "_wide_const_val_d"): "depth cap WIDE_CONST_MAX_DEPTH (64)",
+    ("dvs_compile", "_cat_leaves"): "depth cap DVS_SPLIT_CAT_MAX (128)",
+    ("dvs_compile", "_split_defer"): "dvs_stack_low + depth cap 4096",
     # NOT guarded: one level per unary node over a constant, 80 B, cheaper
     # than the translator / elaborator levels that admit the chain. Guard it.
     ("dvs_compile", "_fold_const_unary"): "UNGUARDED (see comment)",

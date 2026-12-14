@@ -13,6 +13,16 @@
 #include "dvs_wide.h"
 #include "dvs_lcg.h"
 
+/* Helpers kept out of recursive frames (_compile_constraint and friends),
+ * so a level of nesting does not pay for their locals. */
+#if defined(_MSC_VER)
+#define DVS_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__)
+#define DVS_NOINLINE __attribute__((noinline))
+#else
+#define DVS_NOINLINE
+#endif
+
 /* ------------------------------------------------------------------ */
 /* Internal helpers                                                    */
 /* ------------------------------------------------------------------ */
@@ -678,8 +688,10 @@ static void _w2_ext(uint64_t *p, uint32_t from, uint32_t to, int sx) {
 
 /* The constant at `r` as (width, signed, pattern); 0 when not a constant
  * this path reads. */
-static int _wide_const_val(dvs_problem_t *sp, dvs_expr_t r, uint32_t *w,
-                           int *sg, uint64_t *p) {
+#define WIDE_CONST_MAX_DEPTH 64
+static int _wide_const_val_d(dvs_problem_t *sp, dvs_expr_t r, uint32_t *w,
+                             int *sg, uint64_t *p, int depth) {
+    if (depth > WIDE_CONST_MAX_DEPTH) return 0;
     const void *n = dvs_pool_ptr(&sp->pool, r);
     switch (*(const ExprKind *)n) {
     case EXPR_CONST: {
@@ -706,7 +718,7 @@ static int _wide_const_val(dvs_problem_t *sp, dvs_expr_t r, uint32_t *w,
     case EXPR_SV_CAST: {
         const ExprSvCast *c = (const ExprSvCast *)n;
         if (c->to_bits == 0 || c->to_bits > 128u) return 0;
-        if (!_wide_const_val(sp, c->operand, w, sg, p)) return 0;
+        if (!_wide_const_val_d(sp, c->operand, w, sg, p, depth + 1)) return 0;
         if (c->from_bits != *w) return 0;
         if (c->to_bits > *w) _w2_ext(p, *w, c->to_bits, c->sign_extend);
         else _w2_mask(p, c->to_bits);
@@ -716,7 +728,7 @@ static int _wide_const_val(dvs_problem_t *sp, dvs_expr_t r, uint32_t *w,
     case EXPR_EXTEND: {   /* the smt2 front end widens `(_ bv5 100)` so */
         const ExprExtend *e = (const ExprExtend *)n;
         if (e->to_bits == 0 || e->to_bits > 128u || e->from_bits > e->to_bits) return 0;
-        if (!_wide_const_val(sp, e->operand, w, sg, p)) return 0;
+        if (!_wide_const_val_d(sp, e->operand, w, sg, p, depth + 1)) return 0;
         if (e->from_bits != *w) return 0;
         _w2_ext(p, *w, e->to_bits, e->sign_extend);
         *w = e->to_bits;
@@ -726,8 +738,8 @@ static int _wide_const_val(dvs_problem_t *sp, dvs_expr_t r, uint32_t *w,
     case EXPR_CONCAT: {   /* {hi, lo}: the smt2 front end's wide constants */
         const ExprConcat *c = (const ExprConcat *)n;
         uint32_t hw, lw; int hs, ls; uint64_t hp[2], lp[2];
-        if (!_wide_const_val(sp, c->lo, &lw, &ls, lp) || lw != c->lo_width) return 0;
-        if (!_wide_const_val(sp, c->hi, &hw, &hs, hp)) return 0;
+        if (!_wide_const_val_d(sp, c->lo, &lw, &ls, lp, depth + 1) || lw != c->lo_width) return 0;
+        if (!_wide_const_val_d(sp, c->hi, &hw, &hs, hp, depth + 1)) return 0;
         if (lw == 0 || hw == 0 || hw + lw > 128u) return 0;
         p[0] = lp[0]; p[1] = lp[1];
         if (lw >= 64u) p[1] |= hp[0] << (lw - 64u);
@@ -740,25 +752,39 @@ static int _wide_const_val(dvs_problem_t *sp, dvs_expr_t r, uint32_t *w,
     }
 }
 
+static int _wide_const_val(dvs_problem_t *sp, dvs_expr_t r, uint32_t *w,
+                           int *sg, uint64_t *p) {
+    return _wide_const_val_d(sp, r, w, sg, p, 0);
+}
+
 /* The tier-2 variable at `r` (through casts that keep its width and
  * signedness), or UINT32_MAX. */
 static uint32_t _wide_var_at(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t r) {
+    /* Iterative (no recursion on the input's nesting): find the variable
+     * under the cast chain, then check every cast keeps its width and
+     * signedness. */
+    dvs_expr_t at = r;
+    uint32_t id;
     for (;;) {
-        const void *n = dvs_pool_ptr(&sp->pool, r);
+        const void *n = dvs_pool_ptr(&sp->pool, at);
         ExprKind k = *(const ExprKind *)n;
         if (k == EXPR_VAR) {
-            uint32_t id = ((const ExprVar *)n)->var_id;
-            return (id < ctx->n_vars && VAR_IS_TIER2(ctx->vars[id].flags)) ? id : UINT32_MAX;
+            id = ((const ExprVar *)n)->var_id;
+            if (id >= ctx->n_vars || !VAR_IS_TIER2(ctx->vars[id].flags)) return UINT32_MAX;
+            break;
         }
         if (k != EXPR_SV_CAST) return UINT32_MAX;
+        at = ((const ExprSvCast *)n)->operand;
+    }
+    const Variable *v = &ctx->vars[id];
+    for (at = r;;) {
+        const void *n = dvs_pool_ptr(&sp->pool, at);
+        if (*(const ExprKind *)n == EXPR_VAR) return id;
         const ExprSvCast *c = (const ExprSvCast *)n;
-        uint32_t id = _wide_var_at(ctx, sp, c->operand);
-        if (id == UINT32_MAX) return id;
-        const Variable *v = &ctx->vars[id];
         if (c->from_bits != v->width || c->to_bits != v->width
                 || (c->dst_signed != 0) != ((v->flags & VAR_SIGNED) != 0))
             return UINT32_MAX;
-        return id;
+        at = c->operand;
     }
 }
 
@@ -2930,6 +2956,7 @@ typedef struct {
     uint64_t        *kv;           /* with leaf: a constant leaf's bits
                                     * (leaf[i] UINT32_MAX, width kw[i]) */
     uint32_t        *kw;
+    uint32_t         depth;        /* _cat_leaves recursion depth */
 } DvsCatScan;
 
 /* Leaves of concat tree e placed from bit o: the tree's width, 0 when a
@@ -2941,10 +2968,14 @@ static uint32_t _cat_leaves(DvsCatScan *cs, dvs_problem_t *sp, dvs_expr_t e, uin
     if (e == EXPR_NULL) return 0;
     ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, e);
     if (k == EXPR_CONCAT) {
+        /* A tree of at most DVS_SPLIT_CAT_MAX leaves is at most that deep;
+         * the cap stops a deep chain before it is walked to its leaves. */
+        if (cs->depth >= DVS_SPLIT_CAT_MAX) return 0;
         const ExprConcat *c = (const ExprConcat *)dvs_pool_ptr(&sp->pool, e);
+        cs->depth++;
         uint32_t wl = _cat_leaves(cs, sp, c->lo, o);
-        if (!wl || wl != c->lo_width) return 0;
-        uint32_t wh = _cat_leaves(cs, sp, c->hi, o + wl);
+        uint32_t wh = (wl && wl == c->lo_width) ? _cat_leaves(cs, sp, c->hi, o + wl) : 0;
+        cs->depth--;
         return wh ? wl + wh : 0;
     }
     uint32_t id, w;
@@ -3339,14 +3370,8 @@ static int _split_bound_fixpoint(dvs_ctx_t *ctx, dvs_problem_t *sp) {
  * The answer must not change between the walk's two passes for constraints
  * compiled in pass 0, so only declared split vars count (their limbs are
  * fixed by bounds, never by compiling the deferred constraint itself). */
-static int _split_defer(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t r, int depth) {
-    const ExprKind *ck = (const ExprKind *)dvs_pool_ptr(&sp->pool, r);
-    if (!ck) return 0;
-    if (*ck == EXPR_BINARY && ((const ExprBinary *)ck)->op == DVS_BIN_AND) {
-        if (depth > 4096) return 0;
-        return _split_defer(ctx, sp, ((const ExprBinary *)ck)->lhs, depth + 1)
-            || _split_defer(ctx, sp, ((const ExprBinary *)ck)->rhs, depth + 1);
-    }
+static DVS_NOINLINE int _split_defer_leaf(dvs_ctx_t *ctx, dvs_problem_t *sp,
+                                          dvs_expr_t r) {
     uint64_t kv[DVS_SPLIT_K_MAX];
     dvs_binop_t sop;
     DvsCatScan ks = { .ctx = ctx };
@@ -3356,6 +3381,17 @@ static int _split_defer(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t r, int dep
         return 0;
     const DvsWideSplit *ys = _wide_split_of(ctx, y);
     return ys && !_split_fixed_value(ctx, ys, kv);
+}
+
+static int _split_defer(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t r, int depth) {
+    const ExprKind *ck = (const ExprKind *)dvs_pool_ptr(&sp->pool, r);
+    if (!ck) return 0;
+    if (*ck == EXPR_BINARY && ((const ExprBinary *)ck)->op == DVS_BIN_AND) {
+        if (depth > 4096 || dvs_stack_low(&ctx->stack_guard)) return 0;
+        return _split_defer(ctx, sp, ((const ExprBinary *)ck)->lhs, depth + 1)
+            || _split_defer(ctx, sp, ((const ExprBinary *)ck)->rhs, depth + 1);
+    }
+    return _split_defer_leaf(ctx, sp, r);
 }
 
 /* Item D3: `v OP K` / `v OP y` (_split_cmp_match, v split) inside a
@@ -4201,6 +4237,176 @@ static int _is_truth(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t r, int depth)
     return 0;
 }
 
+/* The split-var forms of a top-level binary constraint (items B2, B3,
+ * E5.2): kept out of _compile_constraint so its recursive frame does not
+ * hold their leaf and limb arrays. CMP_SPLIT_NONE when `root` is none of
+ * them, else _compile_constraint's result. */
+#define CMP_SPLIT_NONE 2
+static DVS_NOINLINE int _compile_split_root(dvs_ctx_t *ctx, dvs_problem_t *sp,
+                                            dvs_expr_t root) {
+    /* ---- v == concat(...), v a split wide variable (item B2): each
+     * leaf, cut at the limb edges of v and of the leaf, is a select of a
+     * limb of v ---- */
+    uint32_t leaf[DVS_SPLIT_CAT_MAX], off[DVS_SPLIT_CAT_MAX], v;
+    uint32_t lkw[DVS_SPLIT_CAT_MAX];
+    uint64_t lkv[DVS_SPLIT_CAT_MAX];
+    DvsCatScan cs = { .ctx = ctx, .leaf = leaf, .off = off, .kv = lkv, .kw = lkw };
+    uint32_t nl = _split_cat_match(&cs, sp, root, &v);
+    if (nl) {
+        const DvsWideSplit *s = _wide_split_of(ctx, v);
+        for (uint32_t i = 0; i < nl; i++) {
+            if (leaf[i] == UINT32_MAX) {
+                /* Constant leaf: each piece of v is a one-value aux. */
+                for (uint32_t b = 0; b < lkw[i]; ) {
+                    uint32_t vb = off[i] + b, vlo = vb % 64;
+                    uint32_t seg = 32 - vlo % 32;
+                    if (lkw[i] - b < seg) seg = lkw[i] - b;
+                    uint32_t vl = vb / 64 ? s->first + vb / 64 - 1 : s->var;
+                    /* A zero-extended constant leaf is wider than 64
+                     * bits: zeros above bit 63. */
+                    uint64_t val = b >= 64 ? 0
+                                 : (lkv[i] >> b) & (((uint64_t)1 << seg) - 1);
+                    if (!dvs_ctx_room(ctx, 1)) return 0;
+                    uint32_t kid = ctx->n_vars;
+                    if (_init_aux_tiered(ctx, &ctx->vars[kid], seg, VAR_AUX,
+                                         (int64_t)val, (int64_t)val) != 0) return 0;
+                    ctx->n_vars = kid + 1;
+                    if (ctx->watcher_heads) ctx->watcher_heads[kid] = EXPR_NULL;
+                    _slice_var(ctx, vl, vlo + seg - 1, vlo, kid);
+                    b += seg;
+                }
+                /* Item E1: fix each limb the leaf covers whole, so a
+                 * compare against v (the frontend's wide constant is
+                 * such a v) sees its value at compile time. */
+                for (uint32_t li = 0; li < s->n_limbs; li++) {
+                    uint32_t vl = li ? s->first + li - 1 : s->var;
+                    uint32_t lb = 64 * li, lw = ctx->vars[vl].width;
+                    if (lb < off[i] || lb + lw > off[i] + lkw[i] || (lb - off[i]) % 64)
+                        continue;
+                    uint32_t b = lb - off[i];
+                    uint64_t val = b >= 64 ? 0 : lkv[i] >> b;
+                    if (lw < 64) val &= ((uint64_t)1 << lw) - 1;
+                    if (ctx_tighten_lb64(ctx, vl, (int64_t)val) == PROP_CONFLICT
+                            || ctx_tighten_ub64(ctx, vl, (int64_t)val) == PROP_CONFLICT)
+                        return -1;
+                }
+                continue;
+            }
+            const DvsWideSplit *ls = _wide_split_of(ctx, leaf[i]);
+            uint32_t lid = ls ? leaf[i] : _resolve(ctx, leaf[i]);
+            uint32_t w = ls ? ls->width : ctx->vars[lid].width;
+            for (uint32_t b = 0; b < w; ) {
+                uint32_t vb = off[i] + b, vli = vb / 64, vlo = vb % 64;
+                uint32_t lli = ls ? b / 64 : 0, llo = b - 64 * lli;
+                uint32_t lv = lli ? ls->first + lli - 1 : lid;
+                /* At most 32 bits: a 64-bit slice reads its value as
+                 * int64 (prop_add_bit_slice_64 caps r at INT64_MAX). */
+                uint32_t seg = 32 - vlo % 32;
+                if (32 - llo % 32 < seg) seg = 32 - llo % 32;
+                if (w - b < seg) seg = w - b;
+                uint32_t vl = vli ? s->first + vli - 1 : s->var;
+                if (llo == 0 && ctx->vars[lv].width == seg
+                        && !(ctx->vars[lv].flags & VAR_SIGNED)) {
+                    _slice_var(ctx, vl, vlo + seg - 1, vlo, lv);
+                } else {
+                    uint32_t m = _slice_var(ctx, lv, llo + seg - 1, llo, EXPR_NULL);
+                    if (m != EXPR_NULL) _slice_var(ctx, vl, vlo + seg - 1, vlo, m);
+                }
+                b += seg;
+            }
+        }
+        return 1;
+    }
+    /* t == a & m or t == ~a, all split (item B3): per limb. */
+    uint32_t aid[3];
+    DvsCatScan as = { .ctx = ctx };
+    if (_split_and_match(&as, sp, root, aid)) {
+        const DvsWideSplit *st = _wide_split_of(ctx, aid[0]);
+        const DvsWideSplit *sa = _wide_split_of(ctx, aid[1]);
+        const DvsWideSplit *sm = aid[2] == UINT32_MAX ? NULL : _wide_split_of(ctx, aid[2]);
+        for (uint32_t i = 0; i < st->n_limbs; i++) {
+            uint32_t tl = i ? st->first + i - 1 : st->var;
+            uint32_t al = i ? sa->first + i - 1 : sa->var;
+            if (!sm) {
+                if (prop_add_bounds_bnot_64(ctx, tl, al, 0) == EXPR_NULL) return 0;
+                continue;
+            }
+            uint32_t ml = i ? sm->first + i - 1 : sm->var;
+            if (prop_add_bounds_band_64(ctx, tl, al, ml, 0) == EXPR_NULL) return 0;
+        }
+        return 1;
+    }
+    /* r == a +/- b, all split, > 128 bits (item E5.2): ripple carry over
+     * 32-bit chunks. r = a - b is a = r + b. Each chunk sum s is a
+     * 34-bit aux: s = a_j + b_j (+ carry_in); r_j = s[cw-1:0], the next
+     * carry_in = s[cw]. The carry out of the top chunk is dropped. */
+    int asub = 0;
+    if (_split_add_match(&as, sp, root, aid, &asub)) {
+        uint32_t vr = aid[0], va = aid[1], vb = aid[2];
+        if (asub) { vr = aid[1]; va = aid[0]; }
+        const DvsWideSplit *sv[3] = { _wide_split_of(ctx, vr), _wide_split_of(ctx, va),
+                                      _wide_split_of(ctx, vb) };
+        uint32_t W = sv[0]->width, carry = EXPR_NULL;
+        for (uint32_t o = 0; o < W; o += 32) {
+            uint32_t cw = W - o < 32 ? W - o : 32, ch[3];
+            for (int j = 0; j < 3; j++) {
+                uint32_t limb = o / 64 ? sv[j]->first + o / 64 - 1 : sv[j]->var;
+                ch[j] = _slice_var(ctx, limb, o % 64 + cw - 1, o % 64, EXPR_NULL);
+                if (ch[j] == EXPR_NULL) return 0;
+            }
+            uint32_t s = _new_bits_var(ctx, 34);
+            if (s == EXPR_NULL) return 0;
+            if (carry == EXPR_NULL) {
+                if (prop_add_bvadd_64(ctx, s, ch[1], ch[2], 34, 0) == EXPR_NULL) return 0;
+            } else {
+                uint32_t t = _new_bits_var(ctx, 34);
+                if (t == EXPR_NULL
+                        || prop_add_bvadd_64(ctx, t, ch[1], ch[2], 34, 0) == EXPR_NULL
+                        || prop_add_bvadd_64(ctx, s, t, carry, 34, 0) == EXPR_NULL)
+                    return 0;
+            }
+            _slice_var(ctx, s, cw - 1, 0, ch[0]);
+            if (o + 32 < W) {
+                carry = _slice_var(ctx, s, cw, cw, EXPR_NULL);
+                if (carry == EXPR_NULL) return 0;
+            }
+        }
+        return 1;
+    }
+    /* v OP const, v split (item B3): a guard over the limbs. */
+    uint64_t kv[DVS_SPLIT_K_MAX];
+    dvs_binop_t sop;
+    DvsCatScan ks = { .ctx = ctx };
+    uint32_t y;
+    if (_split_cmp_match(&ks, sp, root, &v, &y, &sop, kv)) {
+        const DvsWideSplit *ys = y == UINT32_MAX ? NULL : _wide_split_of(ctx, y);
+        if (y != UINT32_MAX && !ys) return 0;
+        uint32_t g = _split_cmp_guard(ctx, _wide_split_of(ctx, v), ys, sop, kv);
+        if (g == EXPR_NULL) return 0;
+        if (ctx_tighten_lb64(ctx, g, 1) == PROP_CONFLICT) return -1;
+        /* The guard alone gives the limbs no bounds: bound them
+         * directly (_split_bound_limbs; against a split y, the top limb
+         * only, or every limb for ==). */
+        const DvsWideSplit *s = _wide_split_of(ctx, v);
+        if (!ys || _split_fixed_value(ctx, ys, kv))
+            return _split_bound_limbs(ctx, s, sop, kv) < 0 ? -1 : 1;
+        int lo_side = sop == DVS_BIN_GT || sop == DVS_BIN_GTE;
+        int eq = sop == DVS_BIN_EQ;
+        for (uint32_t i = s->n_limbs; i-- > 0 && sop != DVS_BIN_NEQ; ) {
+            uint32_t l = i ? s->first + i - 1 : s->var;
+            /* Top limb (or every limb for ==) against y's. */
+            uint32_t yl = i ? ys->first + i - 1 : ys->var;
+            dvs_binop_t o = eq ? DVS_BIN_EQ : lo_side ? DVS_BIN_GTE : DVS_BIN_LTE;
+            uint32_t gl = _reify_cmp_var_var(ctx, o, l, yl);
+            if (gl == EXPR_NULL) return 0;
+            if (ctx_tighten_lb64(ctx, gl, 1) == PROP_CONFLICT) return -1;
+            if (!eq) break;
+        }
+        return 1;
+    }
+    return CMP_SPLIT_NONE;
+}
+
 static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t root) {
     if (root == EXPR_NULL) return 1; /* vacuously handled */
     /* Nesting deeper than the stack can hold: decline, so the constraint is
@@ -4209,167 +4415,10 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
 
     ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, root);
 
-    /* ---- v == concat(...), v a split wide variable (item B2): each
-     * leaf, cut at the limb edges of v and of the leaf, is a select of a
-     * limb of v ---- */
+    /* ---- split wide variables (items B2, B3, E5.2) ---- */
     if (k == EXPR_BINARY && ctx->n_wide_split) {
-        uint32_t leaf[DVS_SPLIT_CAT_MAX], off[DVS_SPLIT_CAT_MAX], v;
-        uint32_t lkw[DVS_SPLIT_CAT_MAX];
-        uint64_t lkv[DVS_SPLIT_CAT_MAX];
-        DvsCatScan cs = { .ctx = ctx, .leaf = leaf, .off = off, .kv = lkv, .kw = lkw };
-        uint32_t nl = _split_cat_match(&cs, sp, root, &v);
-        if (nl) {
-            const DvsWideSplit *s = _wide_split_of(ctx, v);
-            for (uint32_t i = 0; i < nl; i++) {
-                if (leaf[i] == UINT32_MAX) {
-                    /* Constant leaf: each piece of v is a one-value aux. */
-                    for (uint32_t b = 0; b < lkw[i]; ) {
-                        uint32_t vb = off[i] + b, vlo = vb % 64;
-                        uint32_t seg = 32 - vlo % 32;
-                        if (lkw[i] - b < seg) seg = lkw[i] - b;
-                        uint32_t vl = vb / 64 ? s->first + vb / 64 - 1 : s->var;
-                        /* A zero-extended constant leaf is wider than 64
-                         * bits: zeros above bit 63. */
-                        uint64_t val = b >= 64 ? 0
-                                     : (lkv[i] >> b) & (((uint64_t)1 << seg) - 1);
-                        if (!dvs_ctx_room(ctx, 1)) return 0;
-                        uint32_t kid = ctx->n_vars;
-                        if (_init_aux_tiered(ctx, &ctx->vars[kid], seg, VAR_AUX,
-                                             (int64_t)val, (int64_t)val) != 0) return 0;
-                        ctx->n_vars = kid + 1;
-                        if (ctx->watcher_heads) ctx->watcher_heads[kid] = EXPR_NULL;
-                        _slice_var(ctx, vl, vlo + seg - 1, vlo, kid);
-                        b += seg;
-                    }
-                    /* Item E1: fix each limb the leaf covers whole, so a
-                     * compare against v (the frontend's wide constant is
-                     * such a v) sees its value at compile time. */
-                    for (uint32_t li = 0; li < s->n_limbs; li++) {
-                        uint32_t vl = li ? s->first + li - 1 : s->var;
-                        uint32_t lb = 64 * li, lw = ctx->vars[vl].width;
-                        if (lb < off[i] || lb + lw > off[i] + lkw[i] || (lb - off[i]) % 64)
-                            continue;
-                        uint32_t b = lb - off[i];
-                        uint64_t val = b >= 64 ? 0 : lkv[i] >> b;
-                        if (lw < 64) val &= ((uint64_t)1 << lw) - 1;
-                        if (ctx_tighten_lb64(ctx, vl, (int64_t)val) == PROP_CONFLICT
-                                || ctx_tighten_ub64(ctx, vl, (int64_t)val) == PROP_CONFLICT)
-                            return -1;
-                    }
-                    continue;
-                }
-                const DvsWideSplit *ls = _wide_split_of(ctx, leaf[i]);
-                uint32_t lid = ls ? leaf[i] : _resolve(ctx, leaf[i]);
-                uint32_t w = ls ? ls->width : ctx->vars[lid].width;
-                for (uint32_t b = 0; b < w; ) {
-                    uint32_t vb = off[i] + b, vli = vb / 64, vlo = vb % 64;
-                    uint32_t lli = ls ? b / 64 : 0, llo = b - 64 * lli;
-                    uint32_t lv = lli ? ls->first + lli - 1 : lid;
-                    /* At most 32 bits: a 64-bit slice reads its value as
-                     * int64 (prop_add_bit_slice_64 caps r at INT64_MAX). */
-                    uint32_t seg = 32 - vlo % 32;
-                    if (32 - llo % 32 < seg) seg = 32 - llo % 32;
-                    if (w - b < seg) seg = w - b;
-                    uint32_t vl = vli ? s->first + vli - 1 : s->var;
-                    if (llo == 0 && ctx->vars[lv].width == seg
-                            && !(ctx->vars[lv].flags & VAR_SIGNED)) {
-                        _slice_var(ctx, vl, vlo + seg - 1, vlo, lv);
-                    } else {
-                        uint32_t m = _slice_var(ctx, lv, llo + seg - 1, llo, EXPR_NULL);
-                        if (m != EXPR_NULL) _slice_var(ctx, vl, vlo + seg - 1, vlo, m);
-                    }
-                    b += seg;
-                }
-            }
-            return 1;
-        }
-        /* t == a & m or t == ~a, all split (item B3): per limb. */
-        uint32_t aid[3];
-        DvsCatScan as = { .ctx = ctx };
-        if (_split_and_match(&as, sp, root, aid)) {
-            const DvsWideSplit *st = _wide_split_of(ctx, aid[0]);
-            const DvsWideSplit *sa = _wide_split_of(ctx, aid[1]);
-            const DvsWideSplit *sm = aid[2] == UINT32_MAX ? NULL : _wide_split_of(ctx, aid[2]);
-            for (uint32_t i = 0; i < st->n_limbs; i++) {
-                uint32_t tl = i ? st->first + i - 1 : st->var;
-                uint32_t al = i ? sa->first + i - 1 : sa->var;
-                if (!sm) {
-                    if (prop_add_bounds_bnot_64(ctx, tl, al, 0) == EXPR_NULL) return 0;
-                    continue;
-                }
-                uint32_t ml = i ? sm->first + i - 1 : sm->var;
-                if (prop_add_bounds_band_64(ctx, tl, al, ml, 0) == EXPR_NULL) return 0;
-            }
-            return 1;
-        }
-        /* r == a +/- b, all split, > 128 bits (item E5.2): ripple carry over
-         * 32-bit chunks. r = a - b is a = r + b. Each chunk sum s is a
-         * 34-bit aux: s = a_j + b_j (+ carry_in); r_j = s[cw-1:0], the next
-         * carry_in = s[cw]. The carry out of the top chunk is dropped. */
-        int asub = 0;
-        if (_split_add_match(&as, sp, root, aid, &asub)) {
-            uint32_t vr = aid[0], va = aid[1], vb = aid[2];
-            if (asub) { vr = aid[1]; va = aid[0]; }
-            const DvsWideSplit *sv[3] = { _wide_split_of(ctx, vr), _wide_split_of(ctx, va),
-                                          _wide_split_of(ctx, vb) };
-            uint32_t W = sv[0]->width, carry = EXPR_NULL;
-            for (uint32_t o = 0; o < W; o += 32) {
-                uint32_t cw = W - o < 32 ? W - o : 32, ch[3];
-                for (int j = 0; j < 3; j++) {
-                    uint32_t limb = o / 64 ? sv[j]->first + o / 64 - 1 : sv[j]->var;
-                    ch[j] = _slice_var(ctx, limb, o % 64 + cw - 1, o % 64, EXPR_NULL);
-                    if (ch[j] == EXPR_NULL) return 0;
-                }
-                uint32_t s = _new_bits_var(ctx, 34);
-                if (s == EXPR_NULL) return 0;
-                if (carry == EXPR_NULL) {
-                    if (prop_add_bvadd_64(ctx, s, ch[1], ch[2], 34, 0) == EXPR_NULL) return 0;
-                } else {
-                    uint32_t t = _new_bits_var(ctx, 34);
-                    if (t == EXPR_NULL
-                            || prop_add_bvadd_64(ctx, t, ch[1], ch[2], 34, 0) == EXPR_NULL
-                            || prop_add_bvadd_64(ctx, s, t, carry, 34, 0) == EXPR_NULL)
-                        return 0;
-                }
-                _slice_var(ctx, s, cw - 1, 0, ch[0]);
-                if (o + 32 < W) {
-                    carry = _slice_var(ctx, s, cw, cw, EXPR_NULL);
-                    if (carry == EXPR_NULL) return 0;
-                }
-            }
-            return 1;
-        }
-        /* v OP const, v split (item B3): a guard over the limbs. */
-        uint64_t kv[DVS_SPLIT_K_MAX];
-        dvs_binop_t sop;
-        DvsCatScan ks = { .ctx = ctx };
-        uint32_t y;
-        if (_split_cmp_match(&ks, sp, root, &v, &y, &sop, kv)) {
-            const DvsWideSplit *ys = y == UINT32_MAX ? NULL : _wide_split_of(ctx, y);
-            if (y != UINT32_MAX && !ys) return 0;
-            uint32_t g = _split_cmp_guard(ctx, _wide_split_of(ctx, v), ys, sop, kv);
-            if (g == EXPR_NULL) return 0;
-            if (ctx_tighten_lb64(ctx, g, 1) == PROP_CONFLICT) return -1;
-            /* The guard alone gives the limbs no bounds: bound them
-             * directly (_split_bound_limbs; against a split y, the top limb
-             * only, or every limb for ==). */
-            const DvsWideSplit *s = _wide_split_of(ctx, v);
-            if (!ys || _split_fixed_value(ctx, ys, kv))
-                return _split_bound_limbs(ctx, s, sop, kv) < 0 ? -1 : 1;
-            int lo_side = sop == DVS_BIN_GT || sop == DVS_BIN_GTE;
-            int eq = sop == DVS_BIN_EQ;
-            for (uint32_t i = s->n_limbs; i-- > 0 && sop != DVS_BIN_NEQ; ) {
-                uint32_t l = i ? s->first + i - 1 : s->var;
-                /* Top limb (or every limb for ==) against y's. */
-                uint32_t yl = i ? ys->first + i - 1 : ys->var;
-                dvs_binop_t o = eq ? DVS_BIN_EQ : lo_side ? DVS_BIN_GTE : DVS_BIN_LTE;
-                uint32_t gl = _reify_cmp_var_var(ctx, o, l, yl);
-                if (gl == EXPR_NULL) return 0;
-                if (ctx_tighten_lb64(ctx, gl, 1) == PROP_CONFLICT) return -1;
-                if (!eq) break;
-            }
-            return 1;
-        }
+        int rc = _compile_split_root(ctx, sp, root);
+        if (rc != CMP_SPLIT_NONE) return rc;
     }
 
     /* A tier-2 variable against a constant: its wide bounds (item 4.4).
