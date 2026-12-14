@@ -553,6 +553,28 @@ stale TODOs and obsolete knobs from milestones 1-3 as they are touched.
   wide+narrow mixes, sat and unsat. Run through wide_corpus_bench (bitblast /
   cdcl-first / wide-off arms), measure in-process solve time where start-up
   hides the signal, and revisit the budget and routing with the data.
+  - Part 1 (54a946a): `tests/perf/gen_wide_scaled.py --seed S --out DIR
+    [--check z3]` writes 105 files: uniq, sorted, chain, slices, mix, many;
+    sizes 4..256, widths 96/128/256, sat+unsat (uniq unsat only N <= 8:
+    z3 times out on pigeonhole 16). Seeds 1 and 2: z3 agrees on all 105.
+    `wide_corpus_bench.py run --dir DIR` runs a generated set.
+  - Bug found and fixed: a > 128-bit split var reached the C1 offset check
+    (`_wo_var`), whose offsets are 128-bit; at > 192 bits this overran the
+    stack and answered unsat on sat problems (`(bvand m 7) = 0` at 256
+    bits). Regression file wide_corpus/s18_mask_256_sat.smt2. ASan CDCL
+    run over both seeds and the corpus: no other error or wrong answer.
+  - Seed 1, 3 reps, cdcl-first / wide-off geomean per group (files with
+    all arms decided): sorted 0.16, uniq 0.26, chain 0.30, mix 0.71,
+    many 0.89, slices 1.04; by width w96 0.40, w128 0.34, w256 0.70.
+    Totals 46.5 s vs 48.3 s (mix n=64, ~25 s, equal on all arms; mix
+    n064 w256 unsat times out at 15 s on all arms).
+  - Loss: 256-bit vars, 32 or more of them. many n=64/256 w256 1.9-3.1x
+    (0.15 -> 0.48 s), sorted n=32/128 w256 1.17/1.33x. Not the 2 ms search
+    budget: CDCL compiles 256 x 256-bit vars into ~30k split vars and gives
+    up after 13 conflicts. 256-bit wins stop at 16 vars (4096 bits of
+    > 128-bit vars); 128-bit problems still win at 128 vars (0.02x).
+    Next: route problems with more than ~4096 bits of > 128-bit vars to
+    the bit-blaster, and sweep the budget (DV_QFBV_CDCL_WORK) on the set.
 - [x] D2 Track down the ab_compare fixtures overhead seen in C4 (B/A
   1.013-1.025 vs base; milestone 2 ended at 0.999). Result: not extra work;
   code placement plus run-order bias. Measured at c558667 (no code change):
