@@ -575,6 +575,17 @@ stale TODOs and obsolete knobs from milestones 1-3 as they are touched.
     > 128-bit vars); 128-bit problems still win at 128 vars (0.02x).
     Next: route problems with more than ~4096 bits of > 128-bit vars to
     the bit-blaster, and sweep the budget (DV_QFBV_CDCL_WORK) on the set.
+  - Part 3 (D1.2): a width-only problem whose *declared* vars wider than
+    128 bits total more than 4096 bits (`SMT2_WIDE_SPLIT_BITS`, override
+    `DV_WIDE_SPLIT_BITS`; counted in the declare-const path only, since
+    aux vars made while lowering e.g. `bvult` of wide vars overcounted and
+    pushed sorted_n008_w256 over) skips CDCL-first. `DV_WIDE_CDCL=1` still
+    forces CDCL. Seed 1, 256-bit files: default/min(wide-off, cdcl-first)
+    geomean 1.02 (many_n064/n256 now 39-184 ms vs 80-511 on CDCL; the
+    CDCL wins sorted_n008, uniq_n004/n008, many_n016 kept). Whole set:
+    default/min 1.03 (the >1.2 files are 96/128-bit, few-ms, same route as
+    cdcl-first, i.e. noise); default/wide-off 0.40. Data
+    $L/d12-ws1.json, $L/d12-w256-summary.txt. Corpus 101 pass / 15 xfail.
 - [x] D2 Track down the ab_compare fixtures overhead seen in C4 (B/A
   1.013-1.025 vs base; milestone 2 ended at 0.999). Result: not extra work;
   code placement plus run-order bias. Measured at c558667 (no code change):

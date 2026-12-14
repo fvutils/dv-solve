@@ -509,6 +509,10 @@ typedef struct {
      * wide-const): CDCL would be unsound here. DV_WIDE_CDCL=1 lets a problem
      * flagged only for width try CDCL first; this keeps the others on bitblast. */
     int                  nb_hard;
+    /* Total width of declared vars wider than 128 bits. CDCL splits each
+     * into narrow pieces; past SMT2_WIDE_SPLIT_BITS that compile costs more
+     * than the bit-blaster's whole solve (D1), so CDCL-first is skipped. */
+    uint64_t             wide_split_bits;
 
     /* Logic set via (set-logic ...). Used by engine auto-routing in
      * _cmd_check_sat: QF_UFBV / QF_ABV / QF_AUFBV default to the

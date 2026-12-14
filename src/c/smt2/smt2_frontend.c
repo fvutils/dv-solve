@@ -3853,6 +3853,10 @@ static int _cmd_declare_const(Smt2Frontend *fe, const Sexpr *cmd) {
         return -1;
     }
     fe->vars[slot].is_bool = (uint8_t)_is_bool_sort(fe, sort_s);
+    /* Declared vars only: aux/read vars made while lowering (e.g. bvult
+     * between wide vars) would overcount and push small problems that CDCL
+     * wins past SMT2_WIDE_SPLIT_BITS. */
+    if (width > 128) fe->wide_split_bits += width;
     _builder_touched(fe);
     return 0;
 }
@@ -6014,10 +6018,27 @@ static int _check_sat_cube(Smt2Frontend *fe) {
     return rc == DVS_BB_ERROR ? -1 : 0;
 }
 
-/* DV_WIDE_CDCL=0 turns off CDCL-first for width-only bitblast problems. */
+/* DV_WIDE_CDCL=0 turns off CDCL-first for width-only bitblast problems.
+ * DV_WIDE_CDCL=1 forces it on, even past SMT2_WIDE_SPLIT_BITS. */
 static int _wide_cdcl_off(void) {
     const char *e = getenv("DV_WIDE_CDCL");
     return e && strcmp(e, "0") == 0;
+}
+static int _wide_cdcl_forced(void) {
+    const char *e = getenv("DV_WIDE_CDCL");
+    return e && strcmp(e, "1") == 0;
+}
+
+/* D1 (scaled bench, seed 1): 256-bit problems win on CDCL-first up to 16
+ * vars (4096 bits of > 128-bit vars) and lose 1.2-3x from 32 vars on, all
+ * of it in splitting them for CDCL. Above this many bits of > 128-bit vars
+ * a width-only problem goes straight to the bit-blaster. */
+#define SMT2_WIDE_SPLIT_BITS 4096u
+static int _wide_split_too_big(const Smt2Frontend *fe) {
+    if (_wide_cdcl_forced()) return 0;
+    const char *e = getenv("DV_WIDE_SPLIT_BITS");
+    uint64_t lim = e ? strtoull(e, NULL, 10) : SMT2_WIDE_SPLIT_BITS;
+    return fe->wide_split_bits > lim;
 }
 
 /* Pick the solve engine for the current problem.
@@ -6051,7 +6072,8 @@ static int _engine_is_bitblast(Smt2Frontend *fe) {
      * refused compile escalates to bitblast (_check_sat_cdcl), so the user
      * still gets sat/unsat, never unknown. DV_WIDE_CDCL=0 restores the old
      * straight-to-bitblast route. */
-    if (fe->needs_bitblast && (fe->nb_hard || _wide_cdcl_off())) return 1;
+    if (fe->needs_bitblast && (fe->nb_hard || _wide_cdcl_off() || _wide_split_too_big(fe)))
+        return 1;
     if (fe->shape_bb) return 1;   /* this check-sat's shape belongs to bitblast */
     if (fe->qfbv_bb) return 1;    /* one-shot QF_BV routed by its operator mix */
     const char *e = getenv("DV_ENGINE");
