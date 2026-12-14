@@ -3162,6 +3162,21 @@ static uint32_t _split_kvar(dvs_ctx_t *ctx, uint32_t limb, uint64_t kv) {
     return id;
 }
 
+/* Item E2: 1 when limb l is fixed at compile time to the same value as
+ * limb y (or, y == UINT32_MAX, as the constant kv). Such a limb is equal on
+ * both sides: it adds true to an ==, false to a !=, and leaves an order
+ * compare to the limbs below, so _split_cmp_guard builds no guard for it.
+ * The bounds come from top-level compares (_split_bound_fixpoint, run before
+ * the constraint walk too), so they hold for the whole solve. */
+static int _split_limb_same(const dvs_ctx_t *ctx, uint32_t l, uint32_t y, uint64_t kv) {
+    const Variable *lv = &ctx->vars[l];
+    uint64_t lo = (uint64_t)var_lo64(ctx, lv);
+    if (lo != (uint64_t)var_hi64(ctx, lv)) return 0;
+    if (y == UINT32_MAX) return lo == kv;
+    const Variable *yv = &ctx->vars[y];
+    return (uint64_t)var_lo64(ctx, yv) == lo && (uint64_t)var_hi64(ctx, yv) == lo;
+}
+
 /* Guard g <-> (v OP K) over the limbs of split v: == is all limbs equal,
  * != any limb differs, an order compare is lexicographic from the top
  * limb. EXPR_NULL when out of room. */
@@ -3172,6 +3187,8 @@ static uint32_t _split_cmp_guard(dvs_ctx_t *ctx, const DvsWideSplit *s,
     uint32_t acc = EXPR_NULL;
     for (uint32_t i = 0; i < s->n_limbs; i++) {
         uint32_t l = i ? s->first + i - 1 : s->var;
+        if (i && _split_limb_same(ctx, l, ys ? ys->first + i - 1 : UINT32_MAX, k ? k[i] : 0))
+            continue;   /* item E2: equal fixed limbs leave acc as it is */
         uint32_t kv = ys ? (i ? ys->first + i - 1 : ys->var) : _split_kvar(ctx, l, k[i]);
         if (kv == EXPR_NULL) return EXPR_NULL;
         uint32_t g;
@@ -3284,6 +3301,31 @@ static int _split_bound_fixpoint(dvs_ctx_t *ctx, dvs_problem_t *sp) {
     }
     free(stk);
     return rc;
+}
+
+/* Item E2: 1 when the top-level constraint `root` (through `and`) holds a
+ * compare of two split vars, the right one with limbs not all fixed. The
+ * compile walk defers such constraints until after _split_bound_fixpoint.
+ * The answer must not change between the walk's two passes for constraints
+ * compiled in pass 0, so only declared split vars count (their limbs are
+ * fixed by bounds, never by compiling the deferred constraint itself). */
+static int _split_defer(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t r, int depth) {
+    const ExprKind *ck = (const ExprKind *)dvs_pool_ptr(&sp->pool, r);
+    if (!ck) return 0;
+    if (*ck == EXPR_BINARY && ((const ExprBinary *)ck)->op == DVS_BIN_AND) {
+        if (depth > 4096) return 0;
+        return _split_defer(ctx, sp, ((const ExprBinary *)ck)->lhs, depth + 1)
+            || _split_defer(ctx, sp, ((const ExprBinary *)ck)->rhs, depth + 1);
+    }
+    uint64_t kv[DVS_SPLIT_K_MAX];
+    dvs_binop_t sop;
+    DvsCatScan ks = { .ctx = ctx };
+    uint32_t v, y;
+    if (!_split_cmp_match(&ks, sp, r, &v, &y, &sop, kv) || y == UINT32_MAX
+            || y >= ctx->n_decl_vars || ctx->vars[y].flags & VAR_AUX)
+        return 0;
+    const DvsWideSplit *ys = _wide_split_of(ctx, y);
+    return ys && !_split_fixed_value(ctx, ys, kv);
 }
 
 /* Item D3: `v OP K` / `v OP y` (_split_cmp_match, v split) inside a
@@ -6734,24 +6776,54 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
     ctx->p2_on = 1;
     _pow2_facts(ctx, sp);
 
-    /* ---- Walk ConstraintSpec list → create propagators ---- */
+    /* ---- Walk ConstraintSpec list → create propagators ---- *
+     * Item E2: with split vars, a constraint comparing two split vars whose
+     * limbs are not all fixed (`distinct`, `a != b`) waits for pass 1, after
+     * _split_bound_fixpoint has fixed the limbs the bounds fix: its guards
+     * then skip equal fixed limbs (_split_limb_same). */
     int n_uncompiled = 0;
-    dvs_expr_t cref = sp->constraints_head;
-    while (cref != EXPR_NULL) {
-        ConstraintSpec *cs = (ConstraintSpec *)dvs_pool_ptr(&sp->pool, cref);
-        uint32_t props_before_c = ctx->n_props;
-        int r = _compile_constraint(ctx, sp, cs->root);
-        if (r < 0) return -2;  /* -2 = UNSAT detected at compile time */
-        if (r == 0) { n_uncompiled++; _log_uncompiled(ctx, sp, cs->root); }
-        /* Tag all newly created propagators with this constraint's ID */
-        if (cs->constraint_id && ctx->prop_constraint_id) {
-            for (uint32_t pi = props_before_c;
-                 pi < ctx->n_props && pi < ctx->n_prop_refs_capacity; pi++) {
-                ctx->prop_constraint_id[pi] = cs->constraint_id;
+    uint32_t n_defer = 0, defer_cap = 0;
+    dvs_expr_t *defer = NULL;
+    for (int wpass = 0; wpass < 2; wpass++) {
+        if (wpass == 1) {
+            if (!n_defer) break;
+            if (_split_bound_fixpoint(ctx, sp) < 0) { free(defer); return -2; }
+        }
+        dvs_expr_t cref = wpass ? EXPR_NULL : sp->constraints_head;
+        uint32_t di = 0;
+        for (;;) {
+            if (wpass) {
+                if (di == n_defer) break;
+                cref = defer[di++];
+            } else if (cref == EXPR_NULL) {
+                break;
+            }
+            ConstraintSpec *cs = (ConstraintSpec *)dvs_pool_ptr(&sp->pool, cref);
+            dvs_expr_t cur = cref;
+            cref = cs->next;
+            if (!wpass && ctx->n_wide_split && _split_defer(ctx, sp, cs->root, 0)) {
+                if (n_defer == defer_cap) {
+                    uint32_t nc = defer_cap ? 2 * defer_cap : 16;
+                    dvs_expr_t *nd = (dvs_expr_t *)realloc(defer, nc * sizeof *nd);
+                    if (nd) { defer = nd; defer_cap = nc; }
+                }
+                if (n_defer < defer_cap) { defer[n_defer++] = cur; continue; }
+                /* out of memory: compile it now (guards over every limb) */
+            }
+            uint32_t props_before_c = ctx->n_props;
+            int r = _compile_constraint(ctx, sp, cs->root);
+            if (r < 0) { free(defer); return -2; }  /* -2 = UNSAT at compile time */
+            if (r == 0) { n_uncompiled++; _log_uncompiled(ctx, sp, cs->root); }
+            /* Tag all newly created propagators with this constraint's ID */
+            if (cs->constraint_id && ctx->prop_constraint_id) {
+                for (uint32_t pi = props_before_c;
+                     pi < ctx->n_props && pi < ctx->n_prop_refs_capacity; pi++) {
+                    ctx->prop_constraint_id[pi] = cs->constraint_id;
+                }
             }
         }
-        cref = cs->next;
     }
+    free(defer);
     if (ctx->n_wide_split && _split_bound_fixpoint(ctx, sp) < 0) return -2;
 
     if (_pow2_rewrite_on() && !getenv("DV_NO_SLICE_MOD"))

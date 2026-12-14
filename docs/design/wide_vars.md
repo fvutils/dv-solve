@@ -721,9 +721,24 @@ build + callgrind):
   0.25 / 0.17 s); mix_n{004,016,064}_w256_sat went from unknown at 10 s to
   sat in <=0.13 s. ws1 results agree with z3 (chain_*_w256 stay unknown on
   pure CDCL as before); smt2 output identical on all 843 tree files.
-- [ ] E2 Revive B1 range narrowing, judged on speed this time: a wide var with
+- [x] E2 Revive B1 range narrowing, judged on speed this time: a wide var with
   a fixed high part plus a narrow low range (x in [BASE:BASE+N]) compiles to a
   narrow var + constant high part.
+  Found first: gprof of uniq_n032_w256_sat (pure CDCL, 0.54 s; bit-blaster
+  1.06 s) showed conflict analysis (~64%, reported as `vsids_decay` because
+  gprof drops `_analyze.constprop.0`) and the decision scan (~19%). w256 and
+  w128 run the same search (4069 conflicts); w256 paid ~2.7x per conflict
+  for the guard aux vars of `distinct` over every limb. A split var already
+  is a 64-bit low limb plus upper limbs, and E1 fixes the upper limbs from
+  the bounds; what was missing is that `distinct` was compiled before the
+  bounds, so its guards covered fixed limbs. Now the compile walk defers
+  top-level constraints comparing two declared split vars (`_split_defer`)
+  until after `_split_bound_fixpoint`, and `_split_cmp_guard` builds no
+  guard for an upper limb fixed to the same value on both sides
+  (`_split_limb_same`). Outputs identical (843 tree files, all 105 ws1
+  files vs 759ca46). Pure CDCL: uniq_n032_w256_sat 0.54 -> 0.23 s,
+  uniq_n032_w128_sat 0.28 -> 0.17 s, many_n256_w256_sat 0.33 -> 0.04 s;
+  ws1 total 3.27 -> 1.45 s.
 - [ ] E3 VSIDS decision heap: keep an activity-ordered heap after conflicts
   instead of the linear scan. Helps all large problems, narrow included; seeded
   values must stay identical where the order rules say so, else document and
