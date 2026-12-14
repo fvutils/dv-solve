@@ -12,8 +12,6 @@ fuzz_w274_sat
 fuzz_w283_unsat
 fuzz_w287_sat
 fuzz_w298_sat
-s03_knob_fixed_sat
-s03_knob_fixed_unsat
 s14_no_wrap_sat
 s14_no_wrap_unsat
 s14_wrap_sat

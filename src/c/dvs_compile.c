@@ -618,6 +618,8 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
 static int _compile_neg_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t root);
 static uint32_t _bool_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref);
 static uint32_t _invert_guard(dvs_ctx_t *ctx, uint32_t g);
+static int _split_cmp_bool(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
+                           uint32_t *g);
 
 /* ------------------------------------------------------------------ */
 /* Union-Find for variable aliasing                                    */
@@ -2381,6 +2383,9 @@ static void _note_root_eq_set(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t r, u
 static uint32_t _bool_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref) {
     if (ref == EXPR_NULL || dvs_stack_low(&ctx->stack_guard)) return EXPR_NULL;
     ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, ref);
+    uint32_t sg;
+    if (k == EXPR_BINARY && ctx->n_wide_split && _split_cmp_bool(ctx, sp, ref, &sg))
+        return sg;
 
     if (k == EXPR_VAR) {
         ExprVar *ev = (ExprVar *)dvs_pool_ptr(&sp->pool, ref);
@@ -3117,6 +3122,22 @@ static uint32_t _split_cmp_guard(dvs_ctx_t *ctx, const DvsWideSplit *s,
     return acc;
 }
 
+/* Item D3: `v OP K` / `v OP y` (_split_cmp_match, v split) inside a
+ * boolean expression (`c => v == K`): its guard over the limbs. 1 with
+ * *g set (EXPR_NULL: out of room), 0 when `ref` is not such a compare. */
+static int _split_cmp_bool(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
+                           uint32_t *g) {
+    uint64_t kv[DVS_SPLIT_K_MAX];
+    dvs_binop_t sop;
+    DvsCatScan ks = { .ctx = ctx };
+    uint32_t v, y;
+    if (!_split_cmp_match(&ks, sp, ref, &v, &y, &sop, kv)) return 0;
+    const DvsWideSplit *ys = y == UINT32_MAX ? NULL : _wide_split_of(ctx, y);
+    *g = (y != UINT32_MAX && !ys) ? EXPR_NULL
+       : _split_cmp_guard(ctx, _wide_split_of(ctx, v), ys, sop, kv);
+    return 1;
+}
+
 /* r == a[hi:lo], at 64 bits when either needs it. Returns the
  * propagator's id, or EXPR_NULL. */
 static uint32_t _add_slice(dvs_ctx_t *ctx, uint32_t r, uint32_t a,
@@ -3808,13 +3829,18 @@ static int _flatten_or_reify(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
     if (max_clauses < 1) return -1;
     OrClause leaf;
     int truth_known = 0, truth = 0;
-    int rc = _classify_or_leaf(sp, ref, &leaf, &truth_known, &truth, 0);
+    /* A split variable's id is its low limb: compare the whole of it
+     * through its limb guard (_bool_to_var), never as a narrow leaf. */
+    uint32_t sg;
+    int split = ctx->n_wide_split && k == EXPR_BINARY && _split_cmp_bool(ctx, sp, ref, &sg);
+    if (split && sg == EXPR_NULL) return -1;
+    int rc = split ? 0 : _classify_or_leaf(sp, ref, &leaf, &truth_known, &truth, 0);
     if (truth_known) {
         if (truth) *any_true = 1;
         return 0;
     }
     if (rc != 1) {
-        uint32_t g = _bool_to_var(ctx, sp, ref);
+        uint32_t g = split ? sg : _bool_to_var(ctx, sp, ref);
         if (g == EXPR_NULL) return -1;
         leaf.var_id = g;
         leaf.op = DVS_BIN_GTE;
@@ -4252,7 +4278,10 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
         if (e->op == DVS_BIN_OR) {
             OrClause clauses[MAX_OR_CLAUSES];
             int any_true = 0;
-            int n = _flatten_or(sp, root, clauses, MAX_OR_CLAUSES, &any_true, 0);
+            /* With split variables, _flatten_or would take a split
+             * compare for a narrow one over the low limb. */
+            int n = ctx->n_wide_split ? -1
+                  : _flatten_or(sp, root, clauses, MAX_OR_CLAUSES, &any_true, 0);
             if (n < 0) {
                 any_true = 0;
                 n = _flatten_or_reify(ctx, sp, root, clauses, MAX_OR_CLAUSES,
@@ -7179,8 +7208,19 @@ static void _kw_visit(KnownWalk *w, dvs_expr_t r) {
     void *n = dvs_pool_ptr(&sp->pool, r);
     switch (*(const ExprKind *)n) {
     case EXPR_VAR:    _kw_id(w, ((const ExprVar *)n)->var_id); break;
-    case EXPR_BINARY: _kw_push(w, ((const ExprBinary *)n)->lhs);
-                      _kw_push(w, ((const ExprBinary *)n)->rhs); break;
+    case EXPR_BINARY: {
+        /* `v OP K` / `v OP y` over a split (scanning: splittable) v, nested
+         * in a boolean expression: _bool_to_var gives it the limb guard
+         * (item D3). */
+        if (w->wide) {
+            DvsCatScan cs = { .ctx = w->ctx, .wid = w->wide == 3 ? w->wid : NULL,
+                              .cand = w->cand, .n = w->hi };
+            uint32_t sv, sy; dvs_binop_t so; uint64_t sk[DVS_SPLIT_K_MAX];
+            if (_split_cmp_match(&cs, sp, r, &sv, &sy, &so, sk)) break;
+        }
+        _kw_push(w, ((const ExprBinary *)n)->lhs);
+        _kw_push(w, ((const ExprBinary *)n)->rhs); break;
+    }
     case EXPR_UNARY:  _kw_push(w, ((const ExprUnary *)n)->operand); break;
     case EXPR_ITE:    _kw_push(w, ((const ExprITE *)n)->cond);
                       _kw_push(w, ((const ExprITE *)n)->then_e);

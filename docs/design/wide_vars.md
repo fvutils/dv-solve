@@ -625,6 +625,20 @@ stale TODOs and obsolete knobs from milestones 1-3 as they are touched.
   wrap-around unsat, 8 fuzz sat files with long wide add chains. Remove lines
   as files become decided on CDCL; corpus bench default-route time must not
   rise.
+  - Part 1 (S3, s03_knob_fixed_{sat,unsat}): cause was the wide gate
+    accepting a split (>128-bit) variable's `v OP K` / `v OP y` only as a
+    whole constraint; under `=>` (lowered to an OR) it was refused (rc -3).
+    Now _kw_visit accepts the compare nested anywhere, and _bool_to_var
+    compiles it to the existing limb guard (_split_cmp_bool ->
+    _split_cmp_guard). The OR compiler skips _flatten_or when the context
+    has split vars and _flatten_or_reify routes split compares to the guard:
+    _classify_or_leaf would read the var id (= low limb) as a narrow
+    compare, which gave a wrong model (caught by model check). Both files
+    decided; corpus 103 pass / 13 xfail; 200 random nested split-compare
+    files (or/and/not/=>/ite, 192-320 bits; $L/d3/gen_nested.py) vs z3: 0
+    mismatches, 58 still unknown. Corpus default arm new/old 0.961 (same
+    host conditions; an earlier run vs d13-corp-105200 read 1.31 from host
+    noise, uniform on 1.3 ms files that never reach the new code).
 - [ ] D4 Narrow problems unchanged vs base 32138b2 after D1/D3 (5.2/C4
   checks: smt2 output identity on all .smt2 files, seeded values,
   ab_compare, sat-core); -DDVS_NO_INT128 paths tested.
