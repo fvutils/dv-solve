@@ -10,7 +10,10 @@ Arms (each a dv-solve-smt2 invocation per file):
             are recorded as such, their time is not a solve time)
   cdcl-first  no flags, DV_WIDE_CDCL=1 (item C2: wide problems try CDCL on the
             one-shot budget, then the bit-blaster; DV_QFBV_CDCL_WORK in the
-            caller's environment sets that budget)
+            caller's environment sets that budget). Since C3b this is the
+            default: no flags, ~2 ms (SMT2_WIDE_CDCL_WORK work units)
+  wide-off  DV_WIDE_CDCL=0: the pre-C3b default (width-only wide problems go
+            straight to the bit-blaster)
 
 Each file/arm: median wall time of --reps runs (a run slower than --slow_s
 is not repeated). The answer is checked against the file name (_sat/_unsat);
@@ -34,6 +37,7 @@ ARMS = {
     "default": ([], {}),
     "cdcl": (["--engine=cdcl"], {"DV_NO_BITBLAST": "1"}),
     "cdcl-first": ([], {"DV_WIDE_CDCL": "1"}),
+    "wide-off": ([], {"DV_WIDE_CDCL": "0"}),
 }
 
 

@@ -6014,6 +6014,12 @@ static int _check_sat_cube(Smt2Frontend *fe) {
     return rc == DVS_BB_ERROR ? -1 : 0;
 }
 
+/* DV_WIDE_CDCL=0 turns off CDCL-first for width-only bitblast problems. */
+static int _wide_cdcl_off(void) {
+    const char *e = getenv("DV_WIDE_CDCL");
+    return e && strcmp(e, "0") == 0;
+}
+
 /* Pick the solve engine for the current problem.
  *
  *   DV_ENGINE=bitblast / bb  → force bitblast
@@ -6029,6 +6035,7 @@ static int _check_sat_cube(Smt2Frontend *fe) {
  * fixture in tier2 / tier3 that times out under CDCL solves in <20ms
  * under bitblast. The auto-route lifts those out of the timeout bucket
  * without users having to set DV_ENGINE manually. */
+
 static int _engine_is_bitblast(Smt2Frontend *fe) {
     /* Audit knob: force CDCL for everything, ignoring needs_bitblast and the
      * logic-based auto-route. Used to verify CDCL is correct on its own (bitblast
@@ -6039,10 +6046,12 @@ static int _engine_is_bitblast(Smt2Frontend *fe) {
     /* A problem that lowered a CDCL-unsound construct (e.g. signed div/rem)
      * MUST bitblast — even under an explicit DV_ENGINE=cdcl, since CDCL would
      * return a wrong model here. This overrides the env, deliberately. */
-    /* DV_WIDE_CDCL=1 (milestone 3, C2): a problem flagged only for its width
-     * tries CDCL first; a stall or refused compile escalates to bitblast below
-     * (_check_sat_cdcl), so the user still gets sat/unsat, never unknown. */
-    if (fe->needs_bitblast && (fe->nb_hard || !getenv("DV_WIDE_CDCL"))) return 1;
+    /* Milestone 3, C2/C3b: a problem flagged only for its width tries CDCL
+     * first (default); a stall past its work budget (SMT2_WIDE_CDCL_WORK) or a
+     * refused compile escalates to bitblast (_check_sat_cdcl), so the user
+     * still gets sat/unsat, never unknown. DV_WIDE_CDCL=0 restores the old
+     * straight-to-bitblast route. */
+    if (fe->needs_bitblast && (fe->nb_hard || _wide_cdcl_off())) return 1;
     if (fe->shape_bb) return 1;   /* this check-sat's shape belongs to bitblast */
     if (fe->qfbv_bb) return 1;    /* one-shot QF_BV routed by its operator mix */
     const char *e = getenv("DV_ENGINE");
@@ -6231,6 +6240,7 @@ static void _shape_record(Smt2Frontend *fe, uint64_t ns) {
 #define SMT2_WORK_PER_MS        52600ull     /* 1 ms on the reference machine */
 #define SMT2_PROBE_WORK         2000000ull   /* Verilator CDCL probe: ~50 ms  */
 #define SMT2_QFBV_CDCL_WORK     1050000ull   /* one-shot QF_BV: ~20 ms        */
+#define SMT2_WIDE_CDCL_WORK     105200ull    /* width-only wide: ~2 ms (C3)   */
 static uint64_t _check_sat_cost_ns(const Smt2Frontend *fe, const Smt2BbWork *b0,
                                    const Smt2BbWork *b1) {
     uint64_t psz = fe->problem ? fe->problem->pool.used : 0;
@@ -6667,6 +6677,7 @@ static int _cmd_check_sat_body(Smt2Frontend *fe, const Sexpr *cmd) {
         const char *ms = getenv("DV_QFBV_CDCL_MS");
         work_budget = ev && *ev ? strtoull(ev, NULL, 10)
                     : ms && *ms ? strtoull(ms, NULL, 10) * SMT2_WORK_PER_MS
+                    : fe->needs_bitblast ? SMT2_WIDE_CDCL_WORK
                     :             SMT2_QFBV_CDCL_WORK;
     }
 

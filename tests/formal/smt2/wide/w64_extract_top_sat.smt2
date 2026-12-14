@@ -1,0 +1,5 @@
+(set-logic QF_BV)
+; a 64-bit select with bit 63 set (CDCL slice propagator capped it at INT64_MAX)
+(declare-const x (_ BitVec 64))
+(assert (= ((_ extract 63 0) x) #x8000000000000001))
+(check-sat)

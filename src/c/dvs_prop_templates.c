@@ -3714,7 +3714,11 @@ static PropResult _fire_bit_slice_64(Propagator *self, dvs_ctx_t *ctx) {
     uint32_t       rid   = ws->var_ids[0];
     uint32_t       aid   = ws->var_ids[1];
     uint32_t width = (uint32_t)(bself->hi_bit - bself->lo_bit + 1);
-    int64_t  max_v = (width < 64) ? (int64_t)((1ULL << width) - 1) : INT64_MAX;
+    /* A 64-bit slice is an unsigned 64-bit value: its top is the all-ones
+     * pattern (as _new_bits_var), not INT64_MAX, which refuted every value
+     * with bit 63 set -- `((_ extract 63 0) x) == #x8000000000000001` was a
+     * wrong unsat (milestone 3, C3b). */
+    int64_t  max_v = (width < 64) ? (int64_t)((1ULL << width) - 1) : (int64_t)UINT64_MAX;
 
     PropResult r;
     if ((r = ctx_tighten_lb64(ctx, rid, 0))     != PROP_OK) return r;

@@ -507,9 +507,26 @@ C. Add/sub fixes and routing
   different engine, so wide smt2 output changes vs base; narrow problems and
   the runtime randomization API are untouched (the knob is read only in
   `_engine_is_bitblast`, smt2_frontend.c). Caveat: corpus problems are tiny
-  (all < 125 ms); larger real problems were not measured. Default left off
-  pending the owner's decision.
+  (all < 125 ms); larger real problems were not measured.
   Logs: $L/c3/ (shapes-*.json, fuzz-*.json, budget-*.json, routes.txt).
+- [x] C3b CDCL-first is the default for width-only wide problems (owner: yes,
+  2 ms; the fallback must be effort-based, not time-based). `_engine_is_bitblast`
+  (smt2_frontend.c) sends a `needs_bitblast` problem without `nb_hard` to CDCL
+  unless `DV_WIDE_CDCL=0`; its budget is `SMT2_WIDE_CDCL_WORK` = 105200 work
+  units (dvs_ctx_work: propagator firings and conflicts, ~2 ms on the reference
+  machine), so the switch to the bit-blaster depends only on the problem, not
+  on load or wall time. `DV_QFBV_CDCL_WORK` still overrides. Bench arm
+  `wide-off` = old default. Corpus (115 files, all decided on every arm):
+  geomean bitblast 2.3 ms, new default 1.6 ms, wide-off 2.2 ms; totals
+  0.47 / 0.24 / 0.45 s.
+  Bug found and fixed on the way: the CDCL 64-bit select propagator
+  (`_fire_bit_slice_64`, dvs_prop_templates.c) capped a 64-bit slice at
+  INT64_MAX, so a select of exactly 64 bits could not take a value with bit
+  63 set: `((_ extract 127 64) x) == #x8000000000000001` was a wrong unsat on
+  CDCL (pre-existing in base; hidden because such problems always went to the
+  bit-blaster). Now capped at the all-ones pattern. Regression files
+  tests/formal/smt2/wide/w64_extract_top_sat, w128_halves_top_sat. After the
+  fix, smt2 output vs base: 843 files, 0 diffs.
 - [ ] C4 Narrow problems unchanged vs base 32138b2 (repeat the 5.2 checks:
   smt2 output identity, seeded values, A/B speed); -DDVS_NO_INT128 path tested.
 
