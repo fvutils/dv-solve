@@ -679,6 +679,51 @@ stale TODOs and obsolete knobs from milestones 1-3 as they are touched.
   - -DDVS_NO_INT128: test_dvs_bv under ASan/UBSan (int128 and portable)
     and test_wide_trail portable path pass.
 
+### Milestone 5 plan: CDCL at least as fast as the bit-blaster on wide problems at scale
+
+Goal: CDCL beats or matches the bit-blaster on wide problems at scale, as it
+does on narrow ones. Today it loses with many >128-bit vars (the reason D1.2
+added the 4096-bit routing cutoff).
+
+Findings that start the milestone (seed-1 gen_wide_scaled set, RelWithDebInfo
+build + callgrind):
+- many_n256_w256_sat: bit-blaster 0.07 s, pure CDCL 0.83 s; 256x128-bit 0.03
+  vs 0.04; 64x256-bit 0.01 vs 0.02. 4x the vars = ~40x the time (quadratic).
+  The problems are trivial (independent vars: mask + range), so the cost is
+  overhead, not search.
+- 49% in `_select_unassigned_scan` (dvs_search.c): once a conflict was
+  analysed, `_mrv_usable` disables the heap and every decision linearly scans
+  all vars for the best VSIDS activity. O(V) per decision; split
+  limbs/slices/aux vars make V large.
+- 33% in `_slice_var` (dvs_compile.c): the slice memo is a flat array scanned
+  linearly (twice per call), and `_link_slices` rescans it and adds pairwise
+  overlap vars: O(S^2) compile.
+- ~62 conflicts and ~7% `_wake_var` from `ctx_tighten_lb64` on a problem with
+  no real search. Likely cause (to confirm in E1): split (>128-bit) vars
+  enforce x >= K / x <= K / masks per limb via limb guards, so there is no
+  whole-word interval and bounds are rediscovered through conflicts.
+
+- [ ] E1 Confirm the conflict cause (trace the conflicts on
+  many_n256_w256_sat), then give >128-bit vars whole-value bounds: keep a wide
+  var native (DvsBv domain, any width) when its constraints are whole-word
+  compares/masks/add-sub; split into limbs only when constraints use
+  slices/concat (or keep a word-level bound view alongside the limbs).
+- [ ] E2 Revive B1 range narrowing, judged on speed this time: a wide var with
+  a fixed high part plus a narrow low range (x in [BASE:BASE+N]) compiles to a
+  narrow var + constant high part.
+- [ ] E3 VSIDS decision heap: keep an activity-ordered heap after conflicts
+  instead of the linear scan. Helps all large problems, narrow included; seeded
+  values must stay identical where the order rules say so, else document and
+  justify. Full narrow A/B.
+- [ ] E4 Index the slice memo by source var; `_link_slices` cost proportional
+  to that source's overlaps only.
+- [ ] E5 Re-run the scaled bench (seeds 1 and 2, plus n up to 1024, widths
+  256/512) and the corpus; remove or raise the D1.2 SMT2_WIDE_SPLIT_BITS /
+  DV_WIDE_SPLIT_BITS cutoff if CDCL no longer loses. Budget only if the data
+  says so.
+- [ ] E6 Narrow problems unchanged vs base 32138b2 (D4 checks). If E3 changes
+  seeds or outputs, stop and report rather than accept.
+
 
 Goal: CDCL handles variables of any width natively, instead of rejecting
 `width > 64` at compile time (`DVS_COMPILE_UNSUPPORTED_WIDTH`) and falling back
