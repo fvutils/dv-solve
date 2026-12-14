@@ -420,8 +420,37 @@ B. What makes wide problems cheap (driven by the corpus)
   for a non-root compare), s14 x3 (wrap-around add/sub, item C1).
 
 C. Add/sub fixes and routing
-- [ ] C1 Compile-time rewrite of linear add/sub chains (offset graph) so the
+- [x] C1 Compile-time rewrite of linear add/sub chains (offset graph) so the
   wrap-around unknowns are decided.
+  Done as a refutation pass, not a rewrite: `_wide_offset_unsat` in
+  `dvs_compile.c`, run right after `_wide_gate` in `_solver_compile_body`
+  (tier-2 and B2 split vars). It only ever proves unsat; it adds no
+  constraints, so the solver sees the same problem when it proves nothing.
+  - Offset classes: top-level conjuncts `r == a +- K`, `r == K + a`,
+    `r == a`, `v == K`, `r == a - a` union vars as rep + offset (mod 2^w);
+    constants form one class. Two offsets for one pair -> unsat. An operand
+    in r's own class (`r == (r+d) + b` -> `b == -d`; `r == (r+d) - b` ->
+    `b == d`; `r == a + (r+d)` -> `a == -d`) fixes the other operand; the
+    front end makes `r` an aux var, so this is by class, not by var id.
+    `r == K - (r+d)` with `K - d` odd -> unsat (2r is even).
+  - Compare arcs per class: `x OP K` and `x OP y` in one class become arcs
+    of the rep's circle (<= 16 pieces); an empty intersection -> unsat.
+  - Order cycles across classes (`_wo_order_unsat`): `x < y`, `x <= y`
+    (per sign) and `x != y` over (class, offset) nodes, <= 64 nodes; a
+    strict or `!=` edge inside a cycle -> unsat (`x < y`, `y <= x`).
+  Result: of the 83 fuzz unsat files the CDCL engine left unknown, 81 are
+  now refuted at compile time (59 in part 1, 22 in part 2); corpus test 100
+  pass / 15 xfail / 0 fail (was 19 / 96 before B3). No sat file is refuted;
+  smt2 output identical to base on all 843 tree files; ctest 55/55. Fuzz
+  times (`wide_corpus_bench.py`, bitblast/default arms) are ~2.5 ms per
+  file, start-up bound; geomean 1.09 vs a fresh base run, within the
+  0.8-1.2 host noise seen in B3.
+  Left: fuzz_w127, fuzz_w283 need a negated relation (`v1 == K1 + v0`,
+  `v0 == K2 - v1` -> `2*v0 == K2 - K1`; a class with sign +-1 would read
+  them). The 8 fuzz sat files and s14 x3 (a 128-bit base plus a
+  zero-extended 16-bit len against a bound: interval reasoning over two
+  vars of different widths, not offsets) need a model, not a refutation,
+  so they go to C2 (bit-blaster retry).
 - [ ] C2 Engine fallback to the bit-blaster when a wide add/sub solve stalls
   (step/conflict budget) instead of returning unknown.
 - [ ] C3 Benchmark CDCL vs bit-blaster on the corpus; recommend whether normal
