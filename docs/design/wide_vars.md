@@ -1,7 +1,8 @@
 # Wide (>64-bit) variables in the CDCL solver — plan and status
 
-Plan and status file for the `widevar` branch. Sections 1–4 are the original
-options survey; section 0 tracks what has been done.
+Plan and status file for the `widevar` branch. Section 0 tracks what has
+been done, milestone by milestone (milestone 6 is the current one); 0a is the
+original goal and value layout; sections 1–4 are the original options survey.
 
 ## 0. Status
 
@@ -739,7 +740,7 @@ build + callgrind):
   files vs 759ca46). Pure CDCL: uniq_n032_w256_sat 0.54 -> 0.23 s,
   uniq_n032_w128_sat 0.28 -> 0.17 s, many_n256_w256_sat 0.33 -> 0.04 s;
   ws1 total 3.27 -> 1.45 s.
-- [ ] E3 VSIDS decision heap: keep an activity-ordered heap after conflicts
+- [x] E3 VSIDS decision heap: keep an activity-ordered heap after conflicts
   instead of the linear scan. Helps all large problems, narrow included; seeded
   values must stay identical where the order rules say so, else document and
   justify. Full narrow A/B.
@@ -771,6 +772,8 @@ build + callgrind):
     rechecked at 15 reps B/A 0.997-1.008 (noise). Pure CDCL
     uniq_n032_w256_sat 131 -> 110 ms (min of 7, interleaved). Heap dropped:
     with the list, the scan no longer dominates.
+  - Closed by E3.1 + E3.2: the heap itself was deliberately not built,
+    since after them the decision scan is no longer the hot spot.
 - [x] E4 Index the slice memo by source var; `_link_slices` cost proportional
   to that source's overlaps only. Done first: gprof of many_n256_w256_sat after
   E1 showed compile, not search: `_slice_var` 62% (linear memo scans, ~12k
@@ -854,6 +857,44 @@ build + callgrind):
 Milestone 5 done: E1-E6 above. Open: slices_* (misaligned cross-limb
 selects) still go to the bit-blaster.
 
+### Milestone 6 plan: close the remaining gaps, merge-ready
+
+Goal: close the remaining wide-var gaps on CDCL and get the branch
+merge-ready with a full A/B against base 32138b2. Starting point (head
+7fc33a0): CDCL matches or beats the bit-blaster on wide problems at scale
+(many/chain/sorted/uniq/mix, n to 1024, widths 256/512); routing cutoff
+SMT2_WIDE_SPLIT_BITS 1048576; wide CDCL-first budget max(105200, 24 x CDCL
+vars); narrow outputs/seeds/timing identical to base. Open: slices_*
+(misaligned cross-limb selects, e.g. rotations) go to the bit-blaster; the
+E5.2 frontend rewrite compiled them but CDCL had no bit-level reasoning
+across misaligned slices (130k conflicts in 10 s; default route 1.66x
+slower), so it was dropped.
+
+- [x] F1 Doc cleanup: E3 ticked (heap dropped on purpose), the original
+  goal/value-layout intro given its own heading (section 0a below).
+- [ ] F2 slices_* on CDCL. Diagnose first (trace conflicts on a small
+  slices_* file). Candidates: split a wide var at the union of its slice cut
+  points (not fixed 64-bit limbs) so each slice/concat is whole chunks and a
+  rotation becomes chunk equalities; or propagate bit-level fixed/equal info
+  across overlapping slices. Route slices_* to CDCL only if no file is >10%
+  slower and the set total is faster; else record findings, keep routing.
+- [ ] F3 Bench mix_* at n 64/128/256, widths 256/512, CDCL vs bit-blaster
+  (30 s cap); recheck uniq_n064+ and sorted_n1024 sat against the E5.3
+  budget (still falling back?). Tune the budget only if the data says so.
+- [ ] F4 Full A/B of HEAD vs base 32138b2 as in item 1 (perf collect
+  calib/sat-core/rand-core, ab_compare, simbench, bench_inproc /
+  bench_vlt_replay); table beside the milestone-1 baseline. Gate: <2%
+  geomean slowdown, no item >5% beyond noise (recheck flagged items
+  interleaved with more reps).
+- [ ] F5 Merge readiness: rebase-check against main (report conflicts, no
+  push), remove dead code and stale knobs, docs in sync with code, a short
+  user-facing note on wide-var support and its knobs.
+- [ ] F6 Narrow unchanged vs base 32138b2 (E6 checks: 843 smt2 outputs, 200
+  seeds, interleaved timing, -DDVS_NO_INT128, ctest) plus ASan on the scaled
+  sets including slices_*. If F2 changes a narrow output or seed: stop and
+  report.
+
+## 0a. Original goal and value layout
 
 Goal: CDCL handles variables of any width natively, instead of rejecting
 `width > 64` at compile time (`DVS_COMPILE_UNSUPPORTED_WIDTH`) and falling back
