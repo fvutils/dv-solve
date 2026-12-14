@@ -595,7 +595,13 @@ static uint32_t _select_unassigned_scan(dvs_ctx_t *ctx) {
             uint32_t best_t = 0;
             uint32_t lim = L->vsids.n_vars < ctx->n_vars
                            ? L->vsids.n_vars : ctx->n_vars;
-            for (uint32_t i = 0; i < lim; i++) {
+            /* Only non-aux variables are candidates: walk their list (same
+             * index order as a scan of all of them, so the same pick). */
+            uint32_t n_cand = 0;
+            const uint32_t *cand = vsids_cand((VSIDS *)&L->vsids, ctx, lim, &n_cand);
+            if (!cand) n_cand = lim;
+            for (uint32_t c = 0; c < n_cand; c++) {
+                uint32_t i = cand ? cand[c] : c;
                 Variable *v = &ctx->vars[i];
                 if ((v->flags & VAR_AUX) || _is_defined(ctx, i)) continue;
                 if (stage && _order_key(ctx, i) != stage) continue;

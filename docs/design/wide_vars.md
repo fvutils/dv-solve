@@ -757,7 +757,20 @@ build + callgrind):
     uniq_n032_w256_sat 243 -> 139 ms, uniq_n032_w96_sat 174 -> 115 ms,
     uniq_n008_w256_unsat 199 -> 175 ms; ws1 total 2.70 -> 2.38 s (with
     process start).
-  - [ ] E3.2 The heap itself (`_select_unassigned_scan` ~8% before E3.1).
+  - [x] E3.2 Decision scan. gprof of uniq_n032_w256_sat alone after E3.1:
+    `_select_unassigned_scan` 26%, `_analyze` 20%, `_fire_reification_eq_64`
+    11%, `_check_watch` only 8% (the 40% seen earlier came from
+    uniq_n008_w256_unsat in the mixed profile; per crossed entry it is
+    O(clause), with its cost in clause memory loads and sorted watch inserts;
+    no exact cut found). The VSIDS scan walked every variable (mostly aux)
+    per decision; it now walks a cached list of non-aux variables in index
+    order (`vsids_cand`, rebuilt when wmemo_epoch, n_vars, restore_gen or
+    the limit change), so the pick is the same. Outputs identical (843 tree,
+    105 ws1 vs 4a90a35), seeds identical, ctest 55/55, corpus 113/3 xfail;
+    narrow d2_interleave total 1.014 / geomean 1.0006, the three slowest
+    rechecked at 15 reps B/A 0.997-1.008 (noise). Pure CDCL
+    uniq_n032_w256_sat 131 -> 110 ms (min of 7, interleaved). Heap dropped:
+    with the list, the scan no longer dominates.
 - [x] E4 Index the slice memo by source var; `_link_slices` cost proportional
   to that source's overlaps only. Done first: gprof of many_n256_w256_sat after
   E1 showed compile, not search: `_slice_var` 62% (linear memo scans, ~12k

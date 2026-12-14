@@ -252,9 +252,20 @@ typedef struct {
     uint32_t n_vars;
     double   var_inc;     /* current increment (grows with decay) */
     double   var_decay;   /* decay factor (e.g. 0.95) */
+    /* The decision scan's candidates: the non-aux variables below cand_lim,
+     * in index order (vsids_cand), for the problem as it was at
+     * (cand_epoch, cand_nv, cand_rgen). */
+    uint32_t *cand;
+    uint32_t  n_cand, cand_cap, cand_lim, cand_nv, cand_epoch, cand_rgen;
+    uint8_t   cand_ok;
 } VSIDS;
 
 int  vsids_init(VSIDS *vs, uint32_t n_vars);
+struct dvs_ctx_s;
+/* The non-aux variables below `lim` in index order (built when the problem
+ * changed), or NULL when out of memory. */
+const uint32_t *vsids_cand(VSIDS *vs, const struct dvs_ctx_s *ctx, uint32_t lim,
+                           uint32_t *n);
 void vsids_destroy(VSIDS *vs);
 void vsids_bump(VSIDS *vs, uint32_t var_id);
 void vsids_decay(VSIDS *vs);

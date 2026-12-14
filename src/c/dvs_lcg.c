@@ -314,12 +314,37 @@ static int _vsids_init(VSIDS *vs, uint32_t n_vars, dvs_alloc_t *alloc) {
     return vs->activity ? 0 : -1;
 }
 
+const uint32_t *vsids_cand(VSIDS *vs, const dvs_ctx_t *ctx, uint32_t lim,
+                           uint32_t *n) {
+    if (!(vs->cand_ok && vs->cand_lim == lim && vs->cand_nv == ctx->n_vars
+          && vs->cand_epoch == ctx->wmemo_epoch && vs->cand_rgen == ctx->restore_gen)) {
+        vs->cand_ok = 0;
+        if (lim > vs->cand_cap) {
+            if (!vs->alloc || _agrow(vs->alloc, &vs->cand, vs->cand_cap, lim, sizeof(uint32_t)))
+                return NULL;
+            vs->cand_cap = lim;
+        }
+        uint32_t k = 0;
+        for (uint32_t i = 0; i < lim; i++)
+            if (!(ctx->vars[i].flags & VAR_AUX)) vs->cand[k++] = i;
+        vs->n_cand = k;
+        vs->cand_lim = lim;
+        vs->cand_nv = ctx->n_vars;
+        vs->cand_epoch = ctx->wmemo_epoch;
+        vs->cand_rgen = ctx->restore_gen;
+        vs->cand_ok = 1;
+    }
+    *n = vs->n_cand;
+    return vs->cand;
+}
+
 int vsids_init(VSIDS *vs, uint32_t n_vars) {
     return _vsids_init(vs, n_vars, &dvs_malloc_alloc);
 }
 
 void vsids_destroy(VSIDS *vs) {
     if (vs->alloc) _afree(vs->alloc, vs->activity, vs->n_vars * sizeof(double));
+    if (vs->alloc) _afree(vs->alloc, vs->cand, vs->cand_cap * sizeof(uint32_t));
     memset(vs, 0, sizeof(*vs));
 }
 
