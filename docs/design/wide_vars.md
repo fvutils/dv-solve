@@ -955,10 +955,17 @@ slower), so it was dropped.
     brought up to date.
   - Checks: ctest 55/55; wide corpus 113 passed, 3 xfailed; 843 smt2 files
     identical to base 32138b2.
-- [ ] F6 Narrow unchanged vs base 32138b2 (E6 checks: 843 smt2 outputs, 200
+- [x] F6 Narrow unchanged vs base 32138b2 (E6 checks: 843 smt2 outputs, 200
   seeds, interleaved timing, -DDVS_NO_INT128, ctest) plus ASan on the scaled
   sets including slices_*. If F2 changes a narrow output or seed: stop and
   report.
+  - All at 6f8337a: 843 smt2 outputs identical to base (F5); 200-seed values
+    identical (perf build/ rebuilt); interleaved min-of-20 narrow timing
+    total 0.982, per-file geomean 0.996 vs base; -DDVS_NO_INT128
+    test_wide_trail OK; ctest 55/55.
+  - ASan (Debug -O1) on the 99 seed-1 scaled files without mix_n064
+    (includes all 18 slices_*) plus 4 chain_n256: no ASan/LeakSanitizer
+    reports, no timeouts, every sat/unsat answer matches its file name.
 
 ## 0a. Original goal and value layout
 
