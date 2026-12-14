@@ -904,6 +904,313 @@ static int _wide_arith_match(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t
     return 0;
 }
 
+/* ---- Item C1: offsets between wide variables ----
+ * Top-level roots `r == a + K`, `r == K + a`, `r == a - K`, `r == a`,
+ * `r == a - a`, `v == K` put tier-2 variables in classes, each member
+ * rep + off (mod 2^width); constants sit in one class of their own (node
+ * n_vars). Two different offsets between the same pair prove unsat. Then
+ * each class's compares (member OP K, member OP member) are arcs of the
+ * rep's circle; an empty intersection proves unsat. Only unsat is drawn:
+ * roots this does not read are left to the solver. */
+#define DVS_WO_PIECES 16
+typedef struct { uint64_t lo[2], hi[2]; } DvsWoIv;
+typedef struct {
+    uint32_t  n;          /* nodes: vars 0..n-1, const node n */
+    uint32_t *par;
+    uint64_t (*off)[2];   /* node = par + off */
+} DvsWo;
+
+static uint32_t _wo_find(DvsWo *u, const dvs_ctx_t *ctx, uint32_t x, uint64_t *o) {
+    uint64_t acc[2] = {0, 0};
+    uint32_t r = x;
+    while (u->par[r] != r) { dvs_bv_add(acc, acc, u->off[r], 128); r = u->par[r]; }
+    /* compress: x .. r */
+    uint64_t rest[2] = {acc[0], acc[1]};
+    for (uint32_t y = x; y != r; ) {
+        uint32_t p = u->par[y];
+        uint64_t oy[2] = {u->off[y][0], u->off[y][1]};
+        u->off[y][0] = rest[0]; u->off[y][1] = rest[1];
+        u->par[y] = r;
+        dvs_bv_sub(rest, rest, oy, 128);
+        y = p;
+    }
+    (void)ctx;
+    o[0] = acc[0]; o[1] = acc[1];
+    return r;
+}
+
+/* x + kx == y + ky (width w). 1 consistent, 0 proven unsat. */
+static int _wo_union(DvsWo *u, const dvs_ctx_t *ctx, uint32_t x, const uint64_t *kx,
+                     uint32_t y, const uint64_t *ky, uint32_t w) {
+    uint64_t ox[2], oy[2];
+    uint32_t rx = _wo_find(u, ctx, x, ox), ry = _wo_find(u, ctx, y, oy);
+    dvs_bv_add(ox, ox, kx, 128); dvs_bv_add(oy, oy, ky, 128);
+    dvs_bv_mask(ox, w); dvs_bv_mask(oy, w);
+    if (rx == ry) return dvs_bv_eq(ox, oy, w);
+    if (rx == u->n) { uint32_t t = rx; rx = ry; ry = t;
+                      uint64_t s[2] = {ox[0], ox[1]}; ox[0] = oy[0]; ox[1] = oy[1];
+                      oy[0] = s[0]; oy[1] = s[1]; }
+    /* rx + ox == ry + oy  =>  rx = ry + (oy - ox) */
+    u->par[rx] = ry;
+    dvs_bv_sub(u->off[rx], oy, ox, w);
+    return 1;
+}
+
+/* Intersect set s (n pieces, sorted, disjoint) with arc [lo..hi] (wraps when
+ * lo > hi). -1 too many pieces. */
+static int _wo_cut(DvsWoIv *s, uint32_t *n, const uint64_t *lo, const uint64_t *hi, uint32_t w) {
+    DvsWoIv arc[2]; uint32_t na = 0;
+    uint64_t z[2] = {0, 0}, top[2];
+    dvs_bv_ones(top, w); top[1] = w > 64 ? top[1] : 0;
+    if (dvs_bv_ucmp(lo, hi, w) <= 0) {
+        memcpy(arc[0].lo, lo, 16); memcpy(arc[0].hi, hi, 16); na = 1;
+    } else {
+        memcpy(arc[0].lo, z, 16); memcpy(arc[0].hi, hi, 16);
+        memcpy(arc[1].lo, lo, 16); memcpy(arc[1].hi, top, 16); na = 2;
+    }
+    DvsWoIv out[DVS_WO_PIECES]; uint32_t no = 0;
+    for (uint32_t i = 0; i < *n; i++)
+        for (uint32_t j = 0; j < na; j++) {
+            const uint64_t *l = dvs_bv_ucmp(s[i].lo, arc[j].lo, w) >= 0 ? s[i].lo : arc[j].lo;
+            const uint64_t *h = dvs_bv_ucmp(s[i].hi, arc[j].hi, w) <= 0 ? s[i].hi : arc[j].hi;
+            if (dvs_bv_ucmp(l, h, w) > 0) continue;
+            if (no == DVS_WO_PIECES) return -1;
+            memcpy(out[no].lo, l, 16); memcpy(out[no].hi, h, 16); no++;
+        }
+    memcpy(s, out, no * sizeof *out);
+    *n = no;
+    return 0;
+}
+
+/* The top-level conjuncts of every hard constraint into *out (grown with
+ * ctx->alloc); their count, or UINT32_MAX when memory runs out. */
+static uint32_t _wo_roots(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t **out,
+                          uint32_t *cap) {
+    uint32_t nr = 0;
+    for (dvs_expr_t c = sp->constraints_head; c != EXPR_NULL; ) {
+        const ConstraintSpec *cs = (const ConstraintSpec *)dvs_pool_ptr(&sp->pool, c);
+        dvs_expr_t st[64]; uint32_t ns = 0; st[ns++] = cs->root;
+        while (ns > 0) {
+            dvs_expr_t r = st[--ns];
+            const ExprBinary *b = (r != EXPR_NULL
+                && *(ExprKind *)dvs_pool_ptr(&sp->pool, r) == EXPR_BINARY)
+                ? (const ExprBinary *)dvs_pool_ptr(&sp->pool, r) : NULL;
+            if (b && b->op == DVS_BIN_AND && ns + 2 <= 64) {
+                st[ns++] = b->rhs; st[ns++] = b->lhs; continue;
+            }
+            if (b && b->op == DVS_BIN_AND) continue;   /* deep: not read */
+            if (nr == *cap) {
+                uint32_t nc = *cap ? *cap * 2 : 64;
+                dvs_expr_t *na = (dvs_expr_t *)DVS_ALLOC(ctx->alloc, (size_t)nc * sizeof *na);
+                if (!na) return UINT32_MAX;
+                if (*out) {
+                    memcpy(na, *out, (size_t)nr * sizeof *na);
+                    DVS_RELEASE(ctx->alloc, *out, (size_t)*cap * sizeof *na);
+                }
+                *out = na; *cap = nc;
+            }
+            (*out)[nr++] = r;
+        }
+        c = cs->next;
+    }
+    return nr;
+}
+
+/* A tier-2 or split (item B2) variable at `e`: its id, true width and
+ * sign; UINT32_MAX otherwise. */
+static const DvsWideSplit *_wide_split_of(const dvs_ctx_t *ctx, uint32_t id);
+static uint32_t _wo_var(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t e,
+                        uint32_t *w, int *sg) {
+    uint32_t id = _wide_var_at(ctx, sp, e);
+    if (id != UINT32_MAX) { *w = ctx->vars[id].width; }
+    else {
+        const void *nd = dvs_pool_ptr(&sp->pool, e);
+        if (*(const ExprKind *)nd != EXPR_VAR) return UINT32_MAX;
+        id = ((const ExprVar *)nd)->var_id;
+        const DvsWideSplit *ws = id < ctx->n_vars ? _wide_split_of(ctx, id) : NULL;
+        if (!ws) return UINT32_MAX;
+        *w = ws->width;
+    }
+    *sg = (ctx->vars[id].flags & VAR_SIGNED) != 0;
+    return id;
+}
+
+/* `x OP y` (vars of one width and sign; OP then EQ NEQ LT LTE) or `x OP K`
+ * (*y = UINT32_MAX, K in kw at x's width). */
+static int _wo_cmp(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t root, uint32_t *x,
+                   uint32_t *y, dvs_binop_t *op, uint64_t *kw, uint32_t *w) {
+    const void *nd = dvs_pool_ptr(&sp->pool, root);
+    if (*(const ExprKind *)nd != EXPR_BINARY) return 0;
+    const ExprBinary *b = (const ExprBinary *)nd;
+    dvs_binop_t o = (dvs_binop_t)b->op;
+    if (o != DVS_BIN_EQ && o != DVS_BIN_NEQ && o != DVS_BIN_LT && o != DVS_BIN_LTE
+            && o != DVS_BIN_GT && o != DVS_BIN_GTE) return 0;
+    uint32_t wl = 0, wr = 0, kwid; int sl = 0, sr = 0, ksg;
+    uint32_t l = _wo_var(ctx, sp, b->lhs, &wl, &sl), r = _wo_var(ctx, sp, b->rhs, &wr, &sr);
+    if (l != UINT32_MAX && r != UINT32_MAX) {
+        if (wl != wr || sl != sr) return 0;
+        if (o == DVS_BIN_GT || o == DVS_BIN_GTE) {
+            uint32_t t = l; l = r; r = t;
+            o = (o == DVS_BIN_GT) ? DVS_BIN_LT : DVS_BIN_LTE;
+        }
+        *x = l; *y = r; *op = o; *w = wl;
+        return 1;
+    }
+    dvs_expr_t ke = b->rhs;
+    if (l == UINT32_MAX) {
+        if (r == UINT32_MAX) return 0;
+        l = r; wl = wr; sl = sr; ke = b->lhs;
+        o = o == DVS_BIN_LT ? DVS_BIN_GT : o == DVS_BIN_LTE ? DVS_BIN_GTE
+          : o == DVS_BIN_GT ? DVS_BIN_LT : o == DVS_BIN_GTE ? DVS_BIN_LTE : o;
+    }
+    if (!_wide_const_val(sp, ke, &kwid, &ksg, kw) || kwid > wl) return 0;
+    if (sl && !ksg) return 0;
+    _w2_ext(kw, kwid, wl, sl && ksg);
+    *x = l; *y = UINT32_MAX; *op = o; *w = wl;
+    return 1;
+}
+
+/* 1 when the wide offsets prove `sp` unsat, 0 otherwise (or no memory). */
+static int _wide_offset_unsat(const dvs_ctx_t *ctx, dvs_problem_t *sp) {
+    uint32_t n = ctx->n_vars;
+    DvsWo u; u.n = n;
+    u.par = (uint32_t *)DVS_ALLOC(ctx->alloc, (size_t)(n + 1) * sizeof *u.par);
+    u.off = (uint64_t (*)[2])DVS_ALLOC(ctx->alloc, (size_t)(n + 1) * sizeof *u.off);
+    uint8_t *cmp = (uint8_t *)DVS_ALLOC(ctx->alloc, (size_t)(n + 1));
+    int unsat = 0, any = 0;
+    dvs_expr_t *roots = NULL; uint32_t rcap = 0, nr = 0;
+    if (!u.par || !u.off || !cmp) goto out;
+    nr = _wo_roots(ctx, sp, &roots, &rcap);
+    if (nr == UINT32_MAX) goto out;
+    for (uint32_t i = 0; i <= n; i++) { u.par[i] = i; u.off[i][0] = u.off[i][1] = 0; cmp[i] = 0; }
+    static const uint64_t z[2] = {0, 0};
+    /* Twice: a constant's aux var may be fixed by a later root. */
+    for (uint32_t pass = 0; pass < 2 * nr && !unsat; pass++) {
+        dvs_expr_t r = roots[pass % nr];
+        uint32_t sid[3], x, y, cw; uint64_t ak[3][2], kw[2]; int sub; dvs_binop_t op;
+        if (_wide_arith_match(ctx, sp, r, sid, ak, &sub)) {
+            uint32_t w = ctx->vars[sid[0]].width, a = sid[1], bb = sid[2];
+            uint64_t k[2], t[2];
+            /* a var already in the constant class is that constant */
+            if (a != UINT32_MAX && a != bb && _wo_find(&u, ctx, a, t) == n) {
+                dvs_bv_mask(t, w); memcpy(ak[1], t, 16); a = UINT32_MAX;
+            }
+            if (bb != UINT32_MAX && a != bb && _wo_find(&u, ctx, bb, t) == n) {
+                dvs_bv_mask(t, w); memcpy(ak[2], t, 16); bb = UINT32_MAX;
+            }
+            if (a == UINT32_MAX && bb == UINT32_MAX) {          /* r == K1 op K2 */
+                if (sub) dvs_bv_sub(k, ak[1], ak[2], w); else dvs_bv_add(k, ak[1], ak[2], w);
+                if (!_wo_union(&u, ctx, sid[0], z, n, k, w)) unsat = 1;
+            } else if (bb == UINT32_MAX) {                       /* r == a +- K */
+                if (sub) dvs_bv_neg(k, ak[2], w); else memcpy(k, ak[2], 16);
+                if (!_wo_union(&u, ctx, sid[0], z, a, k, w)) unsat = 1;
+            } else if (a == UINT32_MAX && !sub) {                /* r == K + b */
+                if (!_wo_union(&u, ctx, sid[0], z, bb, ak[1], w)) unsat = 1;
+            } else if (sub && a == bb) {                         /* r == a - a */
+                if (!_wo_union(&u, ctx, sid[0], z, n, z, w)) unsat = 1;
+            }
+            any = 1;
+        } else if (_wo_cmp(ctx, sp, r, &x, &y, &op, kw, &cw)) {
+            if (op == DVS_BIN_EQ) {
+                if (!_wo_union(&u, ctx, x, z, y == UINT32_MAX ? n : y,
+                               y == UINT32_MAX ? kw : z, cw)) unsat = 1;
+            } else { cmp[x] |= 1; if (y != UINT32_MAX) cmp[y] |= 1; }
+            if (y != UINT32_MAX) any = 1;
+        }
+    }
+    if (unsat || !any) goto out;
+    /* Arcs: per class rep that has a compare (at most 64 classes). */
+    uint32_t nrep = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t o[2];
+        if (cmp[i] & 1) {
+            uint32_t rr = _wo_find(&u, ctx, i, o);
+            if (rr <= n && !(cmp[rr] & 2)) { cmp[rr] |= 2; nrep++; }
+        }
+    }
+    if (nrep > 64) goto out;
+    /* rep == n: the constant class, value 0; each compare alone. */
+    for (uint32_t rep = 0; rep <= n && !unsat; rep++) {
+        if (!(cmp[rep] & 2)) continue;
+        uint32_t w = 128u;
+        if (rep < n) {
+            const DvsWideSplit *ws = VAR_IS_TIER2(ctx->vars[rep].flags) ? NULL
+                                   : _wide_split_of(ctx, rep);
+            w = ws ? ws->width : ctx->vars[rep].width;
+        }
+        DvsWoIv set[DVS_WO_PIECES]; uint32_t ns = 1;
+        memset(set, 0, sizeof set);
+        dvs_bv_ones(set[0].hi, w);
+        int gave_up = 0;
+        for (uint32_t ri = 0; ri < nr && !unsat && !gave_up; ri++) {
+            dvs_expr_t r = roots[ri];
+            uint32_t x, y; dvs_binop_t op; uint64_t kw[2], ox[2], oy[2], lo[2], hi[2];
+            uint64_t one[2] = {1, 0}, top[2];
+            dvs_bv_ones(top, w);
+            int full = 0, empty = 0, vv;
+            uint32_t cw;
+            if (!_wo_cmp(ctx, sp, r, &x, &y, &op, kw, &cw)) continue;
+            if ((vv = (y != UINT32_MAX)) != 0) {
+                if (op == DVS_BIN_EQ) continue;
+                uint32_t rx = _wo_find(&u, ctx, x, ox), ry = _wo_find(&u, ctx, y, oy);
+                if (rx == rep && ry == n) {          /* y is a constant */
+                    vv = 0; dvs_bv_copy(kw, oy, w);
+                } else if (rx == n && ry == rep) {   /* x is: y OP' K */
+                    vv = 0; dvs_bv_copy(kw, ox, w);
+                    x = y; ox[0] = oy[0]; ox[1] = oy[1];
+                    op = op == DVS_BIN_LT ? DVS_BIN_GT
+                       : op == DVS_BIN_LTE ? DVS_BIN_GTE : op;
+                } else if (rx != rep || ry != rep) continue;
+            } else {
+                if (op == DVS_BIN_EQ || _wo_find(&u, ctx, x, ox) != rep) continue;
+            }
+            if (rep == n) {
+                w = cw; dvs_bv_ones(top, w);
+                memset(set, 0, sizeof set); ns = 1;
+            }
+            if (cw != w) continue;
+            /* Signed order on s is unsigned order on s + 2^(w-1). */
+            uint64_t h[2] = {0, 0};
+            if (ctx->vars[x].flags & VAR_SIGNED) dvs_bv_set_bit(h, w - 1, 1);
+            dvs_bv_add(ox, ox, h, w);                 /* s' = rep + ox */
+            if (!vv) {
+                uint64_t K[2]; dvs_bv_add(K, kw, h, w);
+                switch (op) {   /* arc of s' */
+                case DVS_BIN_LT:  if (dvs_bv_is_zero(K, w)) empty = 1;
+                                  memcpy(lo, z, 16); dvs_bv_sub(hi, K, one, w); break;
+                case DVS_BIN_LTE: memcpy(lo, z, 16); memcpy(hi, K, 16); break;
+                case DVS_BIN_GT:  if (dvs_bv_eq(K, top, w)) empty = 1;
+                                  dvs_bv_add(lo, K, one, w); memcpy(hi, top, 16); break;
+                case DVS_BIN_GTE: memcpy(lo, K, 16); memcpy(hi, top, 16); break;
+                default:          dvs_bv_add(lo, K, one, w); dvs_bv_sub(hi, K, one, w);
+                                  break;   /* != : the arc past K, round to K */
+                }
+            } else {
+                /* x OP y, y = x + d; op is NEQ, LT or LTE */
+                uint64_t d[2];
+                dvs_bv_add(oy, oy, h, w);
+                dvs_bv_sub(d, oy, ox, w);
+                if (dvs_bv_is_zero(d, w)) { if (op != DVS_BIN_LTE) empty = 1; else full = 1; }
+                else if (op == DVS_BIN_NEQ) full = 1;
+                else {   /* s' < s' + d  <=>  s' <= 2^w - 1 - d */
+                    memcpy(lo, z, 16); dvs_bv_sub(hi, top, d, w);
+                }
+            }
+            if (empty) { unsat = 1; break; }
+            if (full) continue;
+            dvs_bv_sub(lo, lo, ox, w); dvs_bv_sub(hi, hi, ox, w);   /* arc of rep */
+            if (_wo_cut(set, &ns, lo, hi, w) < 0) gave_up = 1;
+            else if (ns == 0) unsat = 1;
+        }
+    }
+out:
+    if (u.par) DVS_RELEASE(ctx->alloc, u.par, (size_t)(n + 1) * sizeof *u.par);
+    if (u.off) DVS_RELEASE(ctx->alloc, u.off, (size_t)(n + 1) * sizeof *u.off);
+    if (cmp)   DVS_RELEASE(ctx->alloc, cmp, (size_t)(n + 1));
+    if (roots) DVS_RELEASE(ctx->alloc, roots, (size_t)rcap * sizeof *roots);
+    return unsat;
+}
+
 /* Helper: compile a constraint body in a guard-gated context.
  * Unlike _compile_constraint, this avoids compile-time bound tightening for
  * var-const patterns (which is irreversible and can't be gated). Instead,
@@ -5903,6 +6210,8 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
     if (have_wide || ctx->n_wide_split) {
         int grc = _wide_gate(ctx, sp, 0);
         if (grc != 0) return grc;
+        /* Item C1: wrap-around add/sub chains the search cannot refute. */
+        if (_wide_offset_unsat(ctx, sp)) return -2;
     }
 
     /* Build unassigned_mask: set bits for non-singleton, non-aliased variables */
@@ -7371,3 +7680,4 @@ int dvs_solver_add_array_vars(dvs_ctx_t *ctx,
     if (ctx->grp_of) _grp_forget_from(ctx, elem_var_base);
     return _snapshot_added_vars(ctx, elem_var_base);
 }
+
