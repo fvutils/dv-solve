@@ -50,7 +50,10 @@ jobs:
 
       - name: Install cmake/ninja (macOS)
         if: runner.os == 'macOS'
-        run: brew install cmake ninja
+        # PyPI's cmake/ninja wheels, not Homebrew: brew has no cmake bottle
+        # for the macos-15-intel image and built it from source (~34 min of
+        # the 45-min job; v0.8.1 timed out). pipx, as for ivpm below.
+        run: pipx install cmake && pipx install ninja
 
       - name: Install ninja (Windows)
         if: runner.os == 'Windows'
@@ -110,7 +113,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install cmake/ninja
-        run: brew install cmake ninja
+        # PyPI's cmake/ninja wheels, not Homebrew: brew has no cmake bottle
+        # for the macos-15-intel image and built it from source (~34 min of
+        # the 45-min job; v0.8.1 timed out). pipx, as in build_wheels.
+        run: pipx install cmake && pipx install ninja
       - name: Fetch CaDiCaL sources
         # See the same step in build_wheels.
         run: pipx run ivpm update -d use -a --py-skip-install
