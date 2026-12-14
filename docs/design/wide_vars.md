@@ -828,6 +828,18 @@ build + callgrind):
   1.47 -> 0.82 s). Only slices_* are within noise of +10% (3 ms; CDCL
   refuses their compile, E5.2). Sat models at n=1024 valid (z3); 843 tree
   outputs identical to E5.1.
+- [x] E5.2 `r == a +/- b` on >128-bit split vars (the frontend's wide
+  `(= x1 (bvadd x0 K))`, K an aux fixed by a concat root) compiles on CDCL
+  as a ripple-carry chain of 32-bit chunks (`_split_add_match`; per chunk a
+  34-bit aux sum, carry = its bit 32; sub as a = r + b). chain_* now solve
+  on CDCL with 0 conflicts: ws1 chain_* default 0.75 -> 0.07 s, big set
+  chain_n256/n1024 8-12x faster (chain_n1024_w512_sat 2.25 -> 0.21 s), no
+  file slower (interleaved min-of-15 on the ms-scale flagged files: within
+  2.4%). 65..128-bit sums keep the tier-2 path. slices_* stay on the
+  bit-blaster: cross-limb selects compile with a frontend rewrite, but CDCL
+  has no bit-level reasoning across misaligned slices (rotations: 130k
+  conflicts in 10 s) and the default route got 1.66x slower, so it was
+  dropped. 843 tree outputs identical to E5.3; models valid (z3).
 - [ ] E6 Narrow problems unchanged vs base 32138b2 (D4 checks). If E3 changes
   seeds or outputs, stop and report rather than accept.
 

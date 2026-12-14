@@ -3150,6 +3150,36 @@ static int _split_and_match(const DvsCatScan *cs, dvs_problem_t *sp, dvs_expr_t 
     return 0;
 }
 
+/* Item E5.2: `r == a + b` or `r == a - b` (either order), r, a, b split
+ * (scanning: splittable) variables of one width > 128 bits. The frontend
+ * writes a wide `(= x1 (bvadd x0 K))` this way, K an aux fixed by a concat
+ * root. _compile_constraint lowers it as a ripple-carry chain of 32-bit
+ * chunks; 65..128-bit sums stay on _wide_arith_match. */
+static int _split_add_match(const DvsCatScan *cs, dvs_problem_t *sp, dvs_expr_t root,
+                            uint32_t ids[3], int *sub) {
+    if (root == EXPR_NULL || *(ExprKind *)dvs_pool_ptr(&sp->pool, root) != EXPR_BINARY)
+        return 0;
+    const ExprBinary *b = (const ExprBinary *)dvs_pool_ptr(&sp->pool, root);
+    if (b->op != DVS_BIN_EQ || b->lhs == EXPR_NULL || b->rhs == EXPR_NULL) return 0;
+    for (int side = 0; side < 2; side++) {
+        dvs_expr_t t = side ? b->rhs : b->lhs, e = side ? b->lhs : b->rhs;
+        if (*(ExprKind *)dvs_pool_ptr(&sp->pool, e) != EXPR_BINARY) continue;
+        const ExprBinary *a = (const ExprBinary *)dvs_pool_ptr(&sp->pool, e);
+        if ((a->op != DVS_BIN_ADD && a->op != DVS_BIN_SUB)
+                || a->lhs == EXPR_NULL || a->rhs == EXPR_NULL)
+            continue;
+        if (!_is_var(sp, t, &ids[0]) || !_is_var(sp, a->lhs, &ids[1])
+                || !_is_var(sp, a->rhs, &ids[2]))
+            continue;
+        uint32_t w = _split_width(cs, ids[0]);
+        if (w > 128 && _split_width(cs, ids[1]) == w && _split_width(cs, ids[2]) == w) {
+            *sub = a->op == DVS_BIN_SUB;
+            return 1;
+        }
+    }
+    return 0;
+}
+
 /* A one-value aux var holding limb value kv at the width of `limb`. */
 static uint32_t _split_kvar(dvs_ctx_t *ctx, uint32_t limb, uint64_t kv) {
     if (!dvs_ctx_room(ctx, 1)) return EXPR_NULL;
@@ -4269,6 +4299,43 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
                 }
                 uint32_t ml = i ? sm->first + i - 1 : sm->var;
                 if (prop_add_bounds_band_64(ctx, tl, al, ml, 0) == EXPR_NULL) return 0;
+            }
+            return 1;
+        }
+        /* r == a +/- b, all split, > 128 bits (item E5.2): ripple carry over
+         * 32-bit chunks. r = a - b is a = r + b. Each chunk sum s is a
+         * 34-bit aux: s = a_j + b_j (+ carry_in); r_j = s[cw-1:0], the next
+         * carry_in = s[cw]. The carry out of the top chunk is dropped. */
+        int asub = 0;
+        if (_split_add_match(&as, sp, root, aid, &asub)) {
+            uint32_t vr = aid[0], va = aid[1], vb = aid[2];
+            if (asub) { vr = aid[1]; va = aid[0]; }
+            const DvsWideSplit *sv[3] = { _wide_split_of(ctx, vr), _wide_split_of(ctx, va),
+                                          _wide_split_of(ctx, vb) };
+            uint32_t W = sv[0]->width, carry = EXPR_NULL;
+            for (uint32_t o = 0; o < W; o += 32) {
+                uint32_t cw = W - o < 32 ? W - o : 32, ch[3];
+                for (int j = 0; j < 3; j++) {
+                    uint32_t limb = o / 64 ? sv[j]->first + o / 64 - 1 : sv[j]->var;
+                    ch[j] = _slice_var(ctx, limb, o % 64 + cw - 1, o % 64, EXPR_NULL);
+                    if (ch[j] == EXPR_NULL) return 0;
+                }
+                uint32_t s = _new_bits_var(ctx, 34);
+                if (s == EXPR_NULL) return 0;
+                if (carry == EXPR_NULL) {
+                    if (prop_add_bvadd_64(ctx, s, ch[1], ch[2], 34, 0) == EXPR_NULL) return 0;
+                } else {
+                    uint32_t t = _new_bits_var(ctx, 34);
+                    if (t == EXPR_NULL
+                            || prop_add_bvadd_64(ctx, t, ch[1], ch[2], 34, 0) == EXPR_NULL
+                            || prop_add_bvadd_64(ctx, s, t, carry, 34, 0) == EXPR_NULL)
+                        return 0;
+                }
+                _slice_var(ctx, s, cw - 1, 0, ch[0]);
+                if (o + 32 < W) {
+                    carry = _slice_var(ctx, s, cw, cw, EXPR_NULL);
+                    if (carry == EXPR_NULL) return 0;
+                }
             }
             return 1;
         }
@@ -7618,6 +7685,9 @@ static void _kw_top(KnownWalk *w, dvs_problem_t *sp, dvs_expr_t root) {
     uint32_t aid[3];
     if (!is_cat && (w->wide == 1 || w->wide == 3))
         is_cat = _split_and_match(&cat, sp, root, aid);
+    int asub;
+    if (!is_cat && (w->wide == 1 || w->wide == 3))
+        is_cat = _split_add_match(&cat, sp, root, aid, &asub);
     if (!is_cat
             && !(w->wide == 1 && (_wide_cmp_match(w->ctx, sp, root, &wv, &wop, kw)
                            || _wide_vv_match(w->ctx, sp, root, &wv, &wy, &wop)
