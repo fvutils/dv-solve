@@ -545,7 +545,7 @@ C. Add/sub fixes and routing
 Order: D1 and D2 first (they gate merging), then D3. Clean up dead code,
 stale TODOs and obsolete knobs from milestones 1-3 as they are touched.
 
-- [ ] D1 Scaled wide benchmarks. The corpus is tiny (all < 125 ms, start-up
+- [x] D1 Scaled wide benchmarks. The corpus is tiny (all < 125 ms, start-up
   dominated), so the CDCL-first default and its ~2 ms budget
   (SMT2_WIDE_CDCL_WORK) are untested at scale. A seeded generator in the repo
   makes scaled cases: arrays of wide fields (unique, sorted, per-element
@@ -586,6 +586,19 @@ stale TODOs and obsolete knobs from milestones 1-3 as they are touched.
     default/min 1.03 (the >1.2 files are 96/128-bit, few-ms, same route as
     cdcl-first, i.e. noise); default/wide-off 0.40. Data
     $L/d12-ws1.json, $L/d12-w256-summary.txt. Corpus 101 pass / 15 xfail.
+  - Part 4 (D1.3): budget sweep, default arm, `DV_QFBV_CDCL_WORK` (52600
+    = 1 ms), geomean time vs the current 105200 (~2 ms):
+
+    | budget | ws1 (99 files, no mix_n064) | corpus (116) |
+    |---|---|---|
+    | 26300 (0.5 ms) | 1.140 | 1.003 |
+    | 420800 (8 ms) | 0.997 | 1.131 |
+    | 1683200 (32 ms) | 1.033 | 1.349 |
+
+    All files decided at every budget. Per-file ratios spread +-25% (also
+    on files routed to bitblast, so that is noise). Decision: keep 105200;
+    smaller loses on the scaled set, larger loses on the corpus. Data
+    $L/d13-{ws1,corp}-<budget>.json. D1 closed.
 - [x] D2 Track down the ab_compare fixtures overhead seen in C4 (B/A
   1.013-1.025 vs base; milestone 2 ended at 0.999). Result: not extra work;
   code placement plus run-order bias. Measured at c558667 (no code change):
