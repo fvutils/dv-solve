@@ -108,6 +108,31 @@ the overflow predicates such as `bvuaddo`), and arrays. Each term is echoed as
 written, with bit-vector literals in `#x` form when their width is a multiple
 of 4.
 
+(smt2-wide)=
+## Wide bit-vectors
+
+Bit-vectors of any width up to 2^24 bits are supported. A problem whose
+variables are wider than 64 bits no longer has to go to the bit-blaster:
+
+- a variable of 65 to 128 bits is solved by the CDCL engine directly when it
+  is only compared (`=`, `distinct`, `bvult` and the other orderings) with a
+  constant or with another variable of its width, or is the sum or
+  difference of two such variables (`(= r (bvadd a b))`, `bvsub`);
+- a variable of any width that is only read through `extract`s that each fall
+  within one 64-bit word, or is assembled from narrower pieces with `concat`,
+  is split into narrow variables, one per word, which CDCL solves as usual;
+- anything else on a wide value, such as `bvmul`, a bitwise operator, or an
+  `extract` that crosses a 64-bit word boundary, is solved by the bit-blaster
+  as before.
+
+When nothing but the width keeps a problem from the CDCL engine, dv-solve
+tries CDCL first with a budget of a few milliseconds (more for large
+problems) and hands the problem to the bit-blaster if CDCL has not finished
+by then, so the answer is the same and the worst case costs only that budget.
+`DV_WIDE_CDCL` and `DV_WIDE_SPLIT_BITS` tune this (see
+{doc}`../reference/environment`); `DV_LOG=1` prints which way a problem went.
+Problems with no variable over 64 bits are routed exactly as before.
+
 ## Model check
 
 Before `check-sat` answers `sat`, dv-solve evaluates every assertion in scope,

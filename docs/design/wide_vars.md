@@ -936,9 +936,25 @@ slower), so it was dropped.
   passes of the same session are not slower. On HEAD w128_range_sat no
   longer reaches the bit-blaster (it solves on CDCL), so bench_inproc
   measures it only with `DV_WIDE_CDCL=0`.
-- [ ] F5 Merge readiness: rebase-check against main (report conflicts, no
+- [x] F5 Merge readiness: rebase-check against main (report conflicts, no
   push), remove dead code and stale knobs, docs in sync with code, a short
   user-facing note on wide-var support and its knobs.
+  - Rebase: `main` (7c010cf) is the merge base, so `widevar` (79 commits
+    ahead, 0 behind) fast-forwards onto it; `git merge-tree` reports no
+    conflicts.
+  - Knobs added by the wide-var work: `DV_WIDE_CDCL`, `DV_WIDE_SPLIT_BITS`
+    (kept, now in the user docs) and `DV_NO_WIDE_SPLIT` (removed: no doc or
+    test used it; the `dvs_wide_split` global, which test_wide_gate sets,
+    does the same). `DV_QFBV_CDCL_WORK`, `DV_NO_BITBLAST`, `DV_LOG` predate
+    it and stay. Defines `SMT2_WIDE_SPLIT_BITS`, `SMT2_WIDE_CDCL_WORK`,
+    `SMT2_WIDE_CDCL_PER_VAR`, `DVS_WIDE_SEARCH_MAX` are all in use.
+  - User note: docs/site/guides/smt2-solver.md "Wide bit-vectors" (what CDCL
+    takes directly, what is split, what goes to the bit-blaster, the
+    CDCL-first route); the two knobs in docs/site/reference/environment.md;
+    `DVS_COMPILE_UNSUPPORTED_WIDTH` text in docs/site/reference/c-api.md
+    brought up to date.
+  - Checks: ctest 55/55; wide corpus 113 passed, 3 xfailed; 843 smt2 files
+    identical to base 32138b2.
 - [ ] F6 Narrow unchanged vs base 32138b2 (E6 checks: 843 smt2 outputs, 200
   seeds, interleaved timing, -DDVS_NO_INT128, ctest) plus ASan on the scaled
   sets including slices_*. If F2 changes a narrow output or seed: stop and

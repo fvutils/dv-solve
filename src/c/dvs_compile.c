@@ -6533,7 +6533,7 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
      * marks them (_wide_split_scan clears any other use). */
     uint8_t *split = NULL;
     ctx->n_wide_split = 0;
-    if (dvs_wide_accept && dvs_wide_split && !getenv("DV_NO_WIDE_SPLIT")) {
+    if (dvs_wide_accept && dvs_wide_split) {
         uint32_t n_cand = 0;
         for (dvs_expr_t r = sp->vars_head; r != EXPR_NULL; ) {
             const VarSpec *vs = (const VarSpec *)dvs_pool_ptr(&sp->pool, r);

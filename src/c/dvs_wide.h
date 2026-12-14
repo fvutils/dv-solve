@@ -162,7 +162,7 @@ int dvs_var_init_wide(dvs_ctx_t *ctx, Variable *v, uint32_t width,
  *  of every variable wider than 64 bits. */
 extern int dvs_wide_accept;
 /* Item B2: split a wide var used only through limb-local selects into narrow
- * limb vars (off: also env DV_NO_WIDE_SPLIT=1). */
+ * limb vars. On by default; 0 turns it off (tests). */
 extern int dvs_wide_split;
 
 /** Write one bound of a tier-2 variable (no trail entry): `is_lb` selects

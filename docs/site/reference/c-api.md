@@ -1033,7 +1033,9 @@ or the problem needs more than 65,535 propagators).
 
 ```{c:macro} DVS_COMPILE_UNSUPPORTED_WIDTH
 −3: the problem goes beyond a supported limit of the CDCL engine: a variable
-is wider than 64 bits, an expression is wider than {c:macro}`DVS_MAX_WIDTH`
+is wider than 64 bits and has a declared range, is added to an already
+compiled problem, or is used in a way the CDCL engine cannot solve on wide
+values (see {ref}`wide bit-vectors <smt2-wide>`), an expression is wider than {c:macro}`DVS_MAX_WIDTH`
 bits or nested more than 20000 deep, or an all-different constraint has a
 variable wider than 32 bits. Wider bit-vectors are solved by
 the bit-blaster, and through the SMT-LIB2 front end
