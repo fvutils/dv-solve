@@ -428,7 +428,7 @@ int dvs_solver_add_reach(dvs_ctx_t *ctx, uint32_t n_layers, uint32_t n_fields,
         }
         DVS_RELEASE(ctx->alloc, fill, (size_t)N * sizeof(uint32_t));
     }
-    r->hdr.prop_id = (uint16_t)ctx->n_props++;
+    r->hdr.prop_id = ctx->n_props++;
 
     uint32_t *wv = r->var_ids, *wn = r->var_ids + nu;
     for (uint32_t i = 0; i < nu; i++) {

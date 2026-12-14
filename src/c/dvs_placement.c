@@ -104,7 +104,7 @@ uint32_t prop_add_min_of_n_32(dvs_ctx_t *ctx, uint32_t result_id,
 
     m->hdr.fire       = _fire_min_of_n_32;
     m->hdr.queue_next = EXPR_NULL;
-    m->hdr.prop_id    = (uint16_t)ctx->n_props++;
+    m->hdr.prop_id    = ctx->n_props++;
     m->hdr.priority   = priority;
     m->hdr.flags      = PROP_FLAG_WIDE_WATCH;
     m->n_vars         = n_total;
@@ -204,7 +204,7 @@ uint32_t prop_add_max_of_n_32(dvs_ctx_t *ctx, uint32_t result_id,
 
     m->hdr.fire       = _fire_max_of_n_32;
     m->hdr.queue_next = EXPR_NULL;
-    m->hdr.prop_id    = (uint16_t)ctx->n_props++;
+    m->hdr.prop_id    = ctx->n_props++;
     m->hdr.priority   = priority;
     m->hdr.flags      = PROP_FLAG_WIDE_WATCH;
     m->n_vars         = n_total;
@@ -791,7 +791,7 @@ uint32_t prop_add_no_overlap_2d(dvs_ctx_t *ctx, uint32_t n_rects,
     no->hdr.fire       = _fire_no_overlap_2d;
     no->hdr.explain    = NULL;  /* TODO: per-pair trail tracking needed for sound explains */
     no->hdr.queue_next = EXPR_NULL;
-    no->hdr.prop_id    = (uint16_t)ctx->n_props++;
+    no->hdr.prop_id    = ctx->n_props++;
     no->hdr.priority   = priority;
     no->hdr.flags      = PROP_FLAG_WIDE_WATCH;
     no->n_vars         = 2 * n_rects;

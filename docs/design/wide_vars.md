@@ -805,6 +805,17 @@ build + callgrind):
   and sorted_n1024 sat run out of the CDCL-first budget and fall back.
   Sat models change on files now routed to CDCL (10 of ws1+ws2, all checked
   valid with z3); answers and the 843 tree files are unchanged.
+- [x] E5.1 CDCL compiles past 65535 propagators. Confirmed: the n=768+
+  NOMEM was `dvs_ctx_reserve_props` refusing n=65536 (`DVS_MAX_PROPS`).
+  `Propagator.prop_id` is now a 20-bit field packed with a 4-bit `priority`
+  (the header stays 24 bytes, static-asserted); `DVS_MAX_PROPS` 0xFFFFF.
+  Pure CDCL now answers many/sorted at n=1024 w256/w512 in 0.25-0.85 s.
+  Narrow: 843 tree outputs identical, seeds identical, d2_interleave 5 reps
+  total 1.0000 / geomean 1.0011. Cutoff left at 131072: with it lifted the
+  default route's ~2 ms CDCL budget runs out before the first conflict at
+  n=1024 (118784 internal vars), falls back and costs more
+  (many_n1024_w256_sat 0.77 -> 1.39 s; sorted_n1024_w512_unsat times out,
+  while with DV_QFBV_CDCL_WORK=5000000 it is unsat in 0.4 s). See E5.3.
 - [ ] E6 Narrow problems unchanged vs base 32138b2 (D4 checks). If E3 changes
   seeds or outputs, stop and report rather than accept.
 

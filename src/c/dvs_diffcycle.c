@@ -477,7 +477,7 @@ int diffcycle_build(dvs_ctx_t *ctx) {
     h->hdr.fire       = _fire_diffcycle;
     h->hdr.explain    = _explain_diffcycle;
     h->hdr.queue_next = EXPR_NULL;
-    h->hdr.prop_id    = (uint16_t)ctx->n_props++;
+    h->hdr.prop_id    = ctx->n_props++;
     h->hdr.priority   = 0;      /* with the propagators that would crawl */
     h->hdr.flags      = PROP_FLAG_WIDE_WATCH;
     h->n_vars         = nv;

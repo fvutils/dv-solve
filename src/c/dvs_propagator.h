@@ -73,10 +73,11 @@ struct Propagator {
                    uint32_t var_id, uint8_t is_lb,
                    int64_t new_bound, struct Explanation *out);  /* 8 bytes */
     uint32_t    queue_next;  /* pool offset to next in FIFO queue       */
-    uint16_t    prop_id;
-    uint8_t     priority;    /* 0=high (fires first), 15=low            */
+    uint32_t    prop_id  : 20;  /* < DVS_MAX_PROPS                     */
+    uint32_t    priority : 4;   /* 0=high (fires first), 15=low        */
     uint8_t     flags;       /* PROP_FLAG_* bits                        */
 };  /* 24 bytes (16 without explain) */
+_Static_assert(sizeof(Propagator) == 24, "Propagator header must stay 24 bytes");
 
 /* The variables propagator `p` watches; `*n` receives the count.
  *

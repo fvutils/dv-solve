@@ -148,9 +148,40 @@ static void test_fixed_mode(void) {
     dvs_builder_destroy(b);
 }
 
-static void test_prop_id_limit(void) {
-    /* More propagators than Propagator.prop_id (16 bits) can name. */
+static void test_props_past_16_bits(void) {
+    /* 70000 propagators: past the old 16-bit prop_id, under DVS_MAX_PROPS.
+     * Each one's prop_id must name its own prop_refs slot. */
     enum { N = 70000 };
+    dvs_builder_t *b = dvs_builder_create(0, NULL);
+    for (uint32_t i = 0; i < N; i++) dvs_builder_add_var(b, i, 32, 1, 0, 1000000);
+    for (uint32_t i = 0; i + 1 < N; i++)
+        dvs_builder_add_constraint(b, BIN(b, DVS_BIN_LTE, V(b, i), V(b, i + 1)));
+    size_t sz = 0;
+    dvs_problem_t *p = dvs_builder_finalize(b, &sz);
+    void *buf = malloc(1u << 16);
+    dvs_block_alloc_t *ba = dvs_block_alloc_create(NULL, 1u << 16);
+    dvs_ctx_t *ctx = dvs_solver_create(buf, 1u << 16, ba);
+    CHECK(dvs_solver_compile(ctx, p) == DVS_COMPILE_OK);
+    CHECK(ctx->n_props > 0xFFFFu);
+    uint32_t bad = 0;
+    for (uint32_t i = 0; i < ctx->n_props; i++) {
+        uint32_t ref = ctx->prop_refs[i];
+        if (ref == 0xFFFFFFFFu) continue;
+        const Propagator *pp = (const Propagator *)dvs_spool_ptr(&ctx->pool, ref);
+        if (pp->prop_id != i) bad++;
+    }
+    CHECK(bad == 0);
+    CHECK(ctx->prop_refs[ctx->n_props - 1] != 0xFFFFFFFFu);
+    dvs_solver_destroy(ctx);
+    dvs_block_alloc_destroy(ba);
+    free(buf);
+    dvs_builder_free_problem(b, p, sz);
+    dvs_builder_destroy(b);
+}
+
+static void test_prop_id_limit(void) {
+    /* More propagators than Propagator.prop_id (20 bits) can name. */
+    enum { N = DVS_MAX_PROPS + 5000 };
     dvs_builder_t *b = dvs_builder_create(0, NULL);
     for (uint32_t i = 0; i < N; i++) dvs_builder_add_var(b, i, 32, 1, 0, 1000000);
     for (uint32_t i = 0; i + 1 < N; i++)
@@ -173,6 +204,7 @@ int main(void) {
     test_compile_grows();
     test_incremental_past_8192();
     test_fixed_mode();
+    test_props_past_16_bits();
     test_prop_id_limit();
     if (failures) fprintf(stderr, "%d failure(s)\n", failures);
     else printf("ok\n");

@@ -207,7 +207,7 @@ static uint32_t _alloc_prop(dvs_ctx_t *ctx,
 
     p->fire       = fire;
     p->queue_next = EXPR_NULL;
-    p->prop_id    = (uint16_t)ctx->n_props++;
+    p->prop_id    = ctx->n_props++;
     p->priority   = priority;
     p->flags      = 0;
 
@@ -5244,7 +5244,7 @@ uint32_t prop_add_disj_clause(dvs_ctx_t *ctx,
     memset(dc, 0, sizeof(DisjClause_t));
     dc->hdr.fire       = _fire_disj_clause;
     dc->hdr.queue_next = EXPR_NULL;
-    dc->hdr.prop_id    = (uint16_t)ctx->n_props++;
+    dc->hdr.prop_id    = ctx->n_props++;
     dc->hdr.priority   = priority;
     dc->hdr.flags      = PROP_FLAG_WIDE_WATCH;
     dc->n_vars         = n_watch;
@@ -5468,7 +5468,7 @@ uint32_t prop_add_all_different(dvs_ctx_t *ctx, uint32_t n_vars,
 
     ad->hdr.fire       = _fire_all_different_32;
     ad->hdr.queue_next = EXPR_NULL;
-    ad->hdr.prop_id    = (uint16_t)ctx->n_props++;
+    ad->hdr.prop_id    = ctx->n_props++;
     ad->hdr.priority   = priority;
     ad->hdr.flags      = PROP_FLAG_WIDE_WATCH;
     ad->n_vars         = n_vars;
@@ -5567,7 +5567,7 @@ uint32_t prop_add_sum_eq_32(dvs_ctx_t *ctx, uint32_t result_id,
 
     s->hdr.fire       = _fire_sum_eq_32;
     s->hdr.queue_next = EXPR_NULL;
-    s->hdr.prop_id    = (uint16_t)ctx->n_props++;
+    s->hdr.prop_id    = ctx->n_props++;
     s->hdr.priority   = priority;
     s->hdr.flags      = PROP_FLAG_WIDE_WATCH;
     s->n_vars         = n_total;

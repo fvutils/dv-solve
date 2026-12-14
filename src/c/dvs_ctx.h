@@ -706,8 +706,8 @@ int dvs_ctx_reserve_vars(dvs_ctx_t *ctx, uint32_t n);
 /** Start using dist_offsets (all 0: no dist on any variable). */
 void dvs_ctx_enable_dists(dvs_ctx_t *ctx);
 
-/** The most propagators a context holds: Propagator.prop_id is 16 bits. */
-#define DVS_MAX_PROPS 0xFFFFu
+/** The most propagators a context holds: Propagator.prop_id is 20 bits. */
+#define DVS_MAX_PROPS 0xFFFFFu
 
 /** As dvs_ctx_reserve_vars, for the per-propagator tables. Fails past
  *  DVS_MAX_PROPS. */
