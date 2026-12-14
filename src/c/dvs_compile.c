@@ -2036,58 +2036,75 @@ static int _is_bool_op(dvs_binop_t op) {
  */
 static uint32_t _expr_width(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
                             int depth) {
-    if (ref == EXPR_NULL || depth > 32) return 0;
-    ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, ref);
-    switch (k) {
-    case EXPR_VAR: {
-        ExprVar *ev = (ExprVar *)dvs_pool_ptr(&sp->pool, ref);
-        uint32_t vid = _resolve(ctx, ev->var_id);
-        if (vid >= ctx->n_vars_capacity) return 0;
-        return ctx->vars[vid].width;
-    }
-    case EXPR_CONST:
-        /* A sized constant has its own width; an unsized one adapts. */
-        return ((ExprConst *)dvs_pool_ptr(&sp->pool, ref))->width;
-    case EXPR_CONST_WIDE:
-        return (uint32_t)((ExprConstWide *)dvs_pool_ptr(&sp->pool, ref))->width;
-    case EXPR_EXTEND: {
-        ExprExtend *ee = (ExprExtend *)dvs_pool_ptr(&sp->pool, ref);
-        return ee->to_bits;
-    }
-    case EXPR_SV_CAST:
-        return ((ExprSvCast *)dvs_pool_ptr(&sp->pool, ref))->to_bits;
-    case EXPR_EXTRACT: {
-        ExprExtract *ex = (ExprExtract *)dvs_pool_ptr(&sp->pool, ref);
-        return (uint32_t)(ex->hi_bit - ex->lo_bit + 1);
-    }
-    case EXPR_CONCAT: {
-        ExprConcat *ec = (ExprConcat *)dvs_pool_ptr(&sp->pool, ref);
-        uint32_t hw = _expr_width(ctx, sp, ec->hi, depth + 1);
-        return hw ? (uint32_t)(hw + ec->lo_width) : 0;
-    }
-    case EXPR_UNARY: {
-        ExprUnary *eu = (ExprUnary *)dvs_pool_ptr(&sp->pool, ref);
-        return _expr_width(ctx, sp, eu->operand, depth + 1);
-    }
-    case EXPR_ITE: {
-        ExprITE *ei = (ExprITE *)dvs_pool_ptr(&sp->pool, ref);
-        uint32_t tw = _expr_width(ctx, sp, ei->then_e, depth + 1);
-        uint32_t ew = _expr_width(ctx, sp, ei->else_e, depth + 1);
-        return tw > ew ? tw : ew;
-    }
-    case EXPR_BINARY: {
-        ExprBinary *eb = (ExprBinary *)dvs_pool_ptr(&sp->pool, ref);
-        if (_is_bool_op(eb->op)) return 1;
-        /* A shift's result width is the width of the value being shifted;
-         * the shift amount is unrelated and must not widen it. */
-        if (eb->op == DVS_BIN_LSHIFT || eb->op == DVS_BIN_RSHIFT || eb->op == DVS_BIN_ASHR)
-            return _expr_width(ctx, sp, eb->lhs, depth + 1);
-        uint32_t lw = _expr_width(ctx, sp, eb->lhs, depth + 1);
-        uint32_t rw = _expr_width(ctx, sp, eb->rhs, depth + 1);
-        return lw > rw ? lw : rw;
-    }
-    default:
-        return 0;
+    /* The width is the widest of the operands: walk a chain's left operands
+     * in the loop, so only nesting on the right counts against the depth
+     * cap. `0 + b1 + ... + bN` is left-nested, and its width is its deepest
+     * node's (`0 + b1`, 32 bits); a recursion capped at 32 levels lost it at
+     * N > 32 and summed 1-bit, so three 1s made `== 1` (arrange's "exactly
+     * one binding" with 97 bindings). */
+    uint32_t w = 0, x;
+    for (;;) {
+        if (ref == EXPR_NULL || depth > 32) return w;
+        ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, ref);
+        switch (k) {
+        case EXPR_VAR: {
+            ExprVar *ev = (ExprVar *)dvs_pool_ptr(&sp->pool, ref);
+            uint32_t vid = _resolve(ctx, ev->var_id);
+            x = vid < ctx->n_vars_capacity ? ctx->vars[vid].width : 0;
+            break;
+        }
+        case EXPR_CONST:
+            /* A sized constant has its own width; an unsized one adapts. */
+            x = ((ExprConst *)dvs_pool_ptr(&sp->pool, ref))->width;
+            break;
+        case EXPR_CONST_WIDE:
+            x = (uint32_t)((ExprConstWide *)dvs_pool_ptr(&sp->pool, ref))->width;
+            break;
+        case EXPR_EXTEND:
+            x = ((ExprExtend *)dvs_pool_ptr(&sp->pool, ref))->to_bits;
+            break;
+        case EXPR_SV_CAST:
+            x = ((ExprSvCast *)dvs_pool_ptr(&sp->pool, ref))->to_bits;
+            break;
+        case EXPR_EXTRACT: {
+            ExprExtract *ex = (ExprExtract *)dvs_pool_ptr(&sp->pool, ref);
+            x = (uint32_t)(ex->hi_bit - ex->lo_bit + 1);
+            break;
+        }
+        case EXPR_CONCAT: {
+            ExprConcat *ec = (ExprConcat *)dvs_pool_ptr(&sp->pool, ref);
+            uint32_t hw = _expr_width(ctx, sp, ec->hi, depth + 1);
+            x = hw ? (uint32_t)(hw + ec->lo_width) : 0;
+            break;
+        }
+        case EXPR_UNARY:
+            ref = ((ExprUnary *)dvs_pool_ptr(&sp->pool, ref))->operand;
+            continue;
+        case EXPR_ITE: {
+            ExprITE *ei = (ExprITE *)dvs_pool_ptr(&sp->pool, ref);
+            x = _expr_width(ctx, sp, ei->then_e, depth + 1);
+            if (x > w) w = x;
+            ref = ei->else_e;
+            continue;
+        }
+        case EXPR_BINARY: {
+            ExprBinary *eb = (ExprBinary *)dvs_pool_ptr(&sp->pool, ref);
+            if (_is_bool_op(eb->op)) { x = 1; break; }
+            /* A shift's result width is the width of the value being shifted;
+             * the shift amount is unrelated and must not widen it. */
+            if (eb->op != DVS_BIN_LSHIFT && eb->op != DVS_BIN_RSHIFT
+                    && eb->op != DVS_BIN_ASHR) {
+                x = _expr_width(ctx, sp, eb->rhs, depth + 1);
+                if (x > w) w = x;
+            }
+            ref = eb->lhs;
+            continue;
+        }
+        default:
+            x = 0;
+            break;
+        }
+        return x > w ? x : w;
     }
 }
 
@@ -2100,45 +2117,51 @@ static uint32_t _expr_width(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
  * came back unsat. */
 static int _expr_has_signed(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
                             int depth) {
-    if (ref == EXPR_NULL || depth > 32) return 0;
-    ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, ref);
-    switch (k) {
-    case EXPR_VAR: {
-        ExprVar *ev = (ExprVar *)dvs_pool_ptr(&sp->pool, ref);
-        uint32_t vid = _resolve(ctx, ev->var_id);
-        if (vid >= ctx->n_vars_capacity) return 0;
-        return (ctx->vars[vid].flags & VAR_SIGNED) != 0;
-    }
-    case EXPR_CONST: {
-        ExprConst *ec = (ExprConst *)dvs_pool_ptr(&sp->pool, ref);
-        return ec->width != 0 && ec->is_signed != 0;
-    }
-    case EXPR_CONST_WIDE:
-        return ((ExprConstWide *)dvs_pool_ptr(&sp->pool, ref))->is_signed != 0;
-    case EXPR_EXTEND:
-        /* An extend keeps its operand's signedness (dvs_sv.h). */
-        return _expr_has_signed(ctx, sp,
-            ((ExprExtend *)dvs_pool_ptr(&sp->pool, ref))->operand, depth + 1);
-    case EXPR_SV_CAST:
-        return ((ExprSvCast *)dvs_pool_ptr(&sp->pool, ref))->dst_signed != 0;
-    case EXPR_UNARY:
-        return _expr_has_signed(ctx, sp,
-            ((ExprUnary *)dvs_pool_ptr(&sp->pool, ref))->operand, depth + 1);
-    case EXPR_ITE: {
-        ExprITE *ei = (ExprITE *)dvs_pool_ptr(&sp->pool, ref);
-        return _expr_has_signed(ctx, sp, ei->then_e, depth + 1) ||
-               _expr_has_signed(ctx, sp, ei->else_e, depth + 1);
-    }
-    case EXPR_BINARY: {
-        ExprBinary *eb = (ExprBinary *)dvs_pool_ptr(&sp->pool, ref);
-        if (_is_bool_op(eb->op)) return 0;
-        if (eb->op == DVS_BIN_LSHIFT || eb->op == DVS_BIN_RSHIFT || eb->op == DVS_BIN_ASHR)
-            return _expr_has_signed(ctx, sp, eb->lhs, depth + 1);
-        return _expr_has_signed(ctx, sp, eb->lhs, depth + 1) ||
-               _expr_has_signed(ctx, sp, eb->rhs, depth + 1);
-    }
-    default:
-        return 0;
+    /* Left operands in the loop, as in _expr_width. */
+    for (;;) {
+        if (ref == EXPR_NULL || depth > 32) return 0;
+        ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, ref);
+        switch (k) {
+        case EXPR_VAR: {
+            ExprVar *ev = (ExprVar *)dvs_pool_ptr(&sp->pool, ref);
+            uint32_t vid = _resolve(ctx, ev->var_id);
+            if (vid >= ctx->n_vars_capacity) return 0;
+            return (ctx->vars[vid].flags & VAR_SIGNED) != 0;
+        }
+        case EXPR_CONST: {
+            ExprConst *ec = (ExprConst *)dvs_pool_ptr(&sp->pool, ref);
+            return ec->width != 0 && ec->is_signed != 0;
+        }
+        case EXPR_CONST_WIDE:
+            return ((ExprConstWide *)dvs_pool_ptr(&sp->pool, ref))->is_signed != 0;
+        case EXPR_EXTEND:
+            /* An extend keeps its operand's signedness (dvs_sv.h). */
+            ref = ((ExprExtend *)dvs_pool_ptr(&sp->pool, ref))->operand;
+            continue;
+        case EXPR_SV_CAST:
+            return ((ExprSvCast *)dvs_pool_ptr(&sp->pool, ref))->dst_signed != 0;
+        case EXPR_UNARY:
+            ref = ((ExprUnary *)dvs_pool_ptr(&sp->pool, ref))->operand;
+            continue;
+        case EXPR_ITE: {
+            ExprITE *ei = (ExprITE *)dvs_pool_ptr(&sp->pool, ref);
+            if (_expr_has_signed(ctx, sp, ei->then_e, depth + 1)) return 1;
+            ref = ei->else_e;
+            continue;
+        }
+        case EXPR_BINARY: {
+            ExprBinary *eb = (ExprBinary *)dvs_pool_ptr(&sp->pool, ref);
+            if (_is_bool_op(eb->op)) return 0;
+            if (eb->op != DVS_BIN_LSHIFT && eb->op != DVS_BIN_RSHIFT
+                    && eb->op != DVS_BIN_ASHR
+                    && _expr_has_signed(ctx, sp, eb->rhs, depth + 1))
+                return 1;
+            ref = eb->lhs;
+            continue;
+        }
+        default:
+            return 0;
+        }
     }
 }
 
