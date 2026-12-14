@@ -2860,14 +2860,23 @@ static int _explain_bvsum_lifted(dvs_ctx_t *ctx, uint32_t X, uint32_t Y, uint32_
         if (is_lb) {                      /* Y + Z >= B, and Y + Z <= mask */
             if (dvs_add_u64_ovf(HI(Y), HI(Z), &t) || t > mask) return -1;
             if (dvs_add_u64_ovf(LO(Y), LO(Z), &t) || t < B) return -1;
-            LIT(Y, 1, B > LO(Z) ? B - LO(Z) : 0);
-            LIT(Z, 1, LO(Z));
-            LIT(Y, 0, mask - HI(Z));
-            LIT(Z, 0, HI(Z));
+            /* Z's literals as weak as Y's current bounds allow, down to
+             * Z's root bounds, which the clause drops: with Z decided and
+             * Y far from both edges the clause is about Y alone (02-mem-map:
+             * a decided `size` kept every clause on `base` to that size). */
+            uint64_t zl = B > LO(Y) ? B - LO(Y) : 0, zh = mask - HI(Y);
+            if (zl < (uint64_t)lcg_root_bound(ctx, Z, 1)) zl = (uint64_t)lcg_root_bound(ctx, Z, 1);
+            if (zh > (uint64_t)lcg_root_bound(ctx, Z, 0)) zh = (uint64_t)lcg_root_bound(ctx, Z, 0);
+            LIT(Y, 1, B > zl ? B - zl : 0);
+            LIT(Z, 1, zl);
+            LIT(Y, 0, mask - zh);
+            LIT(Z, 0, zh);
         } else {                          /* Y + Z <= B (cannot wrap: B <= mask) */
             if (dvs_add_u64_ovf(HI(Y), HI(Z), &t) || t > B) return -1;
-            LIT(Y, 0, B - HI(Z));
-            LIT(Z, 0, HI(Z));
+            uint64_t zh = B - HI(Y);   /* as above */
+            if (zh > (uint64_t)lcg_root_bound(ctx, Z, 0)) zh = (uint64_t)lcg_root_bound(ctx, Z, 0);
+            LIT(Y, 0, B - zh);
+            LIT(Z, 0, zh);
         }
         return 0;
     }

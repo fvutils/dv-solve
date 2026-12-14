@@ -74,6 +74,12 @@ struct dvs_handle_s {
     uint32_t       wait;       /* dropping periods before the next trial    */
     uint32_t       backoff;    /* the wait after the next failed trial      */
     uint32_t       n_kept;     /* clauses this call started with            */
+    /* The STATE values the last call pinned, (var_id, value) pairs in var_id
+     * order: what it learnt holds under them, and is kept for a call that
+     * pins the same (handle_open). pins_bad: not recorded (no memory). */
+    int64_t       *pins;
+    uint32_t       n_pins;
+    uint8_t        pins_bad;
     uint32_t       cap_id;     /* DVS_CAPTURE: the id its calls are recorded
                                 * with; 0 when not recorded                 */
     uint32_t      *width;      /* declared width per var_id                 */
@@ -295,6 +301,7 @@ void dvs_handle_free(dvs_handle_t *h) {
     free(h->aexports);
     for (uint32_t v = 0; h->hist && v < h->n_vars; v++) free(h->hist[v]);
     free(h->hist);
+    free(h->pins);
     free(h->n_hist);
     free(h->cap_hist);
     free(h->kind);
@@ -444,10 +451,34 @@ static void ref_write_limbs(const dvs_ref_t *rf, const uint64_t *l, uint32_t wid
     }
 }
 
-/* Compile the context (again, when stale) and exclude the held randc values. */
-static int handle_open(dvs_handle_t *h) {
+/* Does a call with refs pin the STATE values the last one did? */
+static int pins_same(const dvs_handle_t *h, const dvs_ref_t *refs) {
+    if (h->pins_bad) return 0;
+    uint32_t k = 0;
+    for (uint32_t v = 0; v < h->n_vars; v++) {
+        if (!h->declared[v] || h->kind[v] != DVS_VAR_STATE || !refs[v].addr) continue;
+        if (k == h->n_pins || h->pins[2 * k] != v
+                || h->pins[2 * k + 1] != ref_read(&refs[v], ref_bytes(&refs[v])))
+            return 0;
+        k++;
+    }
+    return k == h->n_pins;
+}
+
+/* Compile the context (again, when stale) and exclude the held randc values.
+ * same_pins: the call pins the STATE values the last one did, so the clauses
+ * settled after it, learnt under those pins, still hold. */
+static int handle_open(dvs_handle_t *h, int same_pins) {
     if (h->ctx && !h->stale) {
-        dvs_solver_reset(h->ctx);   /* the clauses were settled after the last call */
+        if (same_pins) {
+            dvs_search_reset_same_pins(h->ctx);
+        } else {
+            /* It drops what was learnt under the context's pins; imported
+             * clauses assume the recorded pins without the context's. */
+            const int imported = !h->ctx->n_root_pins && h->n_pins;
+            dvs_solver_reset(h->ctx);
+            if (imported && h->ctx->lcg) lcg_reset((LCGCtx *)h->ctx->lcg);
+        }
         return 0;
     }
     if (h->ctx) dvs_solver_free(h->ctx);
@@ -472,7 +503,7 @@ static int handle_open(dvs_handle_t *h) {
 #define RANDOMIZE_PINNED 0x7FFF
 
 static int solve_once(dvs_handle_t *h, const dvs_ref_t *refs, uint64_t seed) {
-    if (handle_open(h) != 0) return DVS_RANDOMIZE_ERROR;
+    if (handle_open(h, pins_same(h, refs)) != 0) return DVS_RANDOMIZE_ERROR;
     if (h->compile_rc == DVS_COMPILE_UNSAT) return DVS_RANDOMIZE_UNSAT;
     /* CDCL left a constraint out (one over 64 bits it could not narrow) of a
      * problem it kept because of its STATE variables or solve order: solved
@@ -483,6 +514,14 @@ static int solve_once(dvs_handle_t *h, const dvs_ref_t *refs, uint64_t seed) {
         return RANDOMIZE_PINNED;
     if (h->compile_rc != DVS_COMPILE_OK) return DVS_RANDOMIZE_ERROR;
 
+    if (!h->pins && h->n_vars) h->pins = malloc(2 * (size_t)h->n_vars * sizeof *h->pins);
+    h->n_pins = 0;
+    h->pins_bad = h->n_vars && !h->pins;
+    for (uint32_t v = 0; h->pins && v < h->n_vars; v++) {
+        if (!h->declared[v] || h->kind[v] != DVS_VAR_STATE || !refs[v].addr) continue;
+        h->pins[2 * h->n_pins] = v;
+        h->pins[2 * h->n_pins++ + 1] = ref_read(&refs[v], ref_bytes(&refs[v]));
+    }
     for (uint32_t v = 0; v < h->n_vars; v++) {
         if (!h->declared[v] || h->kind[v] != DVS_VAR_STATE || !refs[v].addr) continue;
         if (dvs_solver_pin_var(h->ctx, v, ref_read(&refs[v], ref_bytes(&refs[v]))) != 0)
@@ -719,10 +758,10 @@ static void handle_settle(dvs_handle_t *h) {
         h->fired = 0;
     }
     h->n_kept = 0;
-    /* Pins: dvs_solver_reset drops what was learnt under them. A relaxed
-     * soft constraint is a root bound (its assumption at 0) that the next
-     * call, starting from every soft, does not have. */
-    if (!lcg || c->n_root_pins) return;
+    /* Kept under pins only for a call that pins the same (handle_open). A
+     * relaxed soft constraint is a root bound (its assumption at 0) that the
+     * next call, starting from every soft, does not have. */
+    if (!lcg) return;
     uint32_t na = c->n_assumptions;
     int relaxed = na && !dvs_soft_all_active(c);
     if (h->keep && !relaxed) {
@@ -770,8 +809,12 @@ size_t dvs_handle_export_state(const dvs_handle_t *h, int64_t *buf, size_t cap) 
     PUT((int64_t)nt);
     if (nt && n + nt <= cap) dvs_search_export_tiers(c, buf + n, nt);
     n += nt;
-    /* Clauses learnt under pins assume them. */
-    const LCGCtx *lcg = c && !c->n_root_pins ? (const LCGCtx *)c->lcg : NULL;
+    /* The pins the clauses were learnt under, then the clauses. */
+    if (nt) {
+        PUT(h->pins_bad ? 0 : h->n_pins);
+        for (uint32_t k = 0; !h->pins_bad && k < 2 * h->n_pins; k++) PUT(h->pins[k]);
+    }
+    const LCGCtx *lcg = c && !h->pins_bad ? (const LCGCtx *)c->lcg : NULL;
     for (uint32_t i = 0; lcg && i < lcg->clause_db.n_clauses; i++) {
         const Clause *cl = lcg->clause_db.clauses[i];
         if (!cl) continue;
@@ -826,11 +869,19 @@ int dvs_handle_import_state(dvs_handle_t *h, const int64_t *buf, size_t n) {
     /* Compile now (excluding the randc histories), load the tier verdicts,
      * and add the kept clauses as lcg_retain_used left them, from an epoch
      * now ended. */
-    if (handle_open(h) != 0 || h->compile_rc != DVS_COMPILE_OK
+    if (handle_open(h, 0) != 0 || h->compile_rc != DVS_COMPILE_OK
             || dvs_search_import_tiers(h->ctx, buf + i, nt) != 0
             || dvs_search_lcg_open(h->ctx) != 0)
         return -1;
     i += nt;
+    if (i >= n || (uint64_t)buf[i] > (n - i - 1) / 2 || (uint64_t)buf[i] > h->n_vars) return -1;
+    h->n_pins = (uint32_t)buf[i++];
+    free(h->pins);
+    h->pins = malloc((2 * (size_t)h->n_vars + 1) * sizeof *h->pins);
+    if (!h->pins) return -1;
+    memcpy(h->pins, buf + i, 2 * (size_t)h->n_pins * sizeof *h->pins);
+    h->pins_bad = 0;
+    i += 2 * (size_t)h->n_pins;
     LCGCtx *lcg = (LCGCtx *)h->ctx->lcg;
     Literal lits[MAX_CLAUSE_LITS];
     while (i < n) {

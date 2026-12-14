@@ -147,22 +147,24 @@ static Prob dist(dvs_builder_t *b) {
     return finish(b, pr);
 }
 
-/* memmap.nonoverlap_regions in small: three regions, base[7:0] == 0, size in
+/* memmap.nonoverlap_regions in small: four regions, base[7:0] == 0, size in
  * [256, 16384], base + size <= 0x100000 wrapping, pairwise apart. Each base
  * lies in one of two intervals, a fact bounds cannot hold: the clause that
- * says so is learnt once and fires on every later call, so the site keeps it. */
+ * says so is learnt once and fires on every later call, so the site keeps it.
+ * Learning it takes about one conflict a base, so it takes four bases for
+ * dropping to cost the keep policy's trial threshold. */
 static Prob regions(dvs_builder_t *b) {
     Prob pr = { .engine = DVS_ENGINE_CDCL, .carries = 1, .keeps = 1 };
-    for (int i = 0; i < 3; i++) var(b, &pr, 32, 0, 0xFFFFFFFFll);
-    for (int i = 0; i < 3; i++) var(b, &pr, 32, 256, 16384);
-    for (uint32_t i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) var(b, &pr, 32, 0, 0xFFFFFFFFll);
+    for (int i = 0; i < 4; i++) var(b, &pr, 32, 256, 16384);
+    for (uint32_t i = 0; i < 4; i++) {
         dvs_builder_add_constraint(b, B(b, DVS_BIN_EQ, B(b, DVS_BIN_BAND, V(b, i), K(b, 255)), K(b, 0)));
-        dvs_builder_add_constraint(b, B(b, DVS_BIN_LTE, B(b, DVS_BIN_ADD, V(b, i), V(b, i + 3)),
+        dvs_builder_add_constraint(b, B(b, DVS_BIN_LTE, B(b, DVS_BIN_ADD, V(b, i), V(b, i + 4)),
                                         K(b, 0x100000)));
         for (uint32_t j = 0; j < i; j++)
             dvs_builder_add_constraint(b, B(b, DVS_BIN_OR,
-                B(b, DVS_BIN_LTE, B(b, DVS_BIN_ADD, V(b, i), V(b, i + 3)), V(b, j)),
-                B(b, DVS_BIN_LTE, B(b, DVS_BIN_ADD, V(b, j), V(b, j + 3)), V(b, i))));
+                B(b, DVS_BIN_LTE, B(b, DVS_BIN_ADD, V(b, i), V(b, i + 4)), V(b, j)),
+                B(b, DVS_BIN_LTE, B(b, DVS_BIN_ADD, V(b, j), V(b, j + 4)), V(b, i))));
     }
     return finish(b, pr);
 }

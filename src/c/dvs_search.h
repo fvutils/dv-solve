@@ -142,6 +142,13 @@ void dvs_solver_set_seed(dvs_ctx_t *ctx, uint64_t seed);
 int dvs_search_lcg_open(dvs_ctx_t *ctx);
 
 /**
+ * dvs_solver_reset(), keeping what was learnt under the pins, for a caller
+ * that pins the very same values again before the next solve: the clauses
+ * that dropped a pin as a root literal hold again once it is back.
+ */
+void dvs_search_reset_same_pins(dvs_ctx_t *ctx);
+
+/**
  * What a context carries from one seeded solve to the next besides its
  * learnt clauses: the box tier's probe verdict, the enumeration tier's state
  * and list, the multiply-count maximum. Each is settled by the first solves

@@ -5058,6 +5058,11 @@ void dvs_solver_reset(dvs_ctx_t *ctx) {
     if (ctx && ctx->oracle) dvs_oracle_on_reset(ctx);
 }
 
+void dvs_search_reset_same_pins(dvs_ctx_t *ctx) {
+    if (ctx && ctx->n_checkpoints == 0) ctx->n_root_pins = 0;
+    dvs_solver_reset(ctx);
+}
+
 static void _solver_reset(dvs_ctx_t *ctx) {
     if (!ctx || !ctx->initial_vars || ctx->initial_n_vars == 0) return;
     ctx->search_sealed = 0;            /* undone below */
