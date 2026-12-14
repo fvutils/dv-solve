@@ -659,9 +659,25 @@ stale TODOs and obsolete knobs from milestones 1-3 as they are touched.
     pass / 3 xfail (and ~6 s instead of ~4 min). Bench new/old (pre-D3
     binary): shapes default 0.84, fuzz default 0.98 (bitblast 1.01),
     ws1-nomix64 default 0.84.
-- [ ] D4 Narrow problems unchanged vs base 32138b2 after D1/D3 (5.2/C4
+- [x] D4 Narrow problems unchanged vs base 32138b2 after D1/D3 (5.2/C4
   checks: smt2 output identity on all .smt2 files, seeded values,
-  ab_compare, sat-core); -DDVS_NO_INT128 paths tested.
+  ab_compare, sat-core); -DDVS_NO_INT128 paths tested. Result at d0ead83:
+  - smt2 output A/B on all 843 .smt2 files in the tree: 0 diffs (wide
+    files included).
+  - Seeded values (seed_values.py, 200 seeds, build/ rebuilt at d0ead83):
+    identical to base.
+  - ab_compare B/A: swizzle 1.012, api 0.966, fixtures 0.995, field 0.975
+    (fixed A-then-B order, see D2).
+  - Interleaved per-file min-of-15 (tier1/verilator/gaps): total 1.0006,
+    per-file geomean 0.998 (D2 read 1.000/1.000/0.998). tier2+tier3 (84
+    files, min-of-3): total 1.012, geomean 1.005, median 1.011; same code
+    path and identical output, so taken as the D2 code-placement shift.
+  - sat-core via collect_subset vs the stored perf-base-sat records read
+    2.84x uniformly across all groups (incl. files that never reach wide
+    code); the one-shot interleaved runs above show ~1.0, so that is host
+    speed now vs when the base records were taken, not the code.
+  - -DDVS_NO_INT128: test_dvs_bv under ASan/UBSan (int128 and portable)
+    and test_wide_trail portable path pass.
 
 
 Goal: CDCL handles variables of any width natively, instead of rejecting
