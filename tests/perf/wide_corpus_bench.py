@@ -67,7 +67,7 @@ def run_one(binp, f, arm, timeout):
 
 
 def cmd_run(a):
-    files = sorted(CORPUS.glob(a.glob))
+    files = sorted(Path(a.dir).glob(a.glob))
     arms = a.arms.split(",")
     res = {"bin": str(Path(a.bin).resolve()), "reps": a.reps, "files": {}}
     for f in files:
@@ -139,6 +139,9 @@ def main(argv=None):
     r.add_argument("--out", required=True)
     r.add_argument("--arms", default="bitblast,default,cdcl")
     r.add_argument("--glob", default="*.smt2")
+    r.add_argument("--dir", default=str(CORPUS),
+                   help="directory of *_sat/*_unsat .smt2 files (default: the corpus;"
+                        " scaled sets come from gen_wide_scaled.py)")
     r.add_argument("--reps", type=int, default=3)
     r.add_argument("--slow_s", type=float, default=2.0)
     r.add_argument("--timeout", type=float, default=60.0)

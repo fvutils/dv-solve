@@ -1,0 +1,8 @@
+(set-logic QF_BV)
+; D1: a 256-bit split var in the C1 offset check overran 128-bit buffers (wrong unsat)
+(declare-const m0 (_ BitVec 256))
+(assert (= (bvand m0 #x0000000000000000000000000000000000000000000000000000000000000007) #x0000000000000000000000000000000000000000000000000000000000000000))
+(assert (bvuge m0 #x005bb22e2c0db7b195899d7a93319a55a030927f4b7555b1d7ce78c4aac68561))
+(assert (bvule m0 #x005bb22e2c0db7b195899d7a93319a55a030927f4b7555b1d7ce78c4aac68758))
+(check-sat)
+(get-value (m0))

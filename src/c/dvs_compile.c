@@ -1028,7 +1028,9 @@ static uint32_t _wo_var(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t e,
         if (*(const ExprKind *)nd != EXPR_VAR) return UINT32_MAX;
         id = ((const ExprVar *)nd)->var_id;
         const DvsWideSplit *ws = id < ctx->n_vars ? _wide_split_of(ctx, id) : NULL;
-        if (!ws) return UINT32_MAX;
+        /* Offsets and constants here are 128-bit (uint64_t[2]): a wider
+         * split var would overrun them (wrong unsat on > 192 bits). */
+        if (!ws || ws->width > 128u) return UINT32_MAX;
         *w = ws->width;
     }
     *sg = (ctx->vars[id].flags & VAR_SIGNED) != 0;
