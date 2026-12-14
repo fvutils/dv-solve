@@ -419,7 +419,9 @@ static void _vv_tests(void) {
       CHECK(_vv_solve(128, 0, ~(u128)0 - 1, 1, &c, 1, &nd) == DVS_COMPILE_OK && nd == 1); }
     /* unsat: x < y and y < x; x < x */
     { VV c[2] = { { DVS_BIN_LT, 0, 1 }, { DVS_BIN_LT, 1, 0 } };
-      CHECK(_vv_solve(100, 0, B, 3, c, 2, &nd) == 1000 + DVS_SOLVE_UNSAT); }
+      /* the offset pass (item C1) now refutes this cycle at compile time */
+      int rc = _vv_solve(100, 0, B, 3, c, 2, &nd);
+      CHECK(rc == 1000 + DVS_SOLVE_UNSAT || (rc != DVS_COMPILE_OK && rc < 1000)); }
     { VV c = { DVS_BIN_LT, 0, 0 };
       int rc = _vv_solve(100, 0, B, 3, &c, 1, &nd);
       CHECK(rc != DVS_COMPILE_OK); }

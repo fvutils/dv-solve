@@ -2,34 +2,12 @@
 # test_wide_corpus.py xfails these; remove a line once CDCL answers the file.
 # s* shapes: refused compile (>128-bit vars, n-ary distinct, extract, bvand,
 #   wide = under =>, 129-bit add); fuzz_*: wrap-around add/sub search gives up (C1/C2).
-fuzz_w011_unsat
-fuzz_w015_unsat
-fuzz_w038_unsat
-fuzz_w054_unsat
-fuzz_w057_unsat
-fuzz_w072_unsat
-fuzz_w097_unsat
-fuzz_w102_unsat
-fuzz_w111_unsat
-fuzz_w126_unsat
 fuzz_w127_unsat
-fuzz_w132_unsat
 fuzz_w136_sat
-fuzz_w137_unsat
 fuzz_w155_sat
-fuzz_w161_unsat
-fuzz_w167_unsat
-fuzz_w172_unsat
-fuzz_w185_unsat
 fuzz_w187_sat
 fuzz_w191_sat
-fuzz_w194_unsat
 fuzz_w231_sat
-fuzz_w242_unsat
-fuzz_w246_unsat
-fuzz_w255_unsat
-fuzz_w256_unsat
-fuzz_w267_unsat
 fuzz_w274_sat
 fuzz_w283_unsat
 fuzz_w287_sat

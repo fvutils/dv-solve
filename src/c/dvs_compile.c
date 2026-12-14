@@ -1070,6 +1070,56 @@ static int _wo_cmp(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t root, uin
     return 1;
 }
 
+/* Order cycles across classes: each value (rep, off) is a node, `x < y` and
+ * `x <= y` between vars are edges (one sign at a time). A strict edge, or an
+ * `x != y`, inside a cycle proves unsat. 1 unsat, 0 not shown (or too big). */
+static int _wo_order_unsat(DvsWo *u, const dvs_ctx_t *ctx, dvs_problem_t *sp,
+                           const dvs_expr_t *roots, uint32_t nr) {
+    uint32_t nrep[64]; uint64_t noff[64][2]; uint64_t reach[64];
+    uint8_t se[128][2];
+    for (int sg = 0; sg < 2; sg++) {
+        uint32_t nn = 0, nse = 0;
+        memset(reach, 0, sizeof reach);
+        for (uint32_t ri = 0; ri < nr; ri++) {
+            uint32_t x, y, cw; dvs_binop_t op; uint64_t kw[2];
+            if (!_wo_cmp(ctx, sp, roots[ri], &x, &y, &op, kw, &cw) || y == UINT32_MAX) continue;
+            if (op != DVS_BIN_LT && op != DVS_BIN_LTE && op != DVS_BIN_NEQ) continue;
+            if (op != DVS_BIN_NEQ && ((ctx->vars[x].flags & VAR_SIGNED) != 0) != sg) continue;
+            uint32_t id[2], v[2] = {x, y};
+            for (int s = 0; s < 2; s++) {
+                uint64_t o[2]; uint32_t r = _wo_find(u, ctx, v[s], o), i;
+                dvs_bv_mask(o, cw);
+                for (i = 0; i < nn; i++)
+                    if (nrep[i] == r && noff[i][0] == o[0] && noff[i][1] == o[1]) break;
+                if (i == nn) {
+                    if (nn == 64) return 0;
+                    nrep[nn] = r; noff[nn][0] = o[0]; noff[nn][1] = o[1]; nn++;
+                }
+                id[s] = i;
+            }
+            if (id[0] == id[1]) continue;              /* one class: arcs */
+            if (op != DVS_BIN_LTE) {
+                if (nse == 128) return 0;
+                se[nse][0] = (uint8_t)id[0]; se[nse][1] = (uint8_t)id[1];
+                nse++;
+            }
+            if (op != DVS_BIN_NEQ) reach[id[0]] |= 1ull << id[1];
+            if (op == DVS_BIN_LT) se[nse - 1][0] |= 0x80;  /* order edge */
+        }
+        for (uint32_t k = 0; k < nn; k++)
+            for (uint32_t i = 0; i < nn; i++)
+                if ((reach[i] >> k) & 1) reach[i] |= reach[k];
+        for (uint32_t e = 0; e < nse; e++) {
+            uint32_t i = se[e][0] & 0x7f, j = se[e][1];
+            /* x < y: y reaches x. x != y: each reaches the other. */
+            if ((se[e][0] & 0x80) ? ((reach[j] >> i) & 1)
+                                  : (((reach[j] >> i) & 1) && ((reach[i] >> j) & 1)))
+                return 1;
+        }
+    }
+    return 0;
+}
+
 /* 1 when the wide offsets prove `sp` unsat, 0 otherwise (or no memory). */
 static int _wide_offset_unsat(const dvs_ctx_t *ctx, dvs_problem_t *sp) {
     uint32_t n = ctx->n_vars;
@@ -1091,8 +1141,35 @@ static int _wide_offset_unsat(const dvs_ctx_t *ctx, dvs_problem_t *sp) {
         if (_wide_arith_match(ctx, sp, r, sid, ak, &sub)) {
             uint32_t w = ctx->vars[sid[0]].width, a = sid[1], bb = sid[2];
             uint64_t k[2], t[2];
+            uint32_t r0 = sid[0];
+            /* An operand in r's own class is r + d: r == (r + da) +- b etc. */
+            uint64_t orr[2], da[2], db[2];
+            uint32_t ro = _wo_find(&u, ctx, r0, orr);
+            int ina = 0, inb = 0;
+            if (ro != n) {
+                if (a != UINT32_MAX && _wo_find(&u, ctx, a, da) == ro) {
+                    ina = 1; dvs_bv_sub(da, da, orr, w);
+                }
+                if (bb != UINT32_MAX && _wo_find(&u, ctx, bb, db) == ro) {
+                    inb = 1; dvs_bv_sub(db, db, orr, w);
+                }
+            }
+            if (ina && inb) {        /* r == (r+da) +- (r+db): r == -(da+db) | da-db */
+                if (sub) dvs_bv_sub(k, da, db, w);
+                else { dvs_bv_add(k, da, db, w); dvs_bv_neg(k, k, w); }
+                if (!_wo_union(&u, ctx, r0, z, n, k, w)) unsat = 1;
+                any = 1; continue;
+            }
+            if ((ina && bb != UINT32_MAX) || (inb && a != UINT32_MAX && !sub)) {
+                /* r == (r+da) + b: b == -da; r == (r+da) - b: b == da;
+                 * r == a + (r+db): a == -db */
+                const uint64_t *d = ina ? da : db;
+                if (sub) memcpy(k, d, 16); else dvs_bv_neg(k, d, w);
+                if (!_wo_union(&u, ctx, ina ? bb : a, z, n, k, w)) unsat = 1;
+                any = 1; continue;
+            }
             /* a var already in the constant class is that constant */
-            if (a != UINT32_MAX && a != bb && _wo_find(&u, ctx, a, t) == n) {
+            if (a != UINT32_MAX && _wo_find(&u, ctx, a, t) == n) {
                 dvs_bv_mask(t, w); memcpy(ak[1], t, 16); a = UINT32_MAX;
             }
             if (bb != UINT32_MAX && a != bb && _wo_find(&u, ctx, bb, t) == n) {
@@ -1104,6 +1181,9 @@ static int _wide_offset_unsat(const dvs_ctx_t *ctx, dvs_problem_t *sp) {
             } else if (bb == UINT32_MAX) {                       /* r == a +- K */
                 if (sub) dvs_bv_neg(k, ak[2], w); else memcpy(k, ak[2], 16);
                 if (!_wo_union(&u, ctx, sid[0], z, a, k, w)) unsat = 1;
+            } else if (a == UINT32_MAX && sub && inb) {   /* r == K - (r+db) */
+                dvs_bv_sub(k, ak[1], db, w);
+                if (k[0] & 1) unsat = 1;                         /* 2r even, K-db odd */
             } else if (a == UINT32_MAX && !sub) {                /* r == K + b */
                 if (!_wo_union(&u, ctx, sid[0], z, bb, ak[1], w)) unsat = 1;
             } else if (sub && a == bb) {                         /* r == a - a */
@@ -1119,6 +1199,7 @@ static int _wide_offset_unsat(const dvs_ctx_t *ctx, dvs_problem_t *sp) {
         }
     }
     if (unsat || !any) goto out;
+    if (_wo_order_unsat(&u, ctx, sp, roots, nr)) { unsat = 1; goto out; }
     /* Arcs: per class rep that has a compare (at most 64 classes). */
     uint32_t nrep = 0;
     for (uint32_t i = 0; i < n; i++) {
