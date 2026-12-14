@@ -471,8 +471,45 @@ C. Add/sub fixes and routing
   that must answer all 115 files (it does). DV_NO_BITBLAST=1 still gives the
   raw CDCL answer, so cdcl_unknown.txt keeps its 15 lines. ctest 55/55;
   smt2 output identical to base on 843 files (knob off).
-- [ ] C3 Benchmark CDCL vs bit-blaster on the corpus; recommend whether normal
+- [x] C3 Benchmark CDCL vs bit-blaster on the corpus; recommend whether normal
   routing should send wide problems to CDCL.
+  Method: `tests/perf/wide_corpus_bench.py` gained a `cdcl-first` arm (no
+  flags, DV_WIDE_CDCL=1; DV_QFBV_CDCL_WORK from the caller's env sets the
+  budget). Shapes (24 files) and fuzz (91) each run 3x (each run = median of
+  3), alone on the host, build-dev at dbff0ae. Per-file value = median of
+  the 3 runs. `default` = bitblast today (within 3%), so it is left out below.
+  Every one of the 115 files is width-only (route: cdcl nb=wide-var); none
+  is `nb_hard`.
+
+  | arm (CDCL budget)    | geomean ms | total ms | max ms | slower >1.25x | faster <0.8x | CDCL answered |
+  |----------------------|-----------:|---------:|-------:|--------------:|-------------:|--------------:|
+  | bitblast             | 2.5        | 479      | 123    | -             | -            | -             |
+  | cdcl-first, 2 ms     | 1.8        | 258      | 44     | 4             | 40           | 104/115       |
+  | cdcl-first, 5 ms     | 1.8        | 270      | 37     | 11            | 36           | -             |
+  | cdcl-first, 20 ms    | 2.0        | 401      | 39     | 11            | 32           | 105/115       |
+  | cdcl-first, 100 ms   | 3.0        | 3271     | 583    | 14            | 24           | -             |
+
+  (slower/faster counted per file against bitblast; whole-ms process wall
+  time, ~1.5 ms of it start-up, so ratios near 1 are noise.)
+  Where CDCL wins: unsat and many-way shapes the bit-blaster pays for in
+  clauses: s10_popcount_unsat 123 -> 4.4 ms, s17_unique_unsat 30 -> 2.8,
+  s17_unique_sat 9.8 -> 2.1, fuzz unsat 7-14 -> 1.5 ms. Where it loses:
+  the 10-11 files CDCL cannot finish (fuzz_w127/w283 wrap-around unsat, 8
+  fuzz sat with wide add chains) pay the whole budget before bit-blasting
+  (at 20 ms: 1.7-4.9 -> 10-30 ms); s10_popcount_sat 18 -> 39-44 ms even
+  though CDCL answers it. A large budget is clearly wrong (100 ms: 3.3 s
+  total, w287 300x slower); 2 ms catches as many CDCL wins as 20 ms (104 vs
+  105 answered) and caps the loss on the rest at ~2 ms.
+  Recommendation: send width-only wide problems to CDCL first by default in
+  the SMT2 front end, with its own small budget (~2 ms, 105200 work units)
+  instead of the shared 20 ms one-shot QF_BV budget, keeping the bit-blaster
+  as the fallback. Cost: answers (models) for wide sat problems come from a
+  different engine, so wide smt2 output changes vs base; narrow problems and
+  the runtime randomization API are untouched (the knob is read only in
+  `_engine_is_bitblast`, smt2_frontend.c). Caveat: corpus problems are tiny
+  (all < 125 ms); larger real problems were not measured. Default left off
+  pending the owner's decision.
+  Logs: $L/c3/ (shapes-*.json, fuzz-*.json, budget-*.json, routes.txt).
 - [ ] C4 Narrow problems unchanged vs base 32138b2 (repeat the 5.2 checks:
   smt2 output identity, seeded values, A/B speed); -DDVS_NO_INT128 path tested.
 

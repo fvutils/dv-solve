@@ -8,6 +8,9 @@ Arms (each a dv-solve-smt2 invocation per file):
   default   no flags (the route users get: CDCL, falling back to the bit-blaster)
   cdcl      --engine=cdcl with DV_NO_BITBLAST=1 (no fallback; "unknown"/refusals
             are recorded as such, their time is not a solve time)
+  cdcl-first  no flags, DV_WIDE_CDCL=1 (item C2: wide problems try CDCL on the
+            one-shot budget, then the bit-blaster; DV_QFBV_CDCL_WORK in the
+            caller's environment sets that budget)
 
 Each file/arm: median wall time of --reps runs (a run slower than --slow_s
 is not repeated). The answer is checked against the file name (_sat/_unsat);
@@ -30,6 +33,7 @@ ARMS = {
     "bitblast": (["--engine=bitblast"], {}),
     "default": ([], {}),
     "cdcl": (["--engine=cdcl"], {"DV_NO_BITBLAST": "1"}),
+    "cdcl-first": ([], {"DV_WIDE_CDCL": "1"}),
 }
 
 
@@ -129,7 +133,7 @@ def main(argv=None):
     r = sp.add_parser("run")
     r.add_argument("--bin", required=True, help="dv-solve-smt2 to time")
     r.add_argument("--out", required=True)
-    r.add_argument("--arms", default=",".join(ARMS))
+    r.add_argument("--arms", default="bitblast,default,cdcl")
     r.add_argument("--glob", default="*.smt2")
     r.add_argument("--reps", type=int, default=3)
     r.add_argument("--slow_s", type=float, default=2.0)
