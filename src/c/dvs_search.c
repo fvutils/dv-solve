@@ -3,7 +3,6 @@
 #include <limits.h>
 #include <string.h>
 #include <assert.h>
-#include <time.h>
 #include <stdio.h>
 #include "dvs_search.h"
 #include "dvs_thread.h"
@@ -18,6 +17,7 @@
 #include "dvs_rng.h"
 #include "dvs_explain.h"
 #include "dvs_diffcycle.h"
+#include "dvs_relate.h"
 #include "dvs_linprobe.h"
 #include "dvs_wide.h"
 
@@ -105,7 +105,8 @@ static int _sc_fork_solve(dvs_ctx_t *ctx, const Literal *assume, uint32_t n,
         dvs_solve_opts_t o;
         if (opts) o = *opts; else memset(&o, 0, sizeof o);
         o.use_lcg = 0;
-        o.time_limit_ms = 5000;
+        o.time_limit_ms = 5000;     /* converted to work */
+        ctx->work_fixed = 0;
         dvs_result_t r = _solver_solve_core(ctx, &o);
         if (r == DVS_SOLVE_OK && dvs_sc_problem &&
             dvs_solver_validate_model(ctx, dvs_sc_problem, NULL) > 0) {
@@ -563,7 +564,38 @@ static uint32_t _mrv_select(dvs_ctx_t *ctx) {
     return EXPR_NULL;
 }
 static uint32_t _select_unassigned_scan(dvs_ctx_t *ctx);
+/* Conflicts in one solve after which conditions of relations are decided
+ * before variables. Fixing values refutes `x == y or x == z` against
+ * `x != y, x != z` one value at a time; deciding which arm holds refutes it for
+ * all of them. Earlier, it would skew what an easy solve draws. Then only in
+ * every other stretch of so many conflicts: a search the rule does not suit
+ * keeps its own order for half of them. */
+#define REL_SPLIT_CONFLICTS 64u
+
+/* The open guard of a relation (dvs_relate.h) that conflicts name most. */
+static uint32_t _select_relation_guard(const dvs_ctx_t *ctx) {
+    const LCGCtx *L = (const LCGCtx *)ctx->lcg;
+    /* Not with solve orders, groups or marks (grp_pres): those say what is
+     * decided first. Overriding dvs_solver_mark_first took an arrangement
+     * from 6 s to 460 s (test_arrange tree case 292). */
+    if (ctx->relprop_ref == EXPR_NULL
+            || !((ctx->conflict_count / REL_SPLIT_CONFLICTS) & 1u)
+            || !L || !L->enabled || ctx->var_order || ctx->grp_pres) return EXPR_NULL;
+    uint32_t n, best = EXPR_NULL;
+    double best_a = -1.0;
+    const uint32_t *w = prop_watched_vars(
+        (const Propagator *)dvs_spool_ptr(&ctx->pool, ctx->relprop_ref), &n);
+    for (uint32_t i = 0; i < n; i++) {
+        if (var_fixed(ctx, &ctx->vars[w[i]])) continue;
+        double a = w[i] < L->vsids.n_vars ? L->vsids.activity[w[i]] : 0.0;
+        if (a > best_a) { best_a = a; best = w[i]; }
+    }
+    return best;
+}
+
 static uint32_t _select_unassigned(dvs_ctx_t *ctx) {
+    uint32_t g = _select_relation_guard(ctx);
+    if (g != EXPR_NULL) return g;
     if (!_mrv_usable(ctx) || (!ctx->mrv_valid && !_mrv_build(ctx))) {
         ctx->mrv_valid = 0;
         return _select_unassigned_scan(ctx);
@@ -600,6 +632,7 @@ static uint32_t _select_unassigned_scan(dvs_ctx_t *ctx) {
             uint32_t n_cand = 0;
             const uint32_t *cand = vsids_cand((VSIDS *)&L->vsids, ctx, lim, &n_cand);
             if (!cand) n_cand = lim;
+            ctx->extra_work += n_cand / DVS_SCAN_PER_WORK;
             for (uint32_t c = 0; c < n_cand; c++) {
                 uint32_t i = cand ? cand[c] : c;
                 Variable *v = &ctx->vars[i];
@@ -665,6 +698,7 @@ static uint32_t _select_unassigned_scan(dvs_ctx_t *ctx) {
             /* fast mode: keep the first (lowest-index) smallest-domain var */
         }
     } else {
+        ctx->extra_work += ctx->n_vars / DVS_SCAN_PER_WORK;
         for (uint32_t i = 0; i < ctx->n_vars; i++) {
             Variable *v = &ctx->vars[i];
             if (var_fixed(ctx, v)) continue;
@@ -2900,7 +2934,8 @@ static uint64_t _mul_leftover_count(dvs_ctx_t *ctx) {
         for (uint32_t k = 0; k < n; k++) {
             const Variable *v = &ctx->vars[w[k]];
             if (var_lo64(ctx, v) != var_hi64(ctx, v)) {
-                if (!prop_is_bounds_eq(pp) && !prop_is_diffcycle(pp)) return 0;
+                if (!prop_is_bounds_eq(pp) && !prop_is_diffcycle(pp)
+                        && !prop_is_relate(pp)) return 0;
                 break;
             }
         }
@@ -3016,18 +3051,6 @@ static int _mul_count_accept(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts,
 /* dvs_solver_solve                                                        */
 /* ------------------------------------------------------------------ */
 
-/* Monotonic wall-clock seconds — for the CDCL time budget (B10). The
- * conflict/restart counters bound *work* but not *time*: a hard problem can
- * churn through a Luby-growing conflict budget for many minutes, which reads as
- * a hang. A wall-clock deadline lets the search bail to DVS_SOLVE_TIMEOUT so the
- * caller degrades to `unknown` (and, outside DV_NO_BITBLAST, escalates to
- * bitblast). CDCL must be correct-or-unknown in bounded time — never hang. */
-static double _now_sec(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-}
-
 /* SplitMix64 finalizer: avalanche a low-entropy integer into a well-mixed
  * 64-bit state. Needed because callers hand us *sequential* seeds -- Verilator
  * mode literally does `seed = ++div_counter`, and any sampling harness does
@@ -3047,11 +3070,10 @@ static uint64_t _seed_mix64(uint64_t z) {
 const char *dvs_solver_bail_reason_str(const dvs_ctx_t *ctx) {
     if (!ctx) return "?";
     switch (ctx->bail_reason) {
-    case DVS_BAIL_DEADLINE:      return "wall-clock deadline (search)";
+    case DVS_BAIL_STEPS:         return "decision step limit";
     case DVS_BAIL_MAX_DEPTH:     return "decision depth limit";
-    case DVS_BAIL_DEADLINE_CONF: return "wall-clock deadline (conflict analysis)";
     case DVS_BAIL_MAX_RESTARTS:  return "restart budget exhausted";
-    case DVS_BAIL_PROPAGATION:   return "propagation ran past the deadline or trail cap";
+    case DVS_BAIL_PROPAGATION:   return "propagation ran past the trail cap";
     case DVS_BAIL_THRASH:        return "work cap after an earlier solve of this problem gave up";
     case DVS_BAIL_WORK:          return "work budget for this solve";
     case DVS_BAIL_TRAIL:         return "search trail past its memory cap";
@@ -3846,7 +3868,7 @@ static uint32_t _canon_select(const dvs_ctx_t *ctx, uint64_t seed) {
 }
 
 static dvs_result_t _canon_search(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts,
-                                  uint32_t base, double deadline) {
+                                  uint32_t base) {
     const size_t bytes = (size_t)ctx->n_vars * sizeof(CanonFrame);
     CanonFrame *fr = ctx->n_vars ? (CanonFrame *)DVS_ALLOC(ctx->alloc, bytes) : NULL;
     if (ctx->n_vars && !fr) return DVS_SOLVE_TIMEOUT;
@@ -3855,14 +3877,13 @@ static dvs_result_t _canon_search(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts,
         ? (uint64_t)opts->max_conflicts * opts->max_restarts : 0;
     const uint64_t c0 = ctx->conflict_count;
     dvs_result_t res;
-    uint64_t tick = 0;
     uint32_t depth = 0;
     const int holes = _any_holes(ctx);   /* see _hole_dead */
     int open = 1;    /* the last candidate held: open the next variable's frame */
     int failed = 0;  /* the top frame's candidate f->v has no solution */
     for (;;) {
-        if (deadline > 0.0 && (++tick & 0x3FF) == 0 && _now_sec() > deadline) {
-            ctx->bail_reason = DVS_BAIL_DEADLINE;
+        if (ctx->work_limit && --ctx->steps == 0) {
+            ctx->bail_reason = DVS_BAIL_STEPS;
             res = DVS_SOLVE_TIMEOUT;
             break;
         }
@@ -4027,10 +4048,12 @@ static dvs_result_t _solver_solve_core(dvs_ctx_t *ctx, const dvs_solve_opts_t *o
     else if (!_phase_init_lo())   ctx->rng_state = 0xDEADBEEF12345678ULL;
     if (ctx->rng_state == 0)      ctx->rng_state = 0xDEADBEEF12345678ULL;
 
-    /* Wall-clock budget (B10). Default 10s; DV_CDCL_TIME_LIMIT overrides
-     * (<=0 disables). deadline==0.0 means unlimited. Checked cheaply (every
-     * ~1024 iters) in both the decision loop and the conflict loop. */
-    double _deadline = 0.0;
+    /* The default budget (B10): the work of 10 s on the reference machine;
+     * DV_CDCL_TIME_LIMIT (seconds, converted; <=0 disables) overrides it and
+     * time_limit_ms overrides both. Work, not time: a search cut off by the
+     * clock gave a loaded machine another answer for the same seed. Each
+     * search of a solve (soft relaxation runs several) gets it afresh;
+     * work_budget covers them all. */
     {
         /* Read once: a getenv per solve was 4% of a small one. */
         static double env_tl = -1.0;
@@ -4039,20 +4062,27 @@ static dvs_result_t _solver_solve_core(dvs_ctx_t *ctx, const dvs_solve_opts_t *o
             env_tl = e && *e ? atof(e) : 10.0;
             if (env_tl < 0.0) env_tl = 0.0;
         }
-        double tl = env_tl;
-        /* A per-solve budget wins over the env default: used for the Verilator
-         * CDCL-viability probe, which must be bounded without touching env. */
-        if (opts && opts->time_limit_ms > 0) tl = (double)opts->time_limit_ms / 1000.0;
-        if (tl > 0.0) _deadline = _now_sec() + tl;
+        uint64_t lim = opts && opts->time_limit_ms > 0
+                         ? (uint64_t)opts->time_limit_ms * DVS_WORK_PER_MS
+                     : ctx->work_fixed || env_tl <= 0.0 ? 0 : dvs_work_of_sec(env_tl);
+        if (lim) lim += dvs_ctx_work(ctx);
+        if (!ctx->work_fixed) {
+            ctx->work_limit = lim;
+            ctx->work_hit   = 0;
+        } else if (lim && lim < ctx->work_limit) {
+            ctx->work_limit = lim;
+        }
+        /* Decision steps are bounded too, should some fire nothing: 20 units
+         * of the budget each, at least 1M. */
+        uint64_t st = (lim ? lim - dvs_ctx_work(ctx) : dvs_work_of_sec(10.0)) / 20u;
+        ctx->steps = st > 1000000u ? st : 1000000u;
     }
-    /* Propagation checks the same deadline (and a trail cap) itself: a single
+    /* Propagation checks the same budget (and a trail cap) itself: a single
      * propagation can climb for 2^w rounds without reaching the checks below.
      * See prop_aborted in dvs_ctx.h. */
-    ctx->prop_aborted  = 0;
-    ctx->prop_deadline = _deadline;
+    ctx->prop_aborted = 0;
 #define ABORTED() (ctx->prop_aborted \
                    ? (ctx->bail_reason = DVS_BAIL_PROPAGATION, 1) : 0)
-    uint64_t _tick = 0;   /* cheap gate for the clock_gettime checks */
 
     /* Decision-variable tie-break mode for this solve (default fast). */
     ctx->fair_pick = (opts && opts->fair_pick) ? 1 : 0;
@@ -4212,7 +4242,7 @@ static dvs_result_t _solver_solve_core(dvs_ctx_t *ctx, const dvs_solve_opts_t *o
      * _hole_dead); at the root, one with nothing but holes left is UNSAT. */
     const int holes = _any_holes(ctx);
     if (holes && _hole_dead(ctx)) return DVS_SOLVE_UNSAT;
-    if (opts && opts->canonical && !has_wide) return _canon_search(ctx, opts, base, _deadline);
+    if (opts && opts->canonical && !has_wide) return _canon_search(ctx, opts, base);
 
     /* Box-rejection tier: uniform over solutions when it succeeds. With a
      * solve order, the search decides the ordered stages first, and the
@@ -4255,12 +4285,11 @@ static dvs_result_t _solver_solve_core(dvs_ctx_t *ctx, const dvs_solve_opts_t *o
     }
 
     for (;;) {
-        /* Wall-clock budget check (decision loop). */
-        if (_deadline > 0.0 && (++_tick & 0x3FF) == 0 && _now_sec() > _deadline) {
-            ctx->bail_reason = DVS_BAIL_DEADLINE;
+        if (ctx->work_limit && --ctx->steps == 0) {
+            ctx->bail_reason = DVS_BAIL_STEPS;
             return DVS_SOLVE_TIMEOUT;
         }
-        /* Work budget (deterministic; _solver_solve reports it). */
+        /* Work budget (_solver_solve reports it). */
         if (ctx->work_limit && dvs_ctx_work(ctx) > ctx->work_limit) {
             ctx->work_hit = 1;
             return DVS_SOLVE_TIMEOUT;
@@ -4397,19 +4426,9 @@ static dvs_result_t _solver_solve_core(dvs_ctx_t *ctx, const dvs_solve_opts_t *o
             ctx->conflict_count++;
             local_conflicts++;
 
-            /* Wall-clock budget check (conflict loop). This loop learns a
-             * clause and `continue`s back to itself; a non-progressing
-             * learn/propagate cycle would otherwise never reach the outer
-             * loop's check, so the deadline must be tested here too.
-             * Every 16th conflict, not every 1024th: one conflict can carry
-             * a long bounds-propagation climb (one value per round across a
-             * 16-bit domain), and at 1024 conflicts per check the 10 s
-             * budget overshot to ~40 s. A clock read per 16 conflict
-             * analyses is noise. */
-            if (_deadline > 0.0 && (++_tick & 0xF) == 0 && _now_sec() > _deadline) {
-                ctx->bail_reason = DVS_BAIL_DEADLINE_CONF;
-                return DVS_SOLVE_TIMEOUT;
-            }
+            /* This loop learns a clause and `continue`s back to itself: a
+             * non-progressing learn/propagate cycle never reaches the outer
+             * loop's check, so the budget is tested here too. */
             if (ctx->work_limit && dvs_ctx_work(ctx) > ctx->work_limit) {
                 ctx->work_hit = 1;
                 return DVS_SOLVE_TIMEOUT;
@@ -4751,7 +4770,7 @@ void dvs_search_discard(dvs_ctx_t *ctx) {
 /* Escalating a search that cannot finish.
  *
  * DVS_SOLVE_TIMEOUT tells the caller to use another engine (the bit-blaster),
- * and the default budget -- DV_CDCL_TIME_LIMIT (10 s) or 10000 restarts -- is
+ * and the default budget -- DV_CDCL_TIME_LIMIT (the work of 10 s) or 10000 restarts -- is
  * sized for one hard solve. A randomize() loop re-solves the same compiled
  * problem, so a problem the search thrashes on paid the whole budget on every
  * call: ~1.7 s a call on pyvsc's F5 before it was fixed, 10 s on a product
@@ -4804,6 +4823,7 @@ static dvs_result_t _solver_solve(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts) 
     dvs_search_discard(ctx);
     const uint64_t work_budget = ctx->work_budget;
     ctx->work_budget = 0;
+    if (ctx->rel_conflict) return DVS_SOLVE_UNSAT;   /* dvs_relate.h */
     const int default_budget = !(opts && (opts->max_conflicts || opts->max_restarts
                                           || opts->time_limit_ms)) && !work_budget;
     const uint64_t f0 = ctx->prop_fires;
@@ -4811,6 +4831,7 @@ static dvs_result_t _solver_solve(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts) 
     ctx->thrash_limit = 0;
     ctx->work_hit = 0;
     ctx->trail_hit = 0;
+    ctx->work_fixed = work_budget != 0;
     ctx->work_limit = work_budget ? dvs_ctx_work(ctx) + work_budget : 0;
     if (default_budget && ctx->thrashed) {
         uint64_t cap = ctx->ok_fires_max * DVS_THRASH_MULT;
@@ -4819,9 +4840,7 @@ static dvs_result_t _solver_solve(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts) 
     dvs_result_t r = _solver_solve_relax(ctx, opts);
     ctx->thrash_limit = 0;
     ctx->work_limit = 0;
-    /* The propagation deadline belongs to this solve only: a later pin or
-     * incremental add must not abort on it. */
-    ctx->prop_deadline = 0.0;
+    ctx->work_fixed = 0;
     if (ctx->prop_aborted) {
         ctx->prop_aborted = 0;
         r = DVS_SOLVE_TIMEOUT;
@@ -4896,8 +4915,11 @@ static dvs_result_t _solver_solve_relax(dvs_ctx_t *ctx, const dvs_solve_opts_t *
         if (res == DVS_SOLVE_OK) {
             /* If we shed any soft to get here, the subtractive walk may have
              * dropped satisfiable softs as collateral; recover them greedily. */
-            if (relaxed_any)
+            if (relaxed_any) {
                 _refine_readd_softs(ctx, opts);
+                /* A trial that ran out only kept its soft dropped. */
+                if (!ctx->work_fixed) ctx->work_hit = 0;
+            }
             return res;
         }
 

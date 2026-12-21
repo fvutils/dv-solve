@@ -1,10 +1,9 @@
 """Phase 10 -- end-to-end tests for the native solver back-end.
 
 Each test is parametrized over both "python" and "native" back-ends so
-we can verify identical semantics.  The native back-end transparently falls
-back to the Python solver when it encounters constraint types it cannot yet
-compile natively (e.g. implications), so all tests should pass on both
-back-ends.
+we can verify identical semantics.  The native back-end raises
+RandomizationError for a constraint it cannot compile, so these tests use only
+constraints that both back-ends support.
 """
 from __future__ import annotations
 
@@ -142,6 +141,20 @@ class ImplicationClass:
 
 
 @dataclass
+class IfElseClass:
+    """addr is low when mode==1 and high otherwise."""
+    mode: rand(domain=(0, 1)) = 0
+    addr: rand(domain=(0, 255)) = 0
+
+    @constraint
+    def range_by_mode(self):
+        if self.mode == 1:
+            assert self.addr < 10
+        else:
+            assert self.addr > 200
+
+
+@dataclass
 class MultiConstraint:
     """Multiple constraints from separate @constraint methods: a < b, b < c, a >= 10."""
     a: rand(domain=(0, 100)) = 0
@@ -219,10 +232,7 @@ class TestE2E:
             )
 
     def test_implication_constraint(self, backend):
-        """implies(mode==1, addr%4==0) holds for every result.
-
-        The native back-end falls back to Python transparently here.
-        """
+        """implies(mode==1, addr%4==0) holds for every result."""
         obj = ImplicationClass()
         for _ in range(20):
             randomize(obj, seed=None)
@@ -230,6 +240,16 @@ class TestE2E:
                 assert obj.addr % 4 == 0, (
                     f"mode=1 but addr={obj.addr} is not word-aligned"
                 )
+
+    def test_if_else_constraint(self, backend):
+        """Both branches of an if/else hold; neither is dropped."""
+        obj = IfElseClass()
+        for _ in range(20):
+            randomize(obj, seed=None)
+            if obj.mode == 1:
+                assert obj.addr < 10, f"mode=1 but addr={obj.addr}"
+            else:
+                assert obj.addr > 200, f"mode=0 but addr={obj.addr}"
 
     def test_multi_constraint(self, backend):
         """Constraints from multiple @constraint methods are all honoured."""

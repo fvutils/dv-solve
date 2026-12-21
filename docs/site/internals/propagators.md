@@ -15,10 +15,33 @@ constraint can't hold and the search backtracks. When the constraint holds
 for every value left, the propagator retires until the search backtracks
 past that point.
 
+Bounds say what one variable can be, not how two compare: `y == z` and
+`y != z` together leave both domains full. Conflicts of that kind between
+unconditional constraints are found apart from the propagators, by
+`dvs_relate.c`: it keeps equalities (`x == y + c`), orderings and disequalities
+between variables, updated by every incremental add and pop, and refutes the
+problem as soon as they contradict each other.
+
+Relations under a condition (`p -> y == z`, an arm of an or, an ite) have a
+propagator of their own, `dvs_relprop.c`, which watches the conditions rather
+than the variables. It is added only where relations form a loop with a
+conditional one in it.
+
 Propagators exist in two storage variants, chosen by how a variable's bounds
 are held, not by its declared width. Narrow variables (below 32 bits, or
 signed 32-bit) keep their bounds inline; unsigned 32-bit and 33–64-bit
 variables keep 64-bit bounds. The rules are the same for both.
+
+Variables of 65 to 128 bits keep their bounds as two 64-bit words, least
+significant first, and only a few propagators read them: a hard constraint
+comparing one with a constant or with another wide variable of its width and
+signedness, and `r == a + b` or `r == a - b` modulo 2^width. Compile refuses
+a problem that uses a wide variable any other way
+({c:macro}`DVS_COMPILE_UNSUPPORTED_WIDTH`); the SMT-LIB2 front end and a
+handle then solve it on the bit-blaster. A
+wide variable of any width that is read only through slices within one 64-bit
+word, or assembled from narrower pieces, is first split into narrow variables,
+one per word, and never reaches these propagators.
 
 For clause learning, a propagator also *explains* each narrowing: it names
 the bounds of other variables that forced it. An explanation may cite more

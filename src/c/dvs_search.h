@@ -40,17 +40,18 @@ typedef struct {
 /* Why a solve returned DVS_SOLVE_TIMEOUT. Diagnostic only; never affects the
  * verdict (DVS_SOLVE_TIMEOUT always means "unknown", i.e. correct-or-unknown). */
 #define DVS_BAIL_NONE          0   /* not a timeout, or reason not recorded  */
-#define DVS_BAIL_DEADLINE      1   /* wall-clock budget (decision loop)      */
+#define DVS_BAIL_STEPS         1   /* decision steps ran out (ctx->steps)   */
 #define DVS_BAIL_MAX_DEPTH     2   /* decision_level hit ctx->max_depth      */
-#define DVS_BAIL_DEADLINE_CONF 3   /* wall-clock budget (conflict loop)      */
+/* 3 was a wall-clock budget; nothing in a solve reads the clock now. */
 #define DVS_BAIL_MAX_RESTARTS  4   /* restart budget exhausted               */
-#define DVS_BAIL_PROPAGATION   5   /* one propagation ran past the deadline or
-                                    * trail cap (ctx->prop_aborted, B61)      */
+#define DVS_BAIL_PROPAGATION   5   /* one propagation ran past the trail cap
+                                    * (ctx->prop_aborted, B61)                */
 #define DVS_BAIL_THRASH        6   /* an earlier solve of this problem gave
                                     * up, and this one passed the work cap
                                     * that set (ctx->thrash_limit)           */
-#define DVS_BAIL_WORK          7   /* the caller's work budget for this solve
-                                    * (ctx->work_budget) ran out             */
+#define DVS_BAIL_WORK          7   /* the work budget for this solve ran out:
+                                    * ctx->work_budget, time_limit_ms or the
+                                    * default (converted to work)            */
 #define DVS_BAIL_TRAIL         8   /* the search's trail passed its memory cap
                                     * (DVS_TRAIL_TOTAL_CAP, dvs_propagate.c):
                                     * too large to search, not a crawl       */

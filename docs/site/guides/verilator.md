@@ -236,7 +236,7 @@ runs.
 Verilator 5.052 and earlier, and later versions run without
 `+verilator+rand+sampler+solver`, sample the values themselves: after the
 first solution they ask again with random parity constraints over the
-variables' bits, with bits pinned to random values, or, in 5.052, with
+variables' bits, with bits pinned to random values, or, from 5.052 on, with
 earlier solutions blocked to collect a batch. For these, run dv-solve in
 Verilator mode:
 

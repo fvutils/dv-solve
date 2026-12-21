@@ -138,9 +138,9 @@ def _ok(ctx):
     return ctx.get_value(0) & ctx.get_value(1) & 0xFFFF == 31
 
 
-# The wall-clock deadline is the budget that stops mid-search; a restart
-# limit stops at the root. With clause learning this problem runs to the
-# deadline (B110), without it it is solved at once.
+# The work budget (time_limit_ms, converted) stops mid-search; a restart
+# limit stops at the root. With clause learning this problem runs out the
+# budget (B110), without it it is solved at once.
 @pytest.mark.parametrize("budget", [dict(use_lcg=True, time_limit_ms=30),
                                     dict(max_conflicts=1, max_restarts=1)])
 def test_solve_after_a_timeout(budget):

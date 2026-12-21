@@ -214,3 +214,59 @@ def test_verilator_protocol_gappy_domain():
     kl = lambda a, c: sum(a[k] * math.log2(a[k] / c[k]) for k in tr if a[k] > 0)  # noqa: E731
     mid = {k: (p[k] + tr[k]) / 2 for k in tr}
     assert 0.5 * kl(p, mid) + 0.5 * kl(tr, mid) < 0.03
+
+
+# ---- Verilator 5.054+: UniGen2 (push/pop, assumptions, XOR cells) ------------
+
+
+@pytest.mark.parametrize("mode", [[], ["--mode=verilator"]])
+@pytest.mark.parametrize("name", ["a_lt_b", "addr_aligned", "ot_aon_wkup", "packet"])
+def test_unigen2_protocol_gives_valid_varied_values(name, mode):
+    """dv-solve behind Verilator's current default sampler."""
+    b = Bench(name)
+    s = vlt_protocol.Session5055([str(_EXE), "--interactive", *mode], b.widths, b.smt_vlt())
+    rng = vlt_protocol.VlRNG(1)
+    try:
+        ms = [s.randomize(rng)[0] for _ in range(64)]
+    finally:
+        s.close()
+    assert all(ev(c, m) for c in b.cons for m in ms)
+    assert len({tuple(sorted(m.items())) for m in ms}) > 32
+
+
+def test_check_sat_assuming_after_a_blocked_solution():
+    """UniGen2 asserts "not the last solution" and asks again under an
+    assumption. Verilator mode replayed the last model: `sat`, with values that
+    break the assertion."""
+    lines = ["(set-logic QF_ABV)", "(declare-fun a () (_ BitVec 32))",
+             "(assert (bvult a #x00000003))", "(push 1)", "(check-sat)", "(get-value (a))"]
+    p = subprocess.Popen([str(_EXE), "--interactive", "--mode=verilator"], text=True,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        def ask(cmds, n):
+            p.stdin.write("\n".join(cmds) + "\n")
+            p.stdin.flush()
+            return [p.stdout.readline().strip() for _ in range(n)]
+
+        def value(line):
+            return re.search(r"#[bx][0-9a-fA-F]+", line).group()
+
+        st, got = ask(lines, 2)
+        assert st == "sat"
+        seen = [value(got)]
+        for k in range(2):
+            st, got = ask([f"(assert (not (and (= a {seen[-1]}))))",
+                           f"(declare-fun d{k} () Bool)",
+                           f"(assert (= d{k} (not (= a {seen[-1]}))))",
+                           f"(check-sat-assuming (d{k}))", "(get-value (a))"], 2)
+            assert st == "sat"
+            seen.append(value(got))
+        assert len(set(seen)) == 3
+        assert ask([f"(assert (not (and (= a {seen[-1]}))))",
+                    "(check-sat-assuming (d1))"], 1) == ["unsat"]
+        # The scope takes the unsat with it.
+        assert ask(["(pop 1)", "(declare-fun d9 () Bool)",
+                    "(check-sat-assuming (d9))"], 1) == ["sat"]
+    finally:
+        p.stdin.close()
+        p.wait(timeout=30)

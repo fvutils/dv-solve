@@ -133,8 +133,13 @@ Declare a variable.
 
 :param var_id: The variable's id. A problem with *n* variables uses the ids
   0 to *n*−1, each declared once.
-:param width: Width in bits, 1 to {c:macro}`DVS_MAX_WIDTH`. Over 64 bits
-  the variable is solved by the bit-blaster, and `lo`/`hi` do not bound it.
+:param width: Width in bits, 1 to {c:macro}`DVS_MAX_WIDTH`. Over 64 bits,
+  give `lo` 0 (`INT64_MIN` when signed) and `hi` `INT64_MAX`, meaning no
+  range; any other range makes compiling return
+  {c:macro}`DVS_COMPILE_UNSUPPORTED_WIDTH`. A context solves such a variable
+  on CDCL in the shapes that code's entry lists, and a handle on the
+  bit-blaster ({c:func}`dvs_randomize`). Read its value with
+  {c:func}`dvs_solver_get_value_wide`.
   Returns {c:macro}`DVS_EXPR_NULL` for a width of 0 or over the ceiling.
 :param is_signed: 1 if the variable is signed.
 :param lo: Lowest value the variable may take.
@@ -898,8 +903,8 @@ benchmarks. A caller need not choose: under
 bit-blast when CDCL cannot compile the problem whole (wide multiply/divide,
 for instance) or when a CDCL search gives up (not one with its own
 `time_limit_ms`). A problem with {c:enumerator}`DVS_VAR_STATE` or
-{c:enumerator}`DVS_VAR_RANDC` variables, solve order, soft constraints or a
-dist stays on CDCL. Pins, value exclusion, checkpoints, incremental adds,
+{c:enumerator}`DVS_VAR_RANDC` variables, solve order, soft constraints, a
+dist or a variable over 64 bits stays on CDCL. Pins, value exclusion, checkpoints, incremental adds,
 optimization and cost guidance are CDCL's: calling one moves the context back
 to CDCL for good, or fails (−1) when CDCL could not compile the problem
 whole.
@@ -985,7 +990,10 @@ order the values are drawn in.
 ```
 
 ```{c:member} uint32_t time_limit_ms
-Wall-clock budget for this solve, or 0 for the default.
+Work budget for this solve, given in milliseconds of the reference machine
+(52600 propagator firings each), or 0 for the default (10 s worth). It is not a
+clock: a solve stops at the same point on every machine, so the answer for a
+seed does not depend on speed or load. A slower machine takes longer.
 ```
 
 ```{c:member} uint8_t canonical
@@ -1043,11 +1051,17 @@ or the problem needs more than 65,535 propagators).
 −3: the problem goes beyond a supported limit of the CDCL engine: a variable
 is wider than 64 bits and has a declared range, is added to an already
 compiled problem, or is used in a way the CDCL engine cannot solve on wide
-values (see {ref}`wide bit-vectors <smt2-wide>`), an expression is wider than {c:macro}`DVS_MAX_WIDTH`
-bits or nested more than 20000 deep, or an all-different constraint has a
-variable wider than 32 bits. Wider bit-vectors are solved by
-the bit-blaster, and through the SMT-LIB2 front end
-({doc}`../guides/smt2-solver`).
+values, an expression is wider than {c:macro}`DVS_MAX_WIDTH` bits or nested
+more than 20000 deep, or an all-different constraint has a variable wider
+than 32 bits. The CDCL engine solves a variable over 64 bits that is only
+compared (`== != < <= > >=`) with a constant or with a variable of its width,
+is the sum or difference of such variables, or is read and built only in
+pieces within 64-bit words (slices and concatenations), up to 4096 bits (see
+{ref}`wide bit-vectors <smt2-wide>`). A context does not move a problem it
+refuses to the bit-blaster, and {c:enumerator}`DVS_ENGINE_BITBLAST` does not
+apply to a problem with a variable over 64 bits; a handle
+({c:func}`dvs_randomize`) and the SMT-LIB2 front end
+({doc}`../guides/smt2-solver`) solve such problems on the bit-blaster.
 ```
 
 ```{c:macro} DVS_COMPILE_BAD_VAR
@@ -1423,8 +1437,8 @@ value is left, and an UNSAT call ends every cycle: it is solved once more
 before it returns {c:enumerator}`DVS_RANDOMIZE_UNSAT`. Calls on one handle
 must not overlap.
 
-A problem with a variable over 64 bits is solved on bit-blast (the CDCL engine
-searches only up to 64), the STATE values pinned by equalities; the instance
+A problem with a variable over 64 bits is solved on bit-blast (a handle does not
+use the CDCL engine's wide search), the STATE values pinned by equalities; the instance
 is kept while they stay the same. Its solve order is not honoured (the
 solutions are the same), and one with soft constraints, a distribution or a
 RANDC variable is {c:enumerator}`DVS_RANDOMIZE_ERROR`.

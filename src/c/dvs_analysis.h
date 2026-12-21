@@ -41,7 +41,8 @@ typedef struct dvs_analysis_pool dvs_analysis_pool_t;
 /** Budget for the analyses that solve. Zero-initialize; 0 = no limit. */
 typedef struct {
     uint32_t max_restarts;   /* per solver call (deterministic)            */
-    uint32_t time_limit_ms;  /* per solver call (wall clock)               */
+    uint32_t time_limit_ms;  /* per solver call: work, in ms of the
+                              * reference machine (deterministic)          */
     /* Optional witness pool: every SAT probe's model is added to it, and
      * dvs_analysis_constraint() answers from it where it can. A context
      * passed with it must be compiled from the pool's problem. */

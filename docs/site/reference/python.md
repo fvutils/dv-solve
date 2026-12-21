@@ -19,7 +19,7 @@ For how problems are expressed, see {doc}`../concepts/problem-model`.
 ## Solving
 
 ```{autoclass} dv_solve.ctx.SolveCtx
-:members: solve, reset, get_value, destroy
+:members: solve, reset, get_value, get_value_wide, destroy
 :member-order: bysource
 ```
 

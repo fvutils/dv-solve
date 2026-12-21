@@ -1,5 +1,4 @@
 #include <stdint.h>
-#include <time.h>
 #include <string.h>
 #include "dvs_propagator.h"
 #include "dvs_ctx.h"
@@ -331,11 +330,6 @@ static int _prop_over_budget(dvs_ctx_t *ctx) {
     if (ctx->work_limit && dvs_ctx_work(ctx) > ctx->work_limit) {
         ctx->work_hit = 1;        /* see _solver_solve */
         return 1;
-    }
-    if (ctx->prop_deadline > 0.0) {
-        struct timespec ts;
-        clock_gettime(CLOCK_MONOTONIC, &ts);
-        if ((double)ts.tv_sec + (double)ts.tv_nsec * 1e-9 > ctx->prop_deadline) return 1;
     }
     return 0;
 }

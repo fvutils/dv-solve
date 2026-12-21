@@ -125,8 +125,12 @@ class SolveProblemBuilder:
                 :meth:`SolveCtx.get_value` use to refer to it. A problem with
                 n variables uses the ids 0 to n-1, each declared once.
             width: Width in bits, 1 to :func:`dv_solve.lib.max_width`.
-                Over 64 bits the variable is solved by bit-blasting, and
-                ``lo``/``hi`` do not bound it.
+                Over 64 bits, declare it with no range (``lo`` 0, or
+                ``-2**63`` when signed, and ``hi`` ``2**63 - 1``); see
+                :class:`dv_solve.ctx.CompileUnsupportedError` for what
+                :class:`~dv_solve.ctx.SolveCtx` solves at such widths, and
+                read its value with
+                :meth:`~dv_solve.ctx.SolveCtx.get_value_wide`.
             is_signed: Whether the variable holds signed values.
             lo: Smallest value the variable may take.
             hi: Largest value the variable may take.

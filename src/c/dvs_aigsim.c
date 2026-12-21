@@ -179,7 +179,7 @@ static void _record_hit(dvs_aigsim_t *s, const uint64_t ok[W]) {
 
 int dvs_aigsim_exhaustive(dvs_aigsim_t *s, const volatile int *stop, uint64_t seed) {
     uint32_t n = s->n_inputs;
-    if (n > 32) return DVS_AIGSIM_UNDECIDED;
+    if (n > DVS_AIGSIM_MAX_INPUTS) return DVS_AIGSIM_UNDECIDED;
     /* Lane L (word L/64, bit L%64) gives input k bit k of L for k < IN_PASS:
      * the first six vary within a word, the next LOG_W across the words. The
      * rest take their bits from the pass number. */

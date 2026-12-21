@@ -2,7 +2,7 @@
 
 The bit-blast engine first simulates the assertions' input cone: an exhaustive
 sweep when it is small (which decides `unsat` with no SAT call, so a simulator
-bug is a wrong answer), a random pass otherwise, and a sweep raced against SAT
+bug is a wrong answer), a random pass otherwise, and a sweep beside SAT
 in between (src/c/dvs_aigsim.c, _solve_with_sim in src/c/dvs_bbsolver.c).
 
 The fuzzer draws small problems over the whole operator set, so the sweep
@@ -144,13 +144,13 @@ def test_sim_agrees_with_z3(seed: int, tmp_path: Path) -> None:
     assert "MISMATCH" not in err and rc in (0, 1), (
         f"simulation disagrees with SAT on seed {seed} (exit {rc}):\n{err}\n{smt2}")
     assert got == want, f"seed {seed}: dv-solve {got}, z3 {want}\n{err}\n{smt2}"
-    m = re.search(r"bb-sim: (\w+).*?( raced)?", err)
+    m = re.search(r"bb-sim: (\w+).*?( beside sat)?", err)
     _stats["checked"] += 1
     _stats["unsat"] += want == "unsat"
     if m:
         # "split" is the exhaustive sweep run per independent assertion group.
         kind = "exhaustive" if m.group(1) == "split" else m.group(1)
-        _stats["raced" if " raced" in err else kind] += 1
+        _stats["raced" if " beside sat" in err else kind] += 1
 
 
 def test_zz_sim_coverage() -> None:

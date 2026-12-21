@@ -85,10 +85,20 @@ class CompileIncompleteError(Exception):
 class CompileUnsupportedError(CompileIncompleteError):
     """The problem is larger than the API supports.
 
-    The Python API supports variables up to 64 bits wide, expressions up to
-    255 bits wide, expressions nested up to 20000 deep, and all-different
-    constraints over variables of up to 32 bits. Wider bit-vectors
-    are supported through the SMT-LIB2 front end (``dv-solve-smt2``).
+    Expressions may nest up to 20000 deep, and an all-different constraint
+    is over variables of up to 32 bits.
+
+    A variable wider than 64 bits must be declared with no range (``lo`` 0,
+    or ``-2**63`` when signed, and ``hi`` ``2**63 - 1``). It is solved by the
+    CDCL engine when it is only compared (``== != < <= > >=``) with a
+    constant or with another variable of its width, is the sum or difference
+    of such variables, or is read and built only in pieces within 64-bit
+    words (slices and concatenations), up to 4096 bits. Anything else on it,
+    such as a product or a bitwise operator, raises this error: a context
+    does not move such a problem to the bit-blaster, and ``engine="bitblast"``
+    does not apply to it. The SMT-LIB2 front end (``dv-solve-smt2``) solves
+    those shapes on the bit-blaster. Read a wide value with
+    :meth:`SolveCtx.get_value_wide`.
     """
 
 
@@ -180,9 +190,11 @@ class SolveCtx:
             self._drop_native()
             raise CompileUnsupportedError(
                 "problem goes beyond a supported limit: a variable wider than "
-                "64 bits, an expression wider than %d bits or nested more "
-                "than 20000 deep, or an all-different over a variable "
-                "wider than 32 bits" % self._lib.dvs_max_width()
+                "64 bits with a declared range or used other than in "
+                "comparisons, sums and differences or 64-bit slices, an "
+                "expression wider than %d bits or nested more than 20000 "
+                "deep, or an all-different over a variable wider than 32 "
+                "bits" % self._lib.dvs_max_width()
             )
         if rc == _COMPILE_BAD_VAR:
             self._drop_native()
@@ -267,9 +279,11 @@ class SolveCtx:
             max_restarts: Give up (``SOLVE_TIMEOUT``) after this many
                 restarts (0: 10000). This, with ``max_conflicts``, is the
                 deterministic bound on one solve.
-            time_limit_ms: Wall-clock bound on this solve, in milliseconds
-                (0: the ``DV_CDCL_TIME_LIMIT`` environment default, 10 s).
-                Unlike the restart bound it depends on the machine.
+            time_limit_ms: Work bound on this solve, in milliseconds of the
+                reference machine (0: the ``DV_CDCL_TIME_LIMIT`` environment
+                default, in seconds, 10). Counted in propagator firings and
+                conflicts, never by the clock, so where a solve stops does not
+                depend on the machine.
             use_lcg: Learn clauses from conflicts (lazy clause generation)
                 and backjump, instead of backtracking chronologically. Much
                 faster on problems whose conflicts come from early decisions.
@@ -612,6 +626,31 @@ class SolveCtx:
         # ctypes converts a plain Python int itself. Constructing the wrapper was
         # ~18% of the cost of this call, which runs once per field per solve.
         return self._lib.dvs_solver_get_value(self._ctx, var_id)
+
+    def get_value_wide(self, var_id: int, width: int, is_signed: bool = False) -> int:
+        """The value of variable ``var_id``, declared ``width`` bits wide, in
+        the last solution, at any width. :meth:`get_value` gives only the low
+        64 bits of a variable wider than that.
+
+        Returns the bit pattern as an unsigned int, or, with ``is_signed``,
+        read as two's complement at ``width``. Only meaningful after
+        :meth:`solve` returned ``SOLVE_OK``.
+        """
+        if width < 1:
+            raise ValueError("width must be at least 1")
+        if not hasattr(self._lib, "dvs_solver_get_value_wide"):
+            raise RuntimeError("the loaded libdv_solve has no dvs_solver_get_value_wide")
+        n = (width + 63) // 64
+        limbs = (ctypes.c_uint64 * n)()
+        if self._lib.dvs_solver_get_value_wide(self._ctx, var_id, limbs, n) != 0:
+            raise ValueError("no variable %d in this context" % var_id)
+        v = 0
+        for i in reversed(range(n)):
+            v = (v << 64) | limbs[i]
+        v &= (1 << width) - 1
+        if is_signed and v >> (width - 1):
+            v -= 1 << width
+        return v
 
     def get_values(self, ids_arr, out_arr, n: int) -> None:
         """Bulk readback: write the solved values of ``ids_arr[0:n]`` into

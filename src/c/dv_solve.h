@@ -85,8 +85,10 @@ typedef struct {
                                * uniformly over solutions where it can.
                                * Set it for a solve-order (solve x before y) */
     uint32_t max_shave_iters; /* search tuning; leave 0                     */
-    uint32_t time_limit_ms;   /* wall-clock budget for this solve; 0 = the
-                               * default                                    */
+    uint32_t time_limit_ms;   /* work budget for this solve, in ms of the
+                               * reference machine (52600 propagator firings
+                               * each); 0 = the default. Not a clock: where a
+                               * solve stops never depends on the machine   */
     uint8_t  canonical;       /* 1: the values depend only on the
                                * constraints, the pinned values and the
                                * seed, never on what earlier solves learnt

@@ -199,7 +199,9 @@ int dvs_solver_set_phase_hints(dvs_ctx_t *ctx, const uint32_t *var_ids,
 /** LNS configuration. */
 typedef struct {
     uint32_t max_iterations;     /* max LNS iterations (0 = 100)     */
-    double   time_limit_sec;     /* wall-clock time limit (0 = 10s)  */
+    double   time_limit_sec;     /* solve work, in seconds of the
+                                   * reference machine (0 = 10); not
+                                   * a clock                         */
     uint32_t neighborhood_size;  /* macros to unfreeze (0 = 2)       */
     uint32_t subproblem_conflicts; /* max conflicts per subproblem
                                    * (0 = 1000)                      */

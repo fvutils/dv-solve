@@ -205,8 +205,10 @@ at a time (`dvs_aigsim.c`). Two of its outcomes are exact uniform samples.
   solutions.
 
 When neither decides and the sweep would take at most about 2 s
-(`DV_SIM_RACE_WORK`), the sweep runs on a second thread beside SAT and the
-first answer wins. If SAT finishes too, its model is the one used.
+(`DV_SIM_RACE_WORK`), the sweep runs on a second thread beside SAT. SAT gets a
+conflict cap worth about the sweep's work: if it finishes within the cap, its
+answer and model are used; otherwise the sweep's are. Which one finished first
+does not matter, so a seed gives the same model on any machine.
 
 The sweep used to stop at the first solution even when seeded, so every seed
 gave the lowest solution once Phase 3 routed bit-level problems here (B94;
@@ -361,8 +363,8 @@ when the driver set one. Then:
 - **Witness-based draws.** When SAT supplies the model, single-bit moves
   cannot cross parity, one-hot, equality or sum constraints. Portfolio and
   parallel-cube winners (`DV_PORTFOLIO`, the cube engine) skip the
-  flip-check entirely, and an exhaustive sweep raced beside SAT is discarded
-  when SAT also finishes.
+  flip-check entirely, and an exhaustive sweep beside SAT is discarded
+  when SAT finishes within its conflict cap.
 - **`dist` details.** A redraw after hitting a hole is uniform, not
   weighted. A `:/` entry partly outside the domain keeps its full weight.
   Holes inside an entry don't reduce its weight. With several `dist`s on one

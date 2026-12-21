@@ -49,7 +49,8 @@ linux-x86_64 (one 16 ms preemption locked the shape to bitblast; reproduced
   bench CDCL declines, used 2.04 M units in its 53.7 ms probe);
   `SMT2_QFBV_CDCL_WORK` = 1 050 000 (≈ 20 ms). `DV_QFBV_CDCL_WORK` sets C in
   units; `DV_QFBV_CDCL_MS` still works, converted at `SMT2_WORK_PER_MS`.
-- The 10 s wall-clock CDCL default stays, only as a hang guard.
+- The 10 s wall-clock CDCL default stayed at first, only as a hang guard. Gone
+  since 2026-12-21, below.
 
 Knobs: `DV_VLT_SHAPE=0` turns shape routing off (calibration, A/B);
 `DV_VLT_STALL_US=N` stalls every Verilator-mode check-sat N µs, as a loaded
@@ -112,6 +113,27 @@ bitblast as with the 20 ms budget, and no verdict changes.
 - `test_stack_recursion` fails on origin/main before reaching most files
   (`dvs_build_info.c` needs a generated header), so it did not check this
   change.
+
+## No clock left in a solve (2026-12-21)
+
+Decision: every cutoff counts computation, never time, so that a seed gives the
+same values on any machine. The follow-ups above are done:
+
+- CDCL's 10 s default, `DV_CDCL_TIME_LIMIT` and `time_limit_ms` keep their names
+  and units but are converted at `DVS_WORK_PER_MS` (52 600) to `work_limit`.
+  `prop_deadline` is gone. Decision steps are bounded too (`dvs_ctx_t.steps`).
+- The simulation sweep beside SAT: SAT gets a conflict cap worth about the
+  sweep's work and answers if it finishes within it; otherwise the sweep
+  answers. Before, whichever came first did.
+- Unsat-core minimisation: estimated cost (`_check_sat_cost_ns`), 10 s worth.
+- LNS and placement (`time_limit_sec`): solve work. Contradiction analysis likewise.
+- Verilator's sticky and wide routes and every `check-sat-assuming` had no work
+  budget and ran into the 10 s clock; `_cdcl_work_budget` gives them one.
+
+Opt-in parallel search (`DV_PORTFOLIO`, `DV_ENGINE=cube` with threads) still
+takes the first verdict, so its models depend on timing. The clock is still read
+for reporting (`elapsed_sec`, `DV_LOG`) and to time out an external oracle.
+`tests/unit/test_no_wall_clock.py` checks all this, with a fake clock.
 
 ## Status
 

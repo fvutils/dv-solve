@@ -4,6 +4,7 @@
 #include "dvs_ctx.h"
 #include "dvs_search.h"
 #include "dvs_oracle_hooks.h"
+#include "dvs_relate.h"
 #include "dvs_diffcycle.h"
 #include "dvs_propagator.h"
 #include "dvs_problem.h"
@@ -112,6 +113,12 @@ static int _var_needs_wide(const dvs_ctx_t *ctx, uint32_t var_id) {
 /* ------------------------------------------------------------------ */
 
 /* Helper: is this dvs_expr_t an ExprVar?  Returns var_id via out_id. */
+static void _rel_collect_all(dvs_ctx_t *ctx, dvs_problem_t *sp);
+static void _rel_note(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref, uint32_t g);
+static void _rel_note_eq(dvs_ctx_t *ctx, uint32_t g, int neg, uint32_t x, uint32_t y);
+static void _rel_note_arm(dvs_ctx_t *ctx, uint32_t disj, uint32_t arm, uint32_t op,
+                          uint32_t x, uint32_t y);
+
 static int _is_var(dvs_problem_t *sp, dvs_expr_t r, uint32_t *out_id) {
     if (r == EXPR_NULL) return 0;
     ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, r);
@@ -626,6 +633,9 @@ static int _flatten_or(dvs_problem_t *sp, dvs_expr_t ref,
 /* Forward declaration */
 static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t root);
 static int _compile_neg_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t root);
+static uint32_t _bool_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref);
+static int _split_cmp_bool(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref, uint32_t *g);
+static int _is_split_var(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t r);
 static uint32_t _bool_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref);
 static uint32_t _invert_guard(dvs_ctx_t *ctx, uint32_t g);
 static int _split_cmp_bool(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
@@ -1401,6 +1411,7 @@ static int _compile_gated_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp,
     if (k == EXPR_BINARY) {
         ExprBinary *e = (ExprBinary *)dvs_pool_ptr(&sp->pool, root);
         uint32_t vid; int64_t cv;
+        if (_is_split_var(ctx, sp, e->lhs) || _is_split_var(ctx, sp, e->rhs)) goto reify;
         int is_vc = _is_var(sp, e->lhs, &vid) && _is_const(sp, e->rhs, &cv);
         int is_cv = !is_vc && _is_const(sp, e->lhs, &cv) && _is_var(sp, e->rhs, &vid);
 
@@ -1775,6 +1786,19 @@ static int _compile_binexpr_eq_var(dvs_ctx_t *ctx, dvs_problem_t *sp,
     ExprBinary *binop = (ExprBinary *)dvs_pool_ptr(&sp->pool, binexpr_ref);
     uint32_t a_id, b_id;
     int64_t cv;
+    /* `r == (v OP y)`, v split: over all its limbs. Below, its id would stand
+     * for the low one: `p == (x == u)` compared 64 of 200 bits, and with those
+     * equal and p false the answer was a wrong unsat. */
+    uint32_t sg;
+    if (ctx->n_wide_split) {
+        if (_split_cmp_bool(ctx, sp, binexpr_ref, &sg)) {
+            if (sg == EXPR_NULL) return 0;
+            prop_add_bounds_eq_32(ctx, r_id, sg, 0);
+            _rel_note(ctx, sp, binexpr_ref, sg);
+            return 1;
+        }
+        if (_is_split_var(ctx, sp, binop->lhs) || _is_split_var(ctx, sp, binop->rhs)) return 0;
+    }
     int has_var_var = _is_var(sp, binop->lhs, &a_id) && _is_var(sp, binop->rhs, &b_id);
     int has_const_var = _is_const(sp, binop->lhs, &cv) && _is_var(sp, binop->rhs, &b_id);
     int has_var_const = _is_var(sp, binop->lhs, &a_id) && _is_const(sp, binop->rhs, &cv);
@@ -2474,6 +2498,12 @@ static void _note_root_eq_set(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t r, u
 }
 
 static uint32_t _bool_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref) {
+    uint32_t g = _bool_to_var_x(ctx, sp, ref);
+    if (g != EXPR_NULL) _rel_note(ctx, sp, ref, g);
+    return g;
+}
+
+static uint32_t _bool_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref) {
     if (ref == EXPR_NULL || dvs_stack_low(&ctx->stack_guard)) return EXPR_NULL;
     ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, ref);
     uint32_t sg;
@@ -3259,6 +3289,17 @@ static uint32_t _split_cmp_guard(dvs_ctx_t *ctx, const DvsWideSplit *s,
         } else {
             uint32_t gs = _reify_cmp_var_var(ctx, strict, l, kv);
             uint32_t ge = _reify_cmp_var_var(ctx, DVS_BIN_EQ, l, kv);
+            /* Two variable limbs: gs (l < kv) and ge (l == kv) can't both
+             * hold, but bounds propagation can't see that. With both set,
+             * the two reifications shaved one value per round off the limbs
+             * (~2^64 rounds) until the trail cap aborted the solve as a
+             * timeout (a 128-bit `a > K && a < b` failed on 12 of 40 seeds).
+             * A constant limb is fixed, so there one round finds it. */
+            if (ys) {
+                uint32_t both = _and_guards(ctx, gs, ge);
+                if (both == EXPR_NULL || ctx_tighten_ub64(ctx, both, 0) == PROP_CONFLICT)
+                    return EXPR_NULL;
+            }
             g = _or_guards(ctx, gs, _and_guards(ctx, ge, acc));
         }
         if (g == EXPR_NULL) return EXPR_NULL;
@@ -3392,6 +3433,13 @@ static int _split_defer(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t r, int dep
             || _split_defer(ctx, sp, ((const ExprBinary *)ck)->rhs, depth + 1);
     }
     return _split_defer_leaf(ctx, sp, r);
+}
+
+/* `r` is a split variable. Its id is also its low limb's, so only the _split_*
+ * paths may read it. */
+static int _is_split_var(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t r) {
+    uint32_t id;
+    return ctx->n_wide_split && _is_var(sp, r, &id) && _wide_split_of(ctx, id) != NULL;
 }
 
 /* Item D3: `v OP K` / `v OP y` (_split_cmp_match, v split) inside a
@@ -3578,6 +3626,14 @@ static uint32_t _value_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp,
     if (ref == EXPR_NULL || dvs_stack_low(&ctx->stack_guard)) return EXPR_NULL;
     ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, ref);
 
+    if (ctx->n_wide_split) {
+        uint32_t sg;
+        if (_is_split_var(ctx, sp, ref)) return EXPR_NULL;
+        if (k == EXPR_BINARY && _split_cmp_bool(ctx, sp, ref, &sg)) {
+            if (sg != EXPR_NULL) _rel_note(ctx, sp, ref, sg);
+            return sg;                     /* a comparison's value is 0 or 1 */
+        }
+    }
     if (k == EXPR_VAR) {
         ExprVar *ev = (ExprVar *)dvs_pool_ptr(&sp->pool, ref);
         return _resolve(ctx, ev->var_id);
@@ -3667,6 +3723,14 @@ static uint32_t _value_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp,
                 cond_ok = 1;
             }
             ExprKind ck = *(ExprKind *)dvs_pool_ptr(&sp->pool, ite->cond);
+            uint32_t sg;
+            if (!cond_ok && ck == EXPR_BINARY && ctx->n_wide_split
+                    && _split_cmp_bool(ctx, sp, ite->cond, &sg)) {
+                if (sg == EXPR_NULL) return EXPR_NULL;
+                _rel_note(ctx, sp, ite->cond, sg);
+                cond_id = sg;
+                cond_ok = 1;
+            }
             if (!cond_ok && ck == EXPR_BINARY && dvs_ctx_room(ctx, 2)) {
                 ExprBinary *cmp = (ExprBinary *)dvs_pool_ptr(&sp->pool, ite->cond);
                 if (cmp->op == DVS_BIN_EQ) {
@@ -3709,6 +3773,7 @@ static uint32_t _value_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp,
                             ctx->n_vars = gid + 1;
                             if (ctx->watcher_heads) ctx->watcher_heads[gid] = EXPR_NULL;
                             prop_add_reification_eq_32(ctx, gid, lhs_vid, rhs_vid, 0);
+                            _rel_note(ctx, sp, ite->cond, gid);
                             cond_id = gid;
                             cond_ok = 1;
                         }
@@ -3760,6 +3825,8 @@ static uint32_t _value_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp,
         ctx->n_vars = r_id + 1;
         if (ctx->watcher_heads) ctx->watcher_heads[r_id] = EXPR_NULL;
         prop_add_ite_value_64(ctx, r_id, cond_id, then_id, else_id, 0);
+        _rel_note_eq(ctx, cond_id, 0, r_id, then_id);
+        _rel_note_eq(ctx, cond_id, 1, r_id, else_id);
         return r_id;
     }
     if (k == EXPR_EXTRACT) {
@@ -4182,6 +4249,7 @@ static int _flatten_or_reify(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
     uint32_t sg;
     int split = ctx->n_wide_split && k == EXPR_BINARY && _split_cmp_bool(ctx, sp, ref, &sg);
     if (split && sg == EXPR_NULL) return -1;
+    if (split) _rel_note(ctx, sp, ref, sg);
     int rc = split ? 0 : _classify_or_leaf(sp, ref, &leaf, &truth_known, &truth, 0);
     if (truth_known) {
         if (truth) *any_true = 1;
@@ -4722,6 +4790,9 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
                                                      rvids);
                 if (ref == EXPR_NULL) return 0;
                 _note_root_eq_set(ctx, sp, root, p0);
+                for (int i = 0; i < n; i++)
+                    if (rvids[i] != UINT32_MAX)
+                        _rel_note_arm(ctx, ref, (uint32_t)i, ops[i], vids[i], rvids[i]);
                 return 1;
             }
             /* Fallback: convert the whole OR tree to a Boolean guard via
@@ -5356,6 +5427,8 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
 
                 if (cond_ok && then_ok && else_ok) {
                     prop_add_ite_value_64(ctx, r_id, cond_id, a_id, b_id, 0);
+                    _rel_note_eq(ctx, cond_id, 0, r_id, a_id);
+                    _rel_note_eq(ctx, cond_id, 1, r_id, b_id);
                     return 1;
                 }
 
@@ -5434,6 +5507,7 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
             /* guard → (result == base[i]): guard-gated EQ propagator */
             uint32_t props_before = ctx->n_props;
             prop_add_bounds_eq_32(ctx, r_id, elem_id, 0);
+            _rel_note_eq(ctx, gid, 0, r_id, elem_id);
             /* Gate the EQ propagator with the guard */
             for (uint32_t pi = props_before; pi < ctx->n_props; pi++) {
                 if (ctx->prop_guard_vars && pi < ctx->n_prop_refs_capacity) {
@@ -7247,6 +7321,12 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
         }
     }
 
+    /* The solve reports a conflict among the relations (dvs_relate.h).
+     * Before the snapshot: it makes guard variables, which a reset must find. */
+    _rel_collect_all(ctx, sp);
+    (void)dvs_relate_check(ctx);
+    if (!ctx->rel_conflict && dvs_relate_watch(ctx) != 0) return -1;
+
     /* ---- Save initial variable state for dvs_solver_reset() ---- */
     /* Use ctx->n_vars (not n) to include assumption vars from soft constraints */
     {
@@ -7300,6 +7380,212 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
     /* Return count of uncompiled constraints (0 = all compiled, >0 = partial,
        negative values reserved for hard errors above). */
     return n_uncompiled;
+}
+
+/* ------------------------------------------------------------------ */
+/* Relations between variables (dvs_relate.h)                          */
+/* ------------------------------------------------------------------ */
+
+typedef struct { uint32_t id, width; int sg; } RelVar;
+
+/* `r` as a variable read whole: directly, or reinterpreted at its own width
+ * (how the front ends spell a signed compare). */
+static int _rel_var(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t r, RelVar *o) {
+    int cast = -1;
+    if (r == EXPR_NULL) return 0;
+    uint32_t cw = 0;
+    if (*(ExprKind *)dvs_pool_ptr(&sp->pool, r) == EXPR_SV_CAST) {
+        const ExprSvCast *c = (const ExprSvCast *)dvs_pool_ptr(&sp->pool, r);
+        if (c->from_bits != c->to_bits) return 0;
+        cast = c->dst_signed != 0;
+        cw = c->to_bits;
+        r = c->operand;
+    }
+    if (!_is_var(sp, r, &o->id) || o->id >= ctx->n_vars) return 0;
+    const Variable *v = &ctx->vars[o->id];
+    /* A split variable's own slot is only its lowest limb. */
+    const DvsWideSplit *ws = _wide_split_of(ctx, o->id);
+    o->width = ws ? ws->width : v->width;
+    o->sg = cast >= 0 ? cast : (v->flags & VAR_SIGNED) != 0;
+    o->id = _resolve(ctx, o->id);
+    /* Merged with a variable of another width: distances wrap elsewhere. */
+    if (!ws && ctx->vars[o->id].width != o->width) return 0;
+    o->id = DVS_REL_KEY(o->id, ws != NULL);
+    return o->width != 0 && (cast < 0 || cw == o->width);
+}
+
+/* `r` as variable + constant, modulo the variable's width. `x ^ (sign bit)`
+ * is one: flipping the top bit adds it. The SMT front end spells a signed
+ * compare as an unsigned one of two of those. */
+static int _rel_sum(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t r,
+                    RelVar *o, uint64_t *c) {
+    *c = 0;
+    if (_rel_var(ctx, sp, r, o)) return 1;
+    if (r == EXPR_NULL || *(ExprKind *)dvs_pool_ptr(&sp->pool, r) != EXPR_BINARY) return 0;
+    const ExprBinary *e = (const ExprBinary *)dvs_pool_ptr(&sp->pool, r);
+    if (e->op != DVS_BIN_ADD && e->op != DVS_BIN_SUB && e->op != DVS_BIN_BXOR) return 0;
+    dvs_expr_t x = e->lhs, k = e->rhs;
+    int64_t kv;
+    if (e->op != DVS_BIN_SUB && _is_const(sp, x, &kv)) { x = e->rhs; k = e->lhs; }
+    if (!_is_const(sp, k, &kv) || !_rel_var(ctx, sp, x, o)) return 0;
+    if (kv != 0) {
+        /* The sum wraps at the variable's width only if the constant has it. */
+        const ExprConst *kc = (const ExprConst *)dvs_pool_ptr(&sp->pool, k);
+        if (o->width > 64 || kc->width != o->width) return 0;
+        if (e->op == DVS_BIN_BXOR
+                && ((uint64_t)kv ^ (1ull << (o->width - 1u))) << (64u - o->width)) return 0;
+    }
+    *c = e->op == DVS_BIN_SUB ? 0u - (uint64_t)kv : (uint64_t)kv;
+    return 1;
+}
+
+/* The comparison `e` as a relation, negated for neg. 0 when it is none. */
+static int _rel_of(dvs_ctx_t *ctx, dvs_problem_t *sp, const ExprBinary *e, int neg,
+                   dvs_rel_t *out) {
+    int swap = 0, sg = -1;                 /* sg: the operator's own order */
+    dvs_rel_t r;
+    memset(&r, 0, sizeof r);
+    r.guard = r.disj = EXPR_NULL;
+    switch (e->op) {
+    case DVS_BIN_EQ:  r.kind = DVS_REL_EQ; break;
+    case DVS_BIN_NEQ: r.kind = DVS_REL_NE; break;
+    case DVS_BIN_SLT: sg = 1; r.kind = DVS_REL_LT; break;
+    case DVS_BIN_ULT: sg = 0; r.kind = DVS_REL_LT; break;
+    case DVS_BIN_LT:  r.kind = DVS_REL_LT; break;
+    case DVS_BIN_SLE: sg = 1; r.kind = DVS_REL_LE; break;
+    case DVS_BIN_ULE: sg = 0; r.kind = DVS_REL_LE; break;
+    case DVS_BIN_LTE: r.kind = DVS_REL_LE; break;
+    case DVS_BIN_SGT: sg = 1; r.kind = DVS_REL_LT; swap = 1; break;
+    case DVS_BIN_UGT: sg = 0; r.kind = DVS_REL_LT; swap = 1; break;
+    case DVS_BIN_GT:  r.kind = DVS_REL_LT; swap = 1; break;
+    case DVS_BIN_SGE: sg = 1; r.kind = DVS_REL_LE; swap = 1; break;
+    case DVS_BIN_UGE: sg = 0; r.kind = DVS_REL_LE; swap = 1; break;
+    case DVS_BIN_GTE: r.kind = DVS_REL_LE; swap = 1; break;
+    default: return 0;
+    }
+    if (neg) {
+        if (r.kind == DVS_REL_EQ)      r.kind = DVS_REL_NE;
+        else if (r.kind == DVS_REL_NE) r.kind = DVS_REL_EQ;
+        else { r.kind = r.kind == DVS_REL_LT ? DVS_REL_LE : DVS_REL_LT; swap = !swap; }
+    }
+    const int eq = r.kind == DVS_REL_EQ || r.kind == DVS_REL_NE;
+    RelVar x, y;
+    uint64_t cx, cy;
+    if (!_rel_sum(ctx, sp, e->lhs, &x, &cx) || !_rel_sum(ctx, sp, e->rhs, &y, &cy)) return 0;
+    if (x.width != y.width) return 0;
+    if (sg < 0) {
+        if (x.sg != y.sg) return 0;        /* compared after a conversion */
+        sg = x.sg;
+    }
+    if (!eq && (cx != 0 || cy != 0)) return 0;
+    r.a = swap ? y.id : x.id;
+    r.b = swap ? x.id : y.id;
+    r.c = eq ? cy - cx : 0;                        /* x + cx == y + cy */
+    r.width = x.width;
+    r.is_signed = (uint8_t)(!eq && sg);
+    *out = r;
+    return 1;
+}
+
+/* Record the relations a hard constraint states: those it is, or conjoins. */
+static void _rel_collect(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref, int neg) {
+    if (ref == EXPR_NULL || dvs_stack_low(&ctx->stack_guard)) return;
+    ExprKind kind = *(ExprKind *)dvs_pool_ptr(&sp->pool, ref);
+    if (kind == EXPR_UNARY) {
+        const ExprUnary *u = (const ExprUnary *)dvs_pool_ptr(&sp->pool, ref);
+        if (u->op == DVS_UN_NOT) _rel_collect(ctx, sp, u->operand, !neg);
+        return;
+    }
+    if (kind != EXPR_BINARY) return;
+    const ExprBinary *e = (const ExprBinary *)dvs_pool_ptr(&sp->pool, ref);
+    if (e->op == (neg ? DVS_BIN_OR : DVS_BIN_AND)) {
+        _rel_collect(ctx, sp, e->lhs, neg);
+        _rel_collect(ctx, sp, e->rhs, neg);
+        return;
+    }
+    dvs_rel_t r;
+    if (_rel_of(ctx, sp, e, neg, &r)) dvs_relate_add(ctx, &r);
+}
+
+/* g <-> ref was compiled: record it when ref is a relation. */
+static void _rel_note(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref, uint32_t g) {
+    if (*(ExprKind *)dvs_pool_ptr(&sp->pool, ref) != EXPR_BINARY) return;
+    dvs_rel_t r;
+    if (!_rel_of(ctx, sp, (const ExprBinary *)dvs_pool_ptr(&sp->pool, ref), 0, &r)) return;
+    if (r.a == r.b) return;                /* decided: g is fixed, or folded */
+    r.guard = g;
+    r.both = 1;
+    dvs_relate_add(ctx, &r);
+}
+
+/* The relation `kind` over two compiled variables, held under a guard. 0 when
+ * it is not worth recording: a fixed side leaves it to bounds, and 0/1
+ * variables are the solver's own logic. */
+static int _rel_vars(dvs_ctx_t *ctx, dvs_rel_kind_t kind, uint32_t x, uint32_t y, dvs_rel_t *r) {
+    x = _resolve(ctx, x); y = _resolve(ctx, y);
+    const Variable *vx = &ctx->vars[x], *vy = &ctx->vars[y];
+    if (x == y || vx->width != vy->width || vx->width < 2 || VAR_IS_TIER2((vx->flags | vy->flags))
+            || ((vx->flags ^ vy->flags) & VAR_SIGNED)
+            || var_lo64(ctx, vx) == var_hi64(ctx, vx)
+            || var_lo64(ctx, vy) == var_hi64(ctx, vy)) return 0;
+    memset(r, 0, sizeof *r);
+    r->kind  = (uint8_t)kind;
+    r->a     = DVS_REL_KEY(x, 0);
+    r->b     = DVS_REL_KEY(y, 0);
+    r->width = vx->width;
+    r->is_signed = kind >= DVS_REL_LE && (vx->flags & VAR_SIGNED);
+    r->disj  = EXPR_NULL;
+    return 1;
+}
+
+/* g => x == y was compiled (neg: !g => x == y). */
+static void _rel_note_eq(dvs_ctx_t *ctx, uint32_t g, int neg, uint32_t x, uint32_t y) {
+    dvs_rel_t r;
+    if (!_rel_vars(ctx, DVS_REL_EQ, x, y, &r)) return;
+    r.guard = _resolve(ctx, g);
+    r.neg   = neg != 0;
+    dvs_relate_add(ctx, &r);
+}
+
+/* Arm `arm` of the DisjClause `disj` is `x op y`. */
+static void _rel_note_arm(dvs_ctx_t *ctx, uint32_t disj, uint32_t arm, uint32_t op,
+                          uint32_t x, uint32_t y) {
+    dvs_rel_kind_t k = op == DVS_BIN_EQ ? DVS_REL_EQ : op == DVS_BIN_NEQ ? DVS_REL_NE
+                     : (op == DVS_BIN_LT || op == DVS_BIN_GT) ? DVS_REL_LT : DVS_REL_LE;
+    int swap = op == DVS_BIN_GT || op == DVS_BIN_GTE;
+    dvs_rel_t r;
+    if (!_rel_vars(ctx, k, swap ? y : x, swap ? x : y, &r)) return;
+    r.guard = DVS_REL_UNOPENED;
+    r.disj  = disj;
+    r.arm   = arm;
+    dvs_relate_add(ctx, &r);
+}
+
+int dvs_relate_open_disj(dvs_ctx_t *ctx, uint32_t disj, const uint8_t *arms, uint32_t *g) {
+    uint32_t vid[MAX_DISJ_CLAUSES], op[MAX_DISJ_CLAUSES], rhs[MAX_DISJ_CLAUSES];
+    int64_t  k[MAX_DISJ_CLAUSES];
+    const uint32_t n = ((const DisjClause_t *)dvs_spool_ptr(&ctx->pool, disj))->n_clauses;
+    for (uint32_t i = 0; i < n; i++) {
+        /* Read again each time: a guard can move the pool. */
+        const DisjClause_t *d = (const DisjClause_t *)dvs_spool_ptr(&ctx->pool, disj);
+        vid[i] = d->clauses[i].var_id;
+        op[i]  = d->clauses[i].op;
+        k[i]   = d->clauses[i].constant;
+        rhs[i] = d->clauses[i].rhs_var_id;
+        if (!arms[i]) continue;
+        g[i] = _reify_cmp_var_var(ctx, (dvs_binop_t)op[i], vid[i], rhs[i]);
+        if (g[i] == EXPR_NULL) return -1;
+        vid[i] = g[i]; op[i] = DVS_BIN_GTE; k[i] = 1; rhs[i] = UINT32_MAX;
+    }
+    return prop_add_disj_clause(ctx, n, vid, op, k, 0, rhs) == EXPR_NULL ? -1 : 0;
+}
+
+static void _rel_collect_all(dvs_ctx_t *ctx, dvs_problem_t *sp) {
+    for (dvs_expr_t c = sp->constraints_head; c != EXPR_NULL; ) {
+        const ConstraintSpec *cs = (const ConstraintSpec *)dvs_pool_ptr(&sp->pool, c);
+        _rel_collect(ctx, sp, cs->root, 0);
+        c = cs->next;
+    }
 }
 
 /* ------------------------------------------------------------------ */
@@ -8011,6 +8297,14 @@ static int _solver_add_constraint_body(dvs_ctx_t *ctx, dvs_problem_t *aux_sp,
             && _grp_add_members(ctx, guard, init_base_n_vars, ctx->n_vars) != 0)
         return -1;
 
+    /* ---- Conflicts with the relations already in force ----
+     * Found before the constraints compile, and kept apart from the bounds
+     * (dvs_relate.h). They still compile: the scope's state must hold them. */
+    if (guard == EXPR_NULL) {
+        _rel_collect_all(ctx, aux_sp);
+        (void)dvs_relate_check(ctx);
+    }
+
     /* ---- Compile new constraints ---- */
     dvs_expr_t cref = aux_sp->constraints_head;
     while (cref != EXPR_NULL) {
@@ -8082,6 +8376,9 @@ static int _solver_add_constraint_body(dvs_ctx_t *ctx, dvs_problem_t *aux_sp,
             sref = ss->next;
         }
     }
+
+    /* ---- Relations under a condition (dvs_relate.h) ---- */
+    if (!ctx->rel_conflict && dvs_relate_watch(ctx) != 0) return -1;
 
     /* ---- Store new distributions ----
      * As dvs_solver_compile's DistSpec walk (constant entries only, checked
@@ -8179,6 +8476,7 @@ static int _solver_add_constraint_body(dvs_ctx_t *ctx, dvs_problem_t *aux_sp,
      * Not with soft constraints in the context: propagated active, they
      * conflict with each other or a hard constraint, which only the solve
      * resolves by relaxing them (dvs_solver_compile does not propagate). */
+    if (ctx->rel_conflict) return -2;      /* refuted: nothing to propagate */
     if (ctx->n_assumptions > 0) return n_uncompiled;
     PropResult pr = dvs_solver_propagate(ctx);
     if (pr == PROP_CONFLICT && ctx->prop_aborted) {

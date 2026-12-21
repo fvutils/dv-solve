@@ -35,8 +35,12 @@ bit-blaster. In `--mode=verilator`, dv-solve chooses differently, by measuring
 which engine is faster on each kind of `randomize()` call.
 
 Some problems go to the bit-blaster whatever the logic, because the CDCL engine
-can't handle them. These include variables wider than 64 bits and some
-operators, such as signed division. When the CDCL engine can't reach an
+can't handle them. These include some operators, such as signed division, and
+most arithmetic and bitwise operations on values wider than 64 bits. Variables
+wider than 64 bits are no longer one of them on their own: when they are only
+compared, added or subtracted (up to 128 bits), or only read and built in
+64-bit pieces, CDCL tries them first with a short budget (see
+{ref}`wide bit-vectors <smt2-wide>`). When the CDCL engine can't reach an
 answer on SMT-LIB2 input, dv-solve normally retries the problem with the
 bit-blaster rather than report `unknown`.
 

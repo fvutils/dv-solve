@@ -54,6 +54,8 @@ FRAME_BUDGET = 1536
 # Functions that end a recursion: (file stem, function) -> how it stops.
 BOUNDED = {
     # SMT-LIB2 front end
+    ("smt2_frontend", "_cmd_check_sat_body"): "one retry on bitblast (sets nb_hard)",
+    ("smt2_frontend", "_cmd_check_sat_assuming"): "one retry on bitblast (sets nb_hard)",
     ("smt2_frontend", "_translate_tagged"): "dvs_stack_deep",
     ("smt2_frontend", "_parse_array_sort_x"): "nested arrays: one level",
     ("smt2_frontend", "_reified_bool"): "depth cap 32",
@@ -108,6 +110,7 @@ BOUNDED = {
     ("dvs_compile", "_compile_constraint"): "dvs_stack_low",
     ("dvs_compile", "_value_to_var"): "dvs_stack_low",
     ("dvs_compile", "_collect_eq_aliases"): "dvs_stack_low",
+    ("dvs_compile", "_rel_collect"): "dvs_stack_low",
     ("dvs_compile", "_eq_set_leaves"): "dvs_stack_low",
     ("dvs_compile", "_cse_hash"): "depth cap CSE_MAX_DEPTH (32)",
     ("dvs_compile", "_cse_same"): "depth cap CSE_MAX_DEPTH (32)",

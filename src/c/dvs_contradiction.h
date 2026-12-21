@@ -61,7 +61,9 @@ typedef struct {
 
 typedef struct {
     uint32_t  max_solver_calls;     /* budget (0=unlimited)           */
-    double    time_limit_sec;       /* wall-clock limit (0=unlimited) */
+    double    time_limit_sec;       /* solve work, in seconds of the
+                                   * reference machine (0=unlimited);
+                                   * not a clock                    */
     uint8_t   skip_minimization;    /* 1 = return core without MUS    */
     uint8_t   emit_json;            /* 1 = produce JSON output        */
     uint8_t   emit_proof;           /* 1 = produce proof (default on) */

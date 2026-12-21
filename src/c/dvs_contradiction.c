@@ -20,17 +20,6 @@
 
 /* ---- Time-limit helper ---- */
 
-/** Return 1 if the deadline has been exceeded. */
-static int _deadline_exceeded(const struct timespec *deadline) {
-    if (deadline->tv_sec == 0 && deadline->tv_nsec == 0) return 0;
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    if (now.tv_sec > deadline->tv_sec) return 1;
-    if (now.tv_sec == deadline->tv_sec && now.tv_nsec >= deadline->tv_nsec)
-        return 1;
-    return 0;
-}
-
 /* Forward declarations for output formatters */
 static char *_format_text(const ContraResult *result,
                            const ContraConstraintInfo *info,
@@ -130,6 +119,7 @@ static void _gated_free(GatedProblem *g) {
 
 typedef struct {
     dvs_ctx_t *ctx;
+    uint64_t   work;     /* dvs_ctx_work of the _is_sat calls so far */
 } SolverInstance;
 
 static int _solver_create(SolverInstance *si, dvs_problem_t *sp) {
@@ -177,7 +167,9 @@ static int _is_sat(SolverInstance *si, uint32_t *calls) {
     opts.max_restarts  = 200;
 
     if (calls) (*calls)++;
+    const uint64_t f0 = dvs_ctx_work_base(ctx), c0 = ctx->conflict_count;
     dvs_result_t res = dvs_solver_solve(ctx, &opts);
+    si->work += dvs_ctx_work_since(ctx, f0, c0);
     ctx->n_assumptions = saved_n;
 
     return (res == DVS_SOLVE_OK) ? 1 : 0;
@@ -200,9 +192,9 @@ static void _quickxplain(SolverInstance *si,
                           uint32_t *out_mus, uint32_t *out_n,
                           uint32_t max_out,
                           uint32_t *calls, uint32_t budget,
-                          const struct timespec *deadline) {
+                          uint64_t work_limit) {
     if (budget > 0 && *calls >= budget) return;
-    if (_deadline_exceeded(deadline)) return;
+    if (work_limit && si->work >= work_limit) return;
     if (*out_n >= max_out || n_cand == 0) return;
 
     if (n_cand == 1) {
@@ -235,7 +227,7 @@ static void _quickxplain(SolverInstance *si,
 
         uint32_t mus_before = *out_n;
         _quickxplain(si, new_bg, n_bg + n_c1, c2, n_c2,
-                      out_mus, out_n, max_out, calls, budget, deadline);
+                      out_mus, out_n, max_out, calls, budget, work_limit);
 
         /* Find necessary in c1 with bg+mus_from_c2 as background */
         uint32_t n_mus2 = *out_n - mus_before;
@@ -245,14 +237,14 @@ static void _quickxplain(SolverInstance *si,
             if (n_mus2 > 0) memcpy(new_bg2 + n_bg, out_mus + mus_before,
                    n_mus2 * sizeof(uint32_t));
             _quickxplain(si, new_bg2, n_bg + n_mus2, c1, n_c1,
-                          out_mus, out_n, max_out, calls, budget, deadline);
+                          out_mus, out_n, max_out, calls, budget, work_limit);
             free(new_bg2);
         }
         free(new_bg);
     } else {
         /* bg + c1 is UNSAT -> MUS is within c1 */
         _quickxplain(si, bg, n_bg, c1, n_c1,
-                      out_mus, out_n, max_out, calls, budget, deadline);
+                      out_mus, out_n, max_out, calls, budget, work_limit);
     }
 }
 
@@ -332,18 +324,9 @@ int contra_analyze_unsat(dvs_ctx_t *ctx, dvs_problem_t *sp,
 
     uint32_t budget = opts ? opts->max_solver_calls : 0;
 
-    /* Compute absolute deadline from time_limit_sec */
-    struct timespec deadline = {0, 0};
-    if (opts && opts->time_limit_sec > 0.0) {
-        clock_gettime(CLOCK_MONOTONIC, &deadline);
-        deadline.tv_sec  += (time_t)opts->time_limit_sec;
-        deadline.tv_nsec += (long)((opts->time_limit_sec -
-                            (double)(time_t)opts->time_limit_sec) * 1e9);
-        if (deadline.tv_nsec >= 1000000000L) {
-            deadline.tv_sec++;
-            deadline.tv_nsec -= 1000000000L;
-        }
-    }
+    /* Work, not time, so the core depends on the problem alone. */
+    const uint64_t work_limit = opts && opts->time_limit_sec > 0.0
+                              ? dvs_work_of_sec(opts->time_limit_sec) : 0;
 
     GatedProblem gated;
     if (_build_gated_problem(sp, &gated) != 0) return -1;
@@ -493,7 +476,7 @@ int contra_analyze_unsat(dvs_ctx_t *ctx, dvs_problem_t *sp,
                  *  VSIDS activity from LCG if available.) */
                 _quickxplain(&si, NULL, 0, core_indices, core_n,
                               mus_indices, &mus_n, MAX_CORE_SIZE,
-                              &solver_calls, budget, &deadline);
+                              &solver_calls, budget, work_limit);
             }
 
             result->mus_size = mus_n;

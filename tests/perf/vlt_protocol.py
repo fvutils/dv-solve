@@ -21,9 +21,18 @@ The result is the last satisfying model. VlRNG is replaced by a seeded
 distribution, not the same bits. The fidelity test
 (tests/unit/test_vlt_protocol.py) compares this stream with one captured
 from the real Verilator.
+
+`Session5055` is the protocol of Verilator 5.054 and later, whose default
+sampler is UniGen2 (`VlRandomizer::unigen2`): the first randomize() of a
+constraint set solves once and then pins random target values bit by bit; the
+later ones take solutions from a batch, refilled by enumerating the part of the
+solution space that random XORs cut out. Many calls then send nothing. With
+`VlRNG`, Verilator's own generator, it sends exactly the bytes the real one
+does. The perf records still use `Session`: PROTOCOL says which.
 """
 from __future__ import annotations
 
+import math
 import os
 import random
 import re
@@ -34,6 +43,7 @@ import threading
 import time
 
 PROTOCOL = "verilator-5.046"
+PROTOCOL_5055 = "verilator-5.055"
 CALL_BUDGET_S = 10.0  # one randomize(); past it the solver is killed
 HASH_LEN = 1          # _VL_SOLVER_HASH_LEN
 HASH_LEN_TOTAL = 4    # _VL_SOLVER_HASH_LEN_TOTAL
@@ -117,6 +127,8 @@ class Session:
     every command sent, for the fidelity test.
     """
 
+    PROBE = "(set-logic QF_ABV)\n(check-sat)\n(reset)\n"
+
     def __init__(self, argv: list, widths: dict, cons: list, env: dict | None = None,
                  log: list | None = None):
         self.widths = dict(widths)
@@ -130,7 +142,7 @@ class Session:
                                   preexec_fn=_limits,
                                   env={**os.environ, **(env or {})})
         # getSolver()'s liveness probe, sent once per process.
-        self._send("(set-logic QF_ABV)\n(check-sat)\n(reset)\n")
+        self._send(self.PROBE)
         if self._line() != "sat":
             raise ProtocolError("solver failed the liveness probe")
 
@@ -148,17 +160,21 @@ class Session:
             if line.strip():
                 return line.strip()
 
-    def _model(self) -> dict:
-        self._send(self.getv)
+    def _sexpr(self) -> str:
+        """One parenthesised reply, which may span lines."""
         buf, depth = "", 0
         while True:
             line = self.p.stdout.readline()
             if not line:
-                raise ProtocolError("solver exited during get-value")
+                raise ProtocolError("solver exited during a reply")
             buf += line
             depth += line.count("(") - line.count(")")
             if depth <= 0 and "(" in buf:
-                break
+                return buf
+
+    def _model(self) -> dict:
+        self._send(self.getv)
+        buf = self._sexpr()
         m = {n: _value(lit, dec) for n, lit, dec in _VAL.findall(buf)}
         if set(m) != set(self.names):
             raise ProtocolError("unparsable get-value response")
@@ -207,6 +223,230 @@ class Session:
         self.p.returncode = 0
         self.p.stdout.close()
         return ru.ru_utime + ru.ru_stime
+
+
+class VlRNG:
+    """Verilator's generator (`VlRNG`, xoroshiro128**), seeded as by srandom().
+    getrandbits(32) is VL_RANDOM_RNG_I: the low half of one 64-bit draw."""
+
+    _M = (1 << 64) - 1
+
+    def __init__(self, seed: int):
+        self.s = []
+        x = seed & self._M
+        for _ in range(2):               # splitmix64
+            x = (x + 0x9E3779B97F4A7C15) & self._M
+            z = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & self._M
+            z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & self._M
+            self.s.append(z ^ (z >> 31))
+
+    def _rotl(self, x: int, k: int) -> int:
+        return ((x << k) | (x >> (64 - k))) & self._M
+
+    def getrandbits(self, k: int) -> int:
+        s0, s1 = self.s
+        out = (self._rotl((s0 * 5) & self._M, 7) * 9) & self._M
+        s1 ^= s0
+        self.s = [self._rotl(s0, 24) ^ s1 ^ ((s1 << 16) & self._M), self._rotl(s1, 37)]
+        return out & ((1 << k) - 1)
+
+
+# VlRandomizer's UniGen2 constants (verilated_random.cpp).
+_UG2_KAPPA = 0.638
+_UG2_TINY = 61            # solutions; a smaller space is enumerated whole
+_UG2_LARGE_HASH = 10      # XORs at most; a space still too big is "large"
+_UG2_LARGE_THRESH = 16
+_UG2_LARGE_BATCH = 16
+_WITNESS = re.compile(r"\(([A-Za-z_][\w.$]*)( *#(?:b[01]+|x[0-9a-fA-F]+) *)\)")
+
+
+class Session5055(Session):
+    """Verilator 5.054+: UniGen2 sampling. Scalar variables; no soft
+    constraints, randc, `unique` arrays or solve-before.
+
+    The names follow VlRandomizer's methods, and so does the order of the
+    random draws. One Session is one object whose constraint set never changes.
+    """
+
+    PROBE = "; sampler: default\n" + Session.PROBE
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        logic = "(set-logic QF_ABV)\n"
+        self.fixed_flat = self.fixed.replace(
+            logic, "(set-option :produce-unsat-assumptions true)\n" + logic, 1)
+        self.first = True                # the set is first seen: unigen2() declines
+        self.params = None               # (hash bits, lo, hi, large), once estimated
+        self.last_i = -1                 # XOR count that worked last
+        self.batch = []                  # solutions not handed out yet
+        self.checks = 0
+
+    def _status(self, cmd: str) -> str:
+        self._send(cmd)
+        self.checks += 1
+        v = self._line()
+        if v not in ("sat", "unsat", "unknown"):
+            raise ProtocolError(f"{cmd.strip()}: {v}")
+        return v
+
+    def _randomize(self, rng) -> tuple:
+        self.checks = 0
+        m = self._unigen2(rng)
+        if m is None:
+            m = self._flat(rng)
+        return m, self.checks
+
+    # ---- the first call: solve, then pin random bits
+
+    def _flat(self, rng) -> dict:
+        self._send(self.fixed_flat)
+        v = self._status("(check-sat)\n")
+        if v != "sat":
+            raise ProtocolError(f"base problem: {v}")
+        model = self._pins(rng, self._model())
+        self._send("(reset)\n")
+        return model
+
+    def _pins(self, rng, model: dict) -> dict:
+        out, live = "", []
+        for n in self.names:
+            for b in range(self.widths[n]):
+                k = len(live)
+                out += (f"(declare-fun a{k} () Bool)\n(assert (= a{k} (= ((_ extract {b} {b}) {n})"
+                        f" #b{rng.getrandbits(32) & 1})))\n")
+                live.append(k)
+        self._send(out)
+        npins = len(live)
+        for _ in range(npins + 1):
+            v = self._status("(check-sat-assuming (" + "".join(f" a{k}" for k in live) + "))\n")
+            if v == "sat":
+                return self._model()
+            if v != "unsat":
+                break
+            self._send("(get-unsat-assumptions)\n")
+            core = [int(x) for x in re.findall(r"\d+", self._sexpr())]
+            drop = next((k for k in core if k < npins), None)
+            if drop is None:
+                break
+            if drop in live:
+                live.remove(drop)
+        return model
+
+    # ---- the later calls: a batch of solutions of one random cell
+
+    def _unigen2(self, rng):
+        if self.first:
+            self.first = False
+            return None
+        if not self.batch:
+            self._send(self.fixed)
+            ok = True
+            if self.params is None:
+                self.params = self._estimate(rng)
+                self.last_i = -1
+                ok = self.params is not None
+            ok = ok and self._generate(rng)
+            self._send("(reset)\n")
+            if not ok:
+                return None
+        w = self.batch.pop()
+        return {n: _value(w[n].strip(), "") for n in self.names}
+
+    def _bsat(self, bound: int, rng=None):
+        """Up to `bound` different solutions, or None if the solver gave up.
+        With `rng`, each is asked to differ from the last in one variable."""
+        out, k = [], 0
+        while len(out) < bound:
+            v = None
+            if rng is not None and out:
+                n = self.names[rng.getrandbits(32) % len(self.names)]
+                self._send(f"(declare-fun d{k} () Bool)\n"
+                           f"(assert (= d{k} (not (= {n} {out[-1][n]}))))\n")
+                v = self._status(f"(check-sat-assuming (d{k}))\n")
+                k += 1
+            if v != "sat":
+                v = self._status("(check-sat)\n")
+            if v != "sat":
+                if v != "unsat":
+                    return None
+                break
+            self._send(self.getv)
+            # The value text is echoed back as the solver wrote it.
+            w = dict(_WITNESS.findall(self._sexpr()))
+            if set(w) != set(self.names):
+                return None
+            self._send("(assert (not (and"
+                       + "".join(f" (= {n} {w[n]})" for n in self.names) + ")))\n")
+            out.append(w)
+        return out
+
+    def _xors(self, rng, bits: int) -> None:
+        if bits <= 0:
+            return
+        out = "(assert (= #b" + "".join(str(rng.getrandbits(32) & 1) for _ in range(bits))
+        if bits > 1:
+            out += " (concat"
+        for _ in range(bits):
+            out += " (bvxor #b0"
+            for n in self.names:
+                for j in range(self.widths[n]):
+                    if rng.getrandbits(32) & 1:
+                        out += f" ((_ extract {j} {j}) {n})"
+            out += ")"
+        self._send(out + (")" if bits > 1 else "") + "))\n")
+
+    def _estimate(self, rng):
+        """How finely to cut the space: (XOR count, lo, hi, large)."""
+        pivot = math.ceil(4.03 * (1 + 1 / _UG2_KAPPA) ** 2)
+        hi = math.ceil(1 + math.sqrt(2) * (1 + _UG2_KAPPA) * pivot)
+        lo = math.floor(pivot / (math.sqrt(2) * (1 + _UG2_KAPPA)))
+        self._send("(push 1)\n")
+        tiny = self._bsat(_UG2_TINY)
+        self._send("(pop 1)\n")
+        if tiny is None:
+            return None
+        if 1 <= len(tiny) < _UG2_TINY:
+            return 0, len(tiny), len(tiny) + 1, False
+        for i in range(1, min(sum(self.widths.values()), _UG2_LARGE_HASH) + 1):
+            self._send("(push 1)\n")
+            self._xors(rng, i)
+            cell = self._bsat(_UG2_TINY)
+            self._send("(pop 1)\n")
+            if cell is None:
+                return None
+            if 1 <= len(cell) < _UG2_TINY:
+                bits = math.log2(len(cell)) + i + math.log2(1.8) - math.log2(pivot)
+                return math.floor(bits + 0.5), lo, hi, False
+        return _UG2_LARGE_HASH, lo, _UG2_LARGE_THRESH, True
+
+    def _generate(self, rng) -> bool:
+        """Refill the batch from the first cell of a usable size."""
+        bits, lo, hi, large = self.params
+        cands = [bits - 2, bits - 1, bits]
+        if large:
+            cands.reverse()
+        elif self.last_i >= 0:
+            j = self.last_i - (bits - 2)
+            cands[0], cands[j] = cands[j], cands[0]
+        for i in cands:
+            if i < 0:
+                continue
+            self._send("(push 1)\n")
+            self._xors(rng, i)
+            cell = self._bsat(hi, rng if large else None)
+            ok = cell is not None and lo <= len(cell) and (len(cell) < hi or large)
+            if ok:
+                self.last_i = i
+                idx = list(range(len(cell)))
+                for k in range(min(_UG2_LARGE_BATCH, len(cell)) if large else lo):
+                    p = k + rng.getrandbits(32) % (len(idx) - k)
+                    idx[k], idx[p] = idx[p], idx[k]
+                    self.batch.append(cell[idx[k]])
+            self._send("(pop 1)\n")
+            if ok:
+                return True
+        self.last_i = -1
+        return False
 
 
 def sample(argv: list, widths: dict, cons: list, n: int, seed: int,

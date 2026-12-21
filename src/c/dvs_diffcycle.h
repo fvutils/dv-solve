@@ -63,6 +63,10 @@ int prop_difference_relations(const struct Propagator *p,
  *  needed), -1 on allocation failure. */
 int diffcycle_build(struct dvs_ctx_s *ctx);
 
+/** Strongly connected components of the graph of n nodes and the m edges
+ *  u[k] -> v[k]: comp[x] for each node. 0, or -1 on allocation failure. */
+int dvs_scc(uint32_t n, uint32_t m, const uint32_t *u, const uint32_t *v, uint32_t *comp);
+
 /** Whether p is the cycle-detection propagator. It adds no pruning of its
  *  own, so it removes no solution the relations' propagators keep. */
 int prop_is_diffcycle(const struct Propagator *p);

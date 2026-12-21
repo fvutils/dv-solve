@@ -10,6 +10,7 @@
 #include "dvs_i128.h"
 #include "dvs_linprobe.h"
 #include "dvs_diffcycle.h"
+#include "dvs_relate.h"
 #include "dvs_wide.h"
 
 /* ------------------------------------------------------------------ */
@@ -1206,6 +1207,17 @@ static PropResult _bounds_le_64(dvs_ctx_t *ctx, uint32_t xid, uint32_t yid) {
     int64_t b;
     int c;
     PropResult r;
+    if (var_u64_order(xv) == var_u64_order(yv)) {
+        /* Same order (the common case): the bounds need no conversion, and a
+         * tightening that changes nothing is skipped without the call. */
+        b = var_hi64(ctx, yv);
+        if (var_b_lt(xv, b, var_hi64(ctx, xv))
+            && (r = ctx_tighten_ub64(ctx, xid, b)) != PROP_OK) return r;
+        b = var_lo64(ctx, xv);
+        if (var_b_gt(yv, b, var_lo64(ctx, yv))
+            && (r = ctx_tighten_lb64(ctx, yid, b)) != PROP_OK) return r;
+        return PROP_OK;
+    }
     if ((c = var_bound_to_order(yv, xv, var_hi64(ctx, yv), &b)) < 0) return PROP_CONFLICT;
     if (c == 0 && (r = ctx_tighten_ub64(ctx, xid, b)) != PROP_OK) return r;
     if ((c = var_bound_to_order(xv, yv, var_lo64(ctx, xv), &b)) > 0) return PROP_CONFLICT;
@@ -5807,6 +5819,7 @@ const char *prop_fire_name(PropResult (*fire)(Propagator *, dvs_ctx_t *)) {
     #define FN_NAME(F) if (fire == F) return #F
     FN_NAME(_fire_bounds_le_32);
     if (fire == dvs_reach_fire) return "reach";
+    if (fire == dvs_relprop_fire) return "relate";
     FN_NAME(_fire_bounds_lt_32);
     FN_NAME(_fire_bounds_eq_32);
     FN_NAME(_fire_bounds_ne_32);

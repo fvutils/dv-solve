@@ -967,6 +967,40 @@ slower), so it was dropped.
     (includes all 18 slices_*) plus 4 chain_n256: no ASan/LeakSanitizer
     reports, no timeouts, every sat/unsat answer matches its file name.
 
+### After release 0.8.2 (2026-12-15)
+
+- [x] G3 Split order compare crawl. Through the in-process API
+  (SolveProblemBuilder -> SolveCtx), a 128-bit `a > K && a < b` (split
+  variables) returned SOLVE_TIMEOUT in ~6 ms on 12 of 40 seeds (any width
+  100-300). `_split_cmp_guard` builds a limb's order compare as
+  `lt_i | (eq_i & acc)` from two separate reified guards; a search that set
+  both made the reifications shave one value per round off the limbs until
+  DVS_PROP_TRAIL_CAP aborted the solve. Fix: when both sides are variables,
+  pin `lt_i & eq_i` to 0. dv-solve-smt2 never showed it: its CDCL-first
+  budget ran out and the bit-blaster answered. Sweep (widths 100/128/200/300,
+  4 ops, 2 constant directions, 15 seeds): 286/480 OK before, 480/480 after,
+  all validate_model 0. Test: tests/unit/test_wide_split_order.py (29 of its
+  cases fail without the fix). Checks: ctest 55/55; wide unit and corpus
+  tests 322 passed, 3 xfailed; 843 smt2 outputs identical to base apart
+  from the version string.
+- [x] `SolveCtx.get_value_wide(var_id, width, is_signed=False)`: the Python
+  API had no way to read a variable wider than 64 bits.
+- [x] Docs brought in line with the in-process behaviour (problem-model
+  Limits, CompileUnsupportedError, add_var, DVS_COMPILE_UNSUPPORTED_WIDTH,
+  dvs_solver_set_engine, engines, propagators internals; SMT-LIB2 width cap
+  is 65535, not 2^24). Docs site builds with -W.
+- [ ] Open: a context never moves a problem with a variable over 64 bits to
+  bit-blast (`_needs_cdcl`, dvs_engine.c), so shapes CDCL refuses (products,
+  bitwise ops) raise UNSUPPORTED_WIDTH there, and `engine="bitblast"` is
+  ignored for them. The bit-blaster already reads wide values
+  (dvs_bbsolver_value_wide); the engine glue needs a limb value store and a
+  dvs_engine_value_wide hook in dvs_solver_get_value_wide (~100-150 lines).
+- [ ] Open: the diff-cycle detector (prop_difference_relations) has no edges
+  for reified relations whose guard is fixed, so the same crawl may exist on
+  narrow reified compares; not checked.
+- [ ] Open (from F): unique_64 cached-context replay 2-3.5% slower than
+  base; uniq_* sat with n >= 32 still falls back to the bit-blaster.
+
 ## 0a. Original goal and value layout
 
 Goal: CDCL handles variables of any width natively, instead of rejecting

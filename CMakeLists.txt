@@ -239,6 +239,8 @@ set(DVS_SOURCES
     src/c/dvs_lcg.c
     src/c/dvs_explain.c
     src/c/dvs_diffcycle.c
+    src/c/dvs_relate.c
+    src/c/dvs_relprop.c
     src/c/dvs_reach.c
     src/c/dvs_enumerate.c
     src/c/dvs_instance.c

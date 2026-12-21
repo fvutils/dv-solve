@@ -634,6 +634,8 @@ def analyze(text: str, mode: str = "exact", segments: int = 0,
     :param segments: if > 0, split each range into this many equal segments
         and report the reachable ``intervals``.
     :param max_restarts, time_limit_ms: budget per solver call (0: none).
+        Both are deterministic: ``time_limit_ms`` counts work, in ms of the
+        reference machine, not the clock.
     :param enum_limit: the largest group counted by enumeration.
     :param constraints: also decide which constraints can hold and fail.
     :param crosses: ``"auto"`` for every pair of variables in one group that

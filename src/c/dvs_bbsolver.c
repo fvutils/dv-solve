@@ -4444,20 +4444,21 @@ static int bb_run_portfolio(dvs_bbsolver_t *S, uint32_t n_port, uint64_t seed,
  *  - an exhaustive sweep of the assertions' input cone decides the problem
  *    outright when it costs at most DV_SIM_MAX_WORK 64-lane gate evaluations
  *    (default 1.5e6, about 0.5 ms at ~3e9 a second; decision D6). Bigger
- *    sweeps race SAT instead: a 22-input BMC step swept in 2.5 ms where SAT
+ *    sweeps run beside SAT instead: a 22-input BMC step swept in 2.5 ms where SAT
  *    needs 1 ms (tier2 fsm_onehot_bmc_d1);
  *  - otherwise a few hundred random assignments look for a cheap model;
  *  - otherwise, when the sweep costs at most DV_SIM_RACE_WORK (default 6e9,
- *    about 2 s), it runs on a second thread beside SAT and the first verdict
- *    wins. Parity-heavy proofs (CRC, affine maps) defeat CDCL but not a sweep.
+ *    about 2 s), it runs on a second thread beside SAT. SAT gets a conflict
+ *    cap worth about the sweep's work and answers if it finishes within it;
+ *    otherwise the sweep answers. Never whichever came first: that made the
+ *    model depend on the machine's load. Parity-heavy proofs (CRC, affine
+ *    maps) defeat CDCL but not a sweep.
  *
  * Every verdict is exact. DV_SIM_CHECK=1 confirms each simulation verdict with
  * SAT and aborts on a disagreement (the fuzz tests set it). */
 typedef struct {
     dvs_aigsim_t *sim;
-    dvs_sat_t    *sat;
-    volatile int  stop;       /* SAT finished: the sweep gives up      */
-    volatile int  sat_stop;   /* the sweep finished: SAT gives up      */
+    volatile int  stop;       /* SAT answered: the sweep gives up      */
     int           verdict;
     uint64_t      seed;
 } bb_sweep_arg;
@@ -4465,15 +4466,17 @@ typedef struct {
 static void *bb_sweep_worker(void *arg) {
     bb_sweep_arg *w = (bb_sweep_arg *)arg;
     w->verdict = dvs_aigsim_exhaustive(w->sim, &w->stop, w->seed);
-    if (w->verdict != DVS_AIGSIM_UNDECIDED) {
-        w->sat_stop = 1;            /* CaDiCaL polls the terminate callback */
-        dvs_sat_interrupt(w->sat);  /* kissat needs the explicit poke       */
-    }
     return NULL;
 }
 
-static int bb_sweep_terminate(void *state) {
-    return *(volatile int *)state;
+/* SAT's conflict cap beside a sweep of `work` gate evaluations: about 20 us a
+ * conflict against 3e9 evaluations a second, and never under 2000. */
+#define BB_SWEEP_MIN_CONFLICTS     2000u
+#define BB_SWEEP_WORK_PER_CONFLICT 60000u
+
+static uint32_t _bb_max_conflicts(void) {
+    const char *mc = getenv("DV_BB_MAX_CONFLICTS");
+    return mc && *mc ? (uint32_t)atoi(mc) : 0;
 }
 
 static uint64_t _env_u64(const char *name, uint64_t dflt) {
@@ -4625,39 +4628,46 @@ static int _solve_with_sim(dvs_bbsolver_t *S) {
         return rc;
     }
 
-    /* Race the sweep against SAT. */
-    dvs_thread_t th;
-    bb_sweep_arg arg = { sim, S->sat, 0, 0, DVS_AIGSIM_UNDECIDED, S->seed };
-    dvs_sat_materialize(S->sat);   /* the sweep thread may interrupt it */
-    int raced = work <= _env_u64("DV_SIM_RACE_WORK", 6000000000ull)
-             && dvs_thread_create(&th, bb_sweep_worker, &arg) == 0;
-    if (raced) dvs_sat_set_terminate(S->sat, (void *)&arg.sat_stop, bb_sweep_terminate);
-    rc = bb_sat_solve(S);
+    /* The sweep beside SAT. Which one answers follows from the two amounts of
+     * work alone: SAT if it finishes within its cap, whatever the sweep has
+     * found by then, else the sweep, which is waited for. A sweep over at most
+     * DVS_AIGSIM_MAX_INPUTS inputs always decides. */
+    int beside = work <= _env_u64("DV_SIM_RACE_WORK", 6000000000ull)
+              && dvs_aigsim_inputs(sim) <= DVS_AIGSIM_MAX_INPUTS;
     const char *winner = "sat-solver";
-    if (raced) {
-        arg.stop = 1;
-        dvs_thread_join(&th, NULL);
-        dvs_sat_set_terminate(S->sat, NULL, NULL);
-        if (arg.verdict != DVS_AIGSIM_UNDECIDED) {
+    if (!beside) {
+        rc = bb_sat_solve(S);
+    } else {
+        dvs_thread_t th;
+        bb_sweep_arg arg = { sim, 0, DVS_AIGSIM_UNDECIDED, S->seed };
+        const uint32_t user = _bb_max_conflicts();
+        const uint32_t cap = BB_SWEEP_MIN_CONFLICTS + (uint32_t)(work / BB_SWEEP_WORK_PER_CONFLICT);
+        int threaded = dvs_thread_create(&th, bb_sweep_worker, &arg) == 0;
+        dvs_sat_set_conflict_limit(S->sat, user && user < cap ? user : cap);
+        rc = bb_sat_solve(S);
+        dvs_sat_set_conflict_limit(S->sat, user);
+        const int answered = rc == DVS_BB_SAT || rc == DVS_BB_UNSAT;
+        if (answered) arg.stop = 1;
+        if (threaded) dvs_thread_join(&th, NULL);
+        else if (!answered) bb_sweep_worker(&arg);
+        if (answered && arg.verdict != DVS_AIGSIM_UNDECIDED) {
+            /* Both finished. They must agree; SAT's model is installed. */
             int sr = arg.verdict == DVS_AIGSIM_SAT ? DVS_BB_SAT : DVS_BB_UNSAT;
-            if (rc == DVS_BB_SAT || rc == DVS_BB_UNSAT) {
-                /* Both finished. They must agree; SAT's model is installed. */
-                if (sr != rc) {
-                    fprintf(stderr, "bb-sim: MISMATCH sweep %s, SAT %s\n",
-                            sr == DVS_BB_SAT ? "sat" : "unsat", rc == DVS_BB_SAT ? "sat" : "unsat");
-                    if (getenv("DV_SIM_CHECK")) abort();
-                    rc = DVS_BB_UNKNOWN;
-                }
-            } else {
-                winner = "sweep";
-                rc = _sim_result(S, sim, arg.verdict);
+            if (sr != rc) {
+                fprintf(stderr, "bb-sim: MISMATCH sweep %s, SAT %s\n",
+                        sr == DVS_BB_SAT ? "sat" : "unsat", rc == DVS_BB_SAT ? "sat" : "unsat");
+                if (getenv("DV_SIM_CHECK")) abort();
+                rc = DVS_BB_UNKNOWN;
             }
+        } else if (!answered) {
+            winner = "sweep";
+            rc = _sim_result(S, sim, arg.verdict);
         }
     }
     if (log)
         fprintf(stderr, "bb-sim: %s inputs=%u gates=%u work=%llu%s -> %s by %s in %.2f ms\n",
                 how, dvs_aigsim_inputs(sim), dvs_aigsim_gates(sim), (unsigned long long)work,
-                raced ? " raced" : "",
+                beside ? " beside sat" : "",
                 rc == DVS_BB_SAT ? "sat" : rc == DVS_BB_UNSAT ? "unsat" : "unknown",
                 winner, _ms_since(&t0));
     dvs_aigsim_free(sim);

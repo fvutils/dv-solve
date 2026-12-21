@@ -4,8 +4,8 @@
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include "dvs_analysis.h"
+#include "dvs_relate.h"
 #include "dvs_ctx.h"
 #include "dvs_kb.h"
 #include "dvs_problem.h"
@@ -47,12 +47,6 @@ static void bounds_hull(dvs_ctx_t *ctx, uint32_t var, dvs_bounds_t *out) {
     }
 }
 
-static double now_sec(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-}
-
 /* The analyses describe the hard constraints only. Inside a checkpoint and
  * after a reset (which undoes this): pin each soft's assumption variable to 0,
  * on the trail so the checkpoint's restore undoes it, and hide the softs from
@@ -87,13 +81,15 @@ static int bounds_shave_mode(dvs_ctx_t *ctx, uint32_t var,
         return DVS_ANALYSIS_OK;
     }
     ctx->prop_aborted  = 0;
-    ctx->prop_deadline = (opts && opts->time_limit_ms > 0)
-                         ? now_sec() + opts->time_limit_ms / 1000.0 : 0.0;
+    ctx->work_limit    = 0;
     int rc = DVS_ANALYSIS_OK;
     if (ctx->n_assumptions) {
         dvs_solver_reset(ctx);   /* in the scope: requeues every propagator */
         softs_off(ctx);
     }
+    /* After the reset, which zeroes part of the count. */
+    if (opts && opts->time_limit_ms > 0)
+        ctx->work_limit = dvs_ctx_work(ctx) + opts->time_limit_ms * DVS_WORK_PER_MS;
     PropResult pr = dvs_solver_propagate(ctx);
     if (pr == PROP_OK) {
         (void)dvs_search_seal_root(ctx);
@@ -105,7 +101,8 @@ static int bounds_shave_mode(dvs_ctx_t *ctx, uint32_t var,
         bounds_hull(ctx, var, out);
     }
     ctx->prop_aborted  = 0;
-    ctx->prop_deadline = 0.0;
+    ctx->work_limit    = 0;
+    ctx->work_hit      = 0;
     dvs_solver_restore(ctx, (uint32_t)cp);
     return rc;
 }
@@ -630,6 +627,7 @@ int dvs_analysis_groups(dvs_ctx_t *ctx, uint32_t *group_of, uint32_t n,
         uint32_t ref = ctx->prop_refs[k];
         if (ref == EXPR_NULL || ref == ctx->diffcycle_ref) continue;
         const Propagator *p = (const Propagator *)dvs_spool_ptr(&ctx->pool, ref);
+        if (prop_is_relate(p)) continue;
         uint32_t w;
         const uint32_t *ids = prop_watched_vars(p, &w);
         uint32_t first = UINT32_MAX;

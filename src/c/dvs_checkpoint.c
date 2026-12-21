@@ -1,4 +1,5 @@
 #include <string.h>
+#include "dvs_relate.h"
 #include "dvs_ctx.h"
 #include "dvs_search.h"
 #include "dvs_oracle_hooks.h"
@@ -74,6 +75,8 @@ static int _solver_checkpoint(dvs_ctx_t *ctx) {
     m->assumption_active0     = ctx->n_assumptions ? ctx->assumption_active[0] : 0;
     m->assumption_active_saved = EXPR_NULL;
     m->n_assumptions          = ctx->n_assumptions;
+    m->n_rels_at_cp           = ctx->n_rels;
+    m->relprop_at_cp          = ctx->relprop_ref;
     if (DVS_SOFT_WORDS(ctx->n_assumptions) > 1) {
         /* A solve in the scope changes the active set in place: copy it,
          * after pool_mark, so the restore frees the copy. */
@@ -235,6 +238,8 @@ static void _solver_restore(dvs_ctx_t *ctx, uint32_t cp) {
 
     CheckpointMark *m = &ctx->checkpoints[cp];
     uint32_t n_vars_was = ctx->n_vars;
+    dvs_relate_truncate(ctx, m->n_rels_at_cp, m->n_vars_at_cp);
+    ctx->relprop_ref = m->relprop_at_cp;
 
     /* Bounds the scope established after this checkpoint go with it. */
     {

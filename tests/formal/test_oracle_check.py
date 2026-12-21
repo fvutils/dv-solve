@@ -223,18 +223,17 @@ def test_honoured_parity_assert_is_checked(tmp_path):
 
 
 @needs_z3
-@pytest.mark.xfail(strict=True, reason=(
-    "dv-solve bug found by the oracle: in verilator mode check-sat-assuming "
-    "re-emits the previous model even when a blocking clause asserted since "
-    "excludes it (Verilator 5.053 bsat), so UniGen2 gets duplicate witnesses"))
-def test_verilator_diversity_after_blocking_clause(tmp_path):
+@pytest.mark.parametrize("space, res", [("(bvult x #x40)", "sat"), ("(= x #x07)", "unsat")])
+def test_verilator_diversity_after_blocking_clause(tmp_path, space, res):
+    """UniGen2's bsat(): the blocked model must not come back, and the oracle
+    judges the answer under the assumption, as dv-solve solved it."""
     e = dict(os.environ)
     e.update({"DV_ORACLE": "z3", "DV_ORACLE_BIN": Z3, "DV_ORACLE_OUT": str(tmp_path / "run"),
               "DV_LOG": str(tmp_path / "dv.log")})
     p = subprocess.Popen([str(EXE), "--interactive", "--mode=verilator"], env=e, text=True,
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     p.stdin.write("(set-logic QF_BV)\n(declare-fun x () (_ BitVec 8))\n"
-                  "(assert (bvult x #x40))\n(check-sat)\n(get-value (x))\n")
+                  f"(assert {space})\n(check-sat)\n(get-value (x))\n")
     p.stdin.flush()
     assert p.stdout.readline().strip() == "sat"
     val = p.stdout.readline().strip().split()[-1].rstrip(")")
@@ -244,7 +243,24 @@ def test_verilator_diversity_after_blocking_clause(tmp_path):
     p.stdin.close()
     p.wait(timeout=60)
     recs = _records(tmp_path / "run")
-    assert recs[1]["res"] == "ok"
+    assert recs[1]["res"] == "ok" and recs[1]["dvs"]["verdict"] == res
+
+
+@needs_z3
+def test_verilator_unsat_under_an_assumption_is_no_alarm(tmp_path):
+    """unsat only because of the assumption: sat without it, so an oracle that
+    left the assumption out would call the answer wrong."""
+    e = dict(os.environ)
+    e.update({"DV_ORACLE": "z3", "DV_ORACLE_BIN": Z3, "DV_ORACLE_OUT": str(tmp_path / "run"),
+              "DV_LOG": str(tmp_path / "dv.log")})
+    r = subprocess.run([str(EXE), "--interactive", "--mode=verilator"], env=e, text=True,
+                       capture_output=True, timeout=60, input=(
+                           "(set-logic QF_BV)\n(declare-fun x () (_ BitVec 8))\n"
+                           "(assert (bvult x #x02))\n(check-sat)\n"
+                           "(assert (not (and true (= x #x00))))\n(declare-fun d0 () Bool)\n"
+                           "(assert (= d0 (not (= x #x01))))\n(check-sat-assuming (d0))\n"))
+    assert r.stdout.split() == ["sat", "unsat"]
+    assert _records(tmp_path / "run")[1]["res"] == "ok"
 
 
 def test_report_tool(tmp_path):

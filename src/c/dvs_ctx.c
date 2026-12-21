@@ -1,5 +1,6 @@
 #include <stdlib.h>
 #include <string.h>
+#include "dvs_relate.h"
 #include "dvs_ctx.h"
 #include "dvs_engine.h"
 #include "dvs_oracle_hooks.h"
@@ -143,6 +144,7 @@ static dvs_ctx_t *_ctx_init(dvs_ctx_t *ctx, void *pool_buf, size_t pool_size,
     ctx->max_depth       = 0;
     ctx->n_props         = 0;
     ctx->diffcycle_ref   = EXPR_NULL;
+    ctx->relprop_ref     = EXPR_NULL;
     ctx->watcher_heads   = NULL;
     ctx->n_checkpoints   = 0;
     ctx->prop_refs       = NULL;
@@ -236,7 +238,7 @@ static dvs_ctx_t *_ctx_init(dvs_ctx_t *ctx, void *pool_buf, size_t pool_size,
     ctx->var_alias       = NULL;
     ctx->current_prop_ref  = EXPR_NULL;
     ctx->prop_aborted      = 0;
-    ctx->prop_deadline     = 0.0;
+    ctx->steps             = 0;
     ctx->prop_ticks        = 0;
     ctx->conflict_prop_ref = EXPR_NULL;
     ctx->conflict_clause_idx = EXPR_NULL;
@@ -573,6 +575,7 @@ void dvs_solver_destroy(dvs_ctx_t *ctx) {
     ctx->scope_log_var = NULL; ctx->scope_log_bound = NULL;
     ctx->scope_log_depth = NULL; ctx->scope_log_is_lb = NULL;
     ctx->n_scope_log = ctx->scope_log_cap = 0;
+    dvs_relate_free(ctx);
     _tbl_free(ctx, ctx->var_block, (size_t)ctx->n_vars_capacity * VAR_ROW);
     _free_levels(ctx);
     if (ctx->pool.alloc)

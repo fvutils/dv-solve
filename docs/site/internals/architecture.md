@@ -106,8 +106,10 @@ clause that stops the search repeating the same mistake. Once it has
 learned, it prefers variables involved in recent conflicts. It restarts
 periodically and discards learned clauses of little value.
 
-**Limits.** A search gives up after 10 seconds by default
-(`time_limit_ms` changes this), or when it would need more than 256 nested
+**Limits.** A search gives up after a fixed amount of work, about 10 seconds
+on the reference machine (`time_limit_ms` changes this). The amount is counted
+in propagator firings and conflicts, never read from a clock, so a seed gives
+the same answer on any machine. It also gives up when it would need more than 256 nested
 decisions; either way the result is `SOLVE_TIMEOUT` (`unknown`), never a
 guess.
 

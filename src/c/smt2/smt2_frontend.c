@@ -4400,6 +4400,20 @@ static int _is_vlt_hash(Smt2Frontend *fe, const Sexpr *e) {
     return 1;
 }
 
+/* Verilator's bit pin, `(= a<N> (= <bit> #b0|#b1))`: it only names a literal
+ * for the check-sat-assuming that follows, so every model so far stays one. */
+static int _is_vlt_pin(Smt2Frontend *fe, const Sexpr *e) {
+    if (e->kind != SEXPR_LIST || e->list.count != 3 || !sexpr_is_symbol(e->list.items[0], "="))
+        return 0;
+    const Sexpr *p = e->list.items[1], *t = e->list.items[2];
+    if (p->kind != SEXPR_SYMBOL || p->sym.len < 2 || p->sym.str[0] != 'a') return 0;
+    for (uint32_t i = 1; i < p->sym.len; i++)
+        if (p->sym.str[i] < '0' || p->sym.str[i] > '9') return 0;
+    return t->kind == SEXPR_LIST && t->list.count == 3 && sexpr_is_symbol(t->list.items[0], "=")
+        && _is_vlt_hash_bit(fe, t->list.items[1])
+        && t->list.items[2]->kind == SEXPR_BITVEC && t->list.items[2]->bv.width == 1;
+}
+
 /* Verilator (5.052+) UniGen2 enumeration shapes:
  *   blocking clause  (not (and [true] (= <term> <bv-literal>) ...))
  *   hash constraint  (= #b... (bvxor ...))  |  (= #b... (concat (bvxor ...) ...))
@@ -4571,6 +4585,7 @@ static int _cmd_assert(Smt2Frontend *fe, const Sexpr *cmd) {
         return 0;
     }
     fe->vlt_hash_pending = 0;      /* any other assert: solve for real */
+    if (fe->verilator_mode && !_is_vlt_pin(fe, cmd->list.items[1])) fe->vlt_changed = 1;
     _record_checked(fe, cmd->list.items[1]);
     if (fe->verilator_mode && !fe->vlt_enum && _is_vlt_enum(fe, cmd->list.items[1])) fe->vlt_enum = 1;
     _record_named(fe, cmd->list.items[1]);
@@ -4686,6 +4701,7 @@ static int _ensure_compiled(Smt2Frontend *fe) {
              * after `(assert (xor true ...))`, `(assert false)` answered sat
              * (B58). */
             fe->compiled = 1;
+            fe->ctx_depth = fe->push_depth;
             fe->ctx_uncompiled = (uint32_t)rc;
             fe->builder_retained = 0;   /* fe->problem can't be rebuilt in place (B14) */
             fe->has_aux = 0;
@@ -4735,7 +4751,7 @@ static void _retention_end(Smt2Frontend *fe) {
 static void _start_cdcl_retention(Smt2Frontend *fe) {
     free(fe->vproblem);
     fe->vproblem = NULL;
-    if (dvs_builder_virtual_used(fe->builder) <= _retain_max()) {
+    if (fe->ctx_depth > 0 || dvs_builder_virtual_used(fe->builder) <= _retain_max()) {
         fe->cdcl_retained = 1;
         fe->aux_mark = dvs_builder_mark(fe->builder);
         fe->retain_mark = fe->aux_mark;
@@ -4756,7 +4772,7 @@ static void _start_cdcl_retention(Smt2Frontend *fe) {
  * answered without them (B119). */
 static void _aux_handed_off(Smt2Frontend *fe, int failed) {
     if (fe->cdcl_retained &&
-        (failed || dvs_builder_virtual_used(fe->builder) <= _retain_max())) {
+        (failed || fe->ctx_depth > 0 || dvs_builder_virtual_used(fe->builder) <= _retain_max())) {
         fe->aux_mark = dvs_builder_mark(fe->builder);
     } else {
         _retention_end(fe);
@@ -4771,8 +4787,29 @@ static void _aux_handed_off(Smt2Frontend *fe, int failed) {
     fe->has_aux = 0;
 }
 
+/* The propagation of one incremental add, in work units: a settling one fires
+ * each propagator a few times. */
+#define SMT2_ADD_WORK      100000ull
+#define SMT2_ADD_PER_PROP  64ull
+static void _add_budget(Smt2Frontend *fe, int on) {
+    on = on && !getenv("DV_NO_BITBLAST") && !getenv("DV_ENGINE");
+    fe->ctx->work_limit = on ? dvs_ctx_work(fe->ctx) + SMT2_ADD_WORK
+                               + SMT2_ADD_PER_PROP * fe->ctx->n_props : 0;
+    fe->ctx->work_hit   = 0;
+}
+static int _flush_aux_add(Smt2Frontend *fe);
 static int _flush_aux(Smt2Frontend *fe) {
     if (!fe->compiled || !fe->has_aux) return 0;
+    /* Adding propagates, outside any solve's budget: `x == y` added to
+     * `y < x` climbed one value at a time up to the trail cap, 2-3 s. Give it
+     * a budget too. A propagation it stops is left to the solve. */
+    _add_budget(fe, 1);
+    int rc = _flush_aux_add(fe);
+    _add_budget(fe, 0);
+    return rc;
+}
+
+static int _flush_aux_add(Smt2Frontend *fe) {
     size_t aux_sz = 0;
     dvs_problem_t *aux = NULL;
     int rc;
@@ -5831,7 +5868,7 @@ static int _session_ok(Smt2Frontend *fe) {
     dvs_builder_t *b = fe->builder;
     /* The builder must hold every assertion in scope: after a CDCL compile
      * that is retention (the parts handed to CDCL stay in it too). */
-    if (fe->verilator_mode || !b || !_builder_is_full(fe)) return 0;
+    if (!b || !_builder_is_full(fe)) return 0;
     if (b->n_sources || b->n_alldiffs || b->n_softs || b->n_dists) return 0;
     const char *env = getenv("DV_BB_SESSION");
     if (env && *env == '0') return 0;
@@ -5948,7 +5985,7 @@ static int _session_answer(Smt2Frontend *fe, uint32_t added) {
 /* check-sat on the session. Returns 1 when it answered, 0 to leave the query
  * to the regular path. */
 static int _check_sat_session(Smt2Frontend *fe) {
-    if (!_session_ok(fe)) return 0;
+    if (fe->verilator_mode || !_session_ok(fe)) return 0;
     if (!fe->bb_sess && fe->push_depth == 0 && fe->bb_checks == 0) return 0;
     uint32_t before = fe->bb_sess ? fe->bb_sess_ncons : 0;
     if (_session_sync(fe) != 0) return 0;
@@ -6078,6 +6115,7 @@ static int _engine_is_bitblast(Smt2Frontend *fe) {
     if (fe->needs_bitblast && (fe->nb_hard || _wide_cdcl_off() || _wide_split_too_big(fe)))
         return 1;
     if (fe->shape_bb) return 1;   /* this check-sat's shape belongs to bitblast */
+    if (fe->wide_bb) return 1;    /* CDCL gave up on this wide problem before */
     if (fe->qfbv_bb) return 1;    /* one-shot QF_BV routed by its operator mix */
     const char *e = getenv("DV_ENGINE");
     if (e) {
@@ -6262,7 +6300,7 @@ static void _shape_record(Smt2Frontend *fe, uint64_t ns) {
 
 /* CDCL budgets in work units (dvs_ctx_work: a firing, or 1/1300 of a
  * conflict; ~19 ns each on the reference machine). */
-#define SMT2_WORK_PER_MS        52600ull     /* 1 ms on the reference machine */
+#define SMT2_WORK_PER_MS        DVS_WORK_PER_MS
 #define SMT2_PROBE_WORK         2000000ull   /* Verilator CDCL probe: ~50 ms  */
 #define SMT2_QFBV_CDCL_WORK     1050000ull   /* one-shot QF_BV: ~20 ms        */
 #define SMT2_WIDE_CDCL_WORK     105200ull    /* width-only wide: ~2 ms (C3)   */
@@ -6273,6 +6311,40 @@ static void _shape_record(Smt2Frontend *fe, uint64_t ns) {
 static uint64_t _wide_cdcl_work(const Smt2Frontend *fe) {
     uint64_t w = SMT2_WIDE_CDCL_PER_VAR * (uint64_t)fe->ctx->n_vars;
     return w > SMT2_WIDE_CDCL_WORK ? w : SMT2_WIDE_CDCL_WORK;
+}
+/* The work budget for a CDCL solve the bit-blaster can take over; 0 = none
+ * (CDCL's own limits, 5-10 s). Every such solve needs one: CDCL's bounds
+ * cannot relate two variables, so `y != z` with `y == z` added after the
+ * compile (too late to alias them) is refuted one value at a time, while the
+ * bit-blaster takes ~2 ms.
+ *
+ * Verilator mode gives CDCL the probe's budget at least, since CDCL samples
+ * better. That holds for a constraint set already found to suit CDCL too
+ * (cdcl_route == 1): the verdict is keyed on the compiled problem, and later
+ * asserts (inline constraints, blocking clauses) can make it a hard one.
+ *
+ * Otherwise a one-shot QF_BV problem CDCL cannot finish quickly goes to the
+ * bit-blaster (plan piece 3.2); CDCL answers every such problem it can within
+ * the budget (tier1, fwhdl-core). DV_QFBV_CDCL_WORK sets that budget in work
+ * units (dvs_ctx_work), 0 for none; DV_QFBV_CDCL_MS, its former form, is
+ * converted. The budget is work, not time, so the route does not depend on
+ * the machine's load. */
+static uint64_t _cdcl_work_budget(const Smt2Frontend *fe) {
+    if (getenv("DV_ENGINE") || getenv("DV_NO_BITBLAST") || getenv("DV_CDCL_TIME_LIMIT"))
+        return 0;
+    if (fe->n_aux_problems != 0 && (!fe->cdcl_retained || fe->has_aux))
+        return 0;                    /* the bit-blaster could not see it all */
+    uint64_t w = fe->needs_bitblast ? _wide_cdcl_work(fe) : 0;
+    if (fe->verilator_mode) {
+        /* A firing on a > 64-bit variable costs about 20 times a narrow one. */
+        uint64_t floor = fe->needs_bitblast ? SMT2_PROBE_WORK / 4u : SMT2_PROBE_WORK;
+        return w > floor ? w : floor;
+    }
+    const char *ev = getenv("DV_QFBV_CDCL_WORK");
+    const char *ms = getenv("DV_QFBV_CDCL_MS");
+    return ev && *ev ? strtoull(ev, NULL, 10)
+         : ms && *ms ? strtoull(ms, NULL, 10) * SMT2_WORK_PER_MS
+         : w ? w : SMT2_QFBV_CDCL_WORK;
 }
 static uint64_t _check_sat_cost_ns(const Smt2Frontend *fe, const Smt2BbWork *b0,
                                    const Smt2BbWork *b1) {
@@ -6304,6 +6376,7 @@ static int _cmd_check_sat(Smt2Frontend *fe, const Sexpr *cmd) {
     if (!fe->verilator_mode) return _cmd_check_sat_body(fe, cmd);
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
+    fe->vlt_changed = 0;
     fe->vlt_route = "other";
     fe->cdcl_ticks = 0;
     fe->cdcl_confl = 0;
@@ -6437,6 +6510,15 @@ static int _cmd_check_sat_body(Smt2Frontend *fe, const Sexpr *cmd) {
      * loop re-solves an identical instance thousands of times, so an instance
      * CDCL cannot handle must cost one bounded probe, not a probe per call. */
     int cdcl_probing = 0;
+    /* The same for a wide problem, which has no probe: once CDCL has given up
+     * on this very one, do not pay its budget at every randomize(). */
+    uint64_t wide_fp = 0;
+    fe->wide_bb = 0;
+    if (fe->verilator_mode && fe->needs_bitblast && !fe->nb_hard
+            && _ensure_problem(fe) == 0 && fe->problem) {
+        wide_fp = _problem_fingerprint(fe->problem);
+        fe->wide_bb = fe->wide_declined_fp == wide_fp;
+    }
     int shape_slow = fe->verilator_mode && !getenv("DV_ENGINE") && _shape_wants_bitblast(fe);
     if (fe->verilator_mode && fe->verilator_cdcl && !fe->needs_bitblast && !fe->vlt_enum
             && !shape_slow
@@ -6599,9 +6681,12 @@ static int _cmd_check_sat_body(Smt2Frontend *fe, const Sexpr *cmd) {
     if (frc < 0) {
         /* The context missed part of the assertion set; it was handed off all
          * the same, so a later check-sat would solve without it. Bit-blast
-         * from here on (B87). */
+         * from here on (B87), this check included: a wide problem that used
+         * to bit-blast from the start answered `unknown` here once. */
+        int retry = !fe->nb_hard && !getenv("DV_NO_BITBLAST");
         fe->needs_bitblast = 1; fe->nb_hard = 1;
         if (!fe->nb_why) fe->nb_why = "flush-failed";
+        if (retry && _engine_is_bitblast(fe)) return _cmd_check_sat_body(fe, cmd);
         SMT2_EMIT_UNKNOWN(fe, "incomplete: an assertion could not be added to the CDCL context; later checks bit-blast");
         fflush(fe->out);
         return -1;
@@ -6688,34 +6773,13 @@ static int _cmd_check_sat_body(Smt2Frontend *fe, const Sexpr *cmd) {
      * constrained-random stimulus". */
     if (route_cdcl) opts.fair_pick = 1;
 
-    /* Bound the CDCL-viability probe. Without this the first randomize() of a
-     * constraint set CDCL cannot handle would stall for the full 10 s default
-     * before escalating. Paid once per constraint set, then the sticky route
-     * sends later calls straight to bitblast. The bound is work, not time
-     * (SMT2_PROBE_WORK), so whether a constraint set is declined does not
-     * depend on the machine's load. */
-    uint64_t work_budget = cdcl_probing ? SMT2_PROBE_WORK : 0;
-
-    /* One-shot QF_BV (plan piece 3.2): a randomization-shaped problem CDCL
-     * cannot finish quickly goes to bitblast, which is decision-complete, after
-     * a short budget rather than CDCL's 10 s default. CDCL answers every such
-     * problem it can within it (tier1, fwhdl-core). Only where the escalation
-     * below can take the whole problem; otherwise CDCL keeps its full budget.
-     * DV_QFBV_CDCL_WORK sets the budget in work units (dvs_ctx_work), 0 the
-     * old behaviour; DV_QFBV_CDCL_MS, its former form, is converted. */
-    if (!fe->verilator_mode && !route_cdcl && !getenv("DV_ENGINE") && !getenv("DV_NO_BITBLAST")
-            && !getenv("DV_CDCL_TIME_LIMIT")
-            && (fe->n_aux_problems == 0 || (fe->cdcl_retained && !fe->has_aux))) {
-        const char *ev = getenv("DV_QFBV_CDCL_WORK");
-        const char *ms = getenv("DV_QFBV_CDCL_MS");
-        work_budget = ev && *ev ? strtoull(ev, NULL, 10)
-                    : ms && *ms ? strtoull(ms, NULL, 10) * SMT2_WORK_PER_MS
-                    : fe->needs_bitblast ? _wide_cdcl_work(fe)
-                    :             SMT2_QFBV_CDCL_WORK;
-        if (getenv("DV_LOG"))
-            fprintf(fe->err, "cdcl-budget: work=%llu vars=%u props=%u\n",
-                    (unsigned long long)work_budget, fe->ctx->n_vars, fe->ctx->n_props);
-    }
+    /* A probe is bounded even where nothing can take over, so that it is paid
+     * once per constraint set and the sticky route decides from then on. */
+    uint64_t work_budget = _cdcl_work_budget(fe);
+    if (cdcl_probing && !work_budget) work_budget = SMT2_PROBE_WORK;
+    if (work_budget && !fe->verilator_mode && getenv("DV_LOG"))
+        fprintf(fe->err, "cdcl-budget: work=%llu vars=%u props=%u\n",
+                (unsigned long long)work_budget, fe->ctx->n_vars, fe->ctx->n_props);
 
     uint64_t fires0 = fe->ctx->prop_fires, confl0 = fe->ctx->conflict_count;
     fe->ctx->work_budget = work_budget;
@@ -6768,8 +6832,15 @@ static int _cmd_check_sat_body(Smt2Frontend *fe, const Sexpr *cmd) {
         const char *mode_env = getenv("DV_VALIDATE_MODEL");
         int mode = mode_env ? atoi(mode_env) : 2;
         if (mode > 0) {
+            fe->ctx->validate_skipped = 0;
             int viol = _validate_all(fe);
             fe->last_validate_viol = viol;
+            /* The compile left constraints out, and some could not be checked
+             * (wider than 64 bits, arrays): the model may break one of those.
+             * Without this --mode=verilator, which has no model check behind
+             * it, answered `sat` with a wide constraint simply missing. */
+            if (viol == 0 && mode >= 2 && fe->ctx_uncompiled && fe->ctx->validate_skipped)
+                fe->last_result = DVS_SOLVE_TIMEOUT;
             if (viol > 0) {
                 fprintf(fe->err,
                     "model-validation: %d top-level constraint(s) violated%s\n",
@@ -6809,6 +6880,9 @@ static int _cmd_check_sat_body(Smt2Frontend *fe, const Sexpr *cmd) {
         fe->cdcl_route = (fe->last_result == DVS_SOLVE_OK
                           || fe->last_result == DVS_SOLVE_UNSAT) ? 1 : 2;
     }
+
+    if (fe->last_result == DVS_SOLVE_TIMEOUT && wide_fp && fe->n_aux_problems == 0)
+        fe->wide_declined_fp = wide_fp;
 
     if (fe->last_result == DVS_SOLVE_TIMEOUT
         && !getenv("DV_NO_BITBLAST")) {   /* audit mode: keep pure-CDCL unknown */
@@ -7769,6 +7843,7 @@ static int _cmd_pop(Smt2Frontend *fe, const Sexpr *cmd) {
      * cannot retract them. (The builder rewinds below, so a later finalize
      * could even put a different constraint at the same offset.) */
     fe->bb_inc = 0;
+    fe->vlt_changed = 1;           /* an `unsat` may go with the scope */
     _end_assumptions(fe);
     /* push always compiles and flushes, so anything still pending in the
      * builder was asserted inside the scope being popped: drop it, or it would
@@ -7800,6 +7875,18 @@ static int _cmd_pop(Smt2Frontend *fe, const Sexpr *cmd) {
             else     _free_bb(fe);       /* constraints past a mark with no scope */
         }
         fe->bb_model_valid = 0;
+    }
+    if (fe->compiled && n <= fe->push_depth && fe->push_depth - n < fe->ctx_depth) {
+        /* Compiled inside a scope being popped, with no checkpoint to go back
+         * to: it would keep the popped assertions -- a wrong `unsat`. Back to
+         * no context; the builder still holds every assertion (ctx_depth). */
+        dvs_solver_free(fe->ctx); fe->ctx = NULL;
+        fe->compiled = 0;
+        fe->cdcl_retained = 0;
+        fe->builder_retained = 1;
+        fe->has_aux = 0;
+        free(fe->vproblem); fe->vproblem = NULL;
+        free(fe->vbase);    fe->vbase = NULL;
     }
     if (fe->compiled) {
         if (fe->cdcl_retained && n <= fe->push_depth &&
@@ -7934,16 +8021,17 @@ static int _cmd_pop(Smt2Frontend *fe, const Sexpr *cmd) {
     return 0;
 }
 
-/* Wall-clock budget for minimising one unsat core. A core cut short is still
+/* Budget for minimising one unsat core, in estimated ns (_check_sat_cost_ns:
+ * from work counts, not the clock). A core cut short is still
  * a valid core, only a larger one. */
-#define SMT2_CORE_BUDGET_MS 10000
+#define SMT2_CORE_BUDGET_NS 10000000000ull
 
 /* Replay the recorded commands up to the last check-sat in a scratch frontend,
  * leaving out the named assertions marked in `drop`, and solve. Returns 1 only
  * for a definite `unsat`; sat, unknown and any error return 0, which keeps the
  * assertion in the core. */
 static int _core_replay_unsat(const Smt2Frontend *fe, const uint8_t *drop,
-                              FILE *sink) {
+                              FILE *sink, uint64_t *spent_ns) {
     Smt2Frontend *sub = (Smt2Frontend *)malloc(sizeof(*sub));
     if (!sub) return 0;
     smt2_frontend_init(sub, sink, sink);
@@ -7956,15 +8044,12 @@ static int _core_replay_unsat(const Smt2Frontend *fe, const uint8_t *drop,
     if (ok) _cmd_check_sat(sub, NULL);
     int unsat = ok && !sub->incomplete && sub->has_result
              && sub->last_result == DVS_SOLVE_UNSAT;
+    Smt2BbWork b0, b1 = _bb_work_now(sub);
+    memset(&b0, 0, sizeof b0);
+    *spent_ns += _check_sat_cost_ns(sub, &b0, &b1);
     smt2_frontend_destroy(sub);
     free(sub);
     return unsat;
-}
-
-static uint64_t _core_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
 /* Mark in `drop` the named assertions the contradiction does not need
@@ -7986,15 +8071,15 @@ static void _core_minimise(const Smt2Frontend *fe, uint8_t *drop) {
         }
     }
     if (n_recorded == 0) goto done;
-    uint64_t t0 = _core_now_ms();
+    uint64_t spent = 0;
     /* The replay must reproduce the unsat before it can be trusted to shrink
      * it (a command recorded before :produce-unsat-cores was set is missing). */
-    if (!_core_replay_unsat(fe, drop, sink)) goto done;
+    if (!_core_replay_unsat(fe, drop, sink, &spent)) goto done;
     for (uint32_t k = 0; k < fe->n_named; k++) {
         if (!recorded[k]) continue;
-        if (_core_now_ms() - t0 > SMT2_CORE_BUDGET_MS) break;
+        if (spent > SMT2_CORE_BUDGET_NS) break;
         drop[k] = 1;
-        if (!_core_replay_unsat(fe, drop, sink)) drop[k] = 0;
+        if (!_core_replay_unsat(fe, drop, sink, &spent)) drop[k] = 0;
     }
 done:
     if (sink) fclose(sink);
@@ -8004,7 +8089,7 @@ done:
 /* (get-unsat-core): after `unsat`, report :named assertions that are
  * unsatisfiable together with the unnamed ones. With :produce-unsat-cores set
  * the set is minimised: dropping any one reported name leaves a satisfiable
- * set (unless the time budget ran out). Otherwise every name in scope is
+ * set (unless the work budget ran out). Otherwise every name in scope is
  * reported -- the whole assertion set is unsatisfiable, so that is a valid, if
  * not minimal, core. There is ALWAYS a reply on stdout: drivers (Verilator's
  * randomize() on an unsat constraint set) block reading one, and a missing
@@ -8098,8 +8183,11 @@ static int _cmd_check_sat_assuming(Smt2Frontend *fe, const Sexpr *cmd) {
      * _cmd_check_sat reuses the sound, auto-routed engine (bitblast for QF_ABV),
      * whose freshly-seeded model is what the following (get-value) reads back.
      * NOTE: only enabled by --mode=verilator; the default path below preserves
-     * standard check-sat-assuming semantics for the yosys/sby BMC flow. */
-    if (fe->verilator_mode) {
+     * standard check-sat-assuming semantics for the yosys/sby BMC flow.
+     * And only while the last answer stands: UniGen2 (Verilator 5.052+) blocks
+     * the last solution before it asks for another one, and got the blocked
+     * one back, 16 times over. That goes to the default path. */
+    if (fe->verilator_mode && !fe->vlt_changed) {
         fe->n_last_assump = 0;
         fe->last_assump_unsat = 0;      /* so a stray get-unsat-assumptions -> () */
         /* Verilator always issues (check-sat) immediately before its diversity
@@ -8125,6 +8213,8 @@ static int _cmd_check_sat_assuming(Smt2Frontend *fe, const Sexpr *cmd) {
      * this answer's (B36). (The Verilator branch above deliberately re-uses the
      * previous check-sat's model, so it must NOT clear this.) */
     fe->bb_model_valid = 0;
+    fe->vlt_changed = 1;           /* this answer holds only under these assumptions */
+    fe->assumed = 1;
 
     /* A problem that bit-blasts: the assumptions go in a scope of the
      * bit-blast session (plan piece 6.1), so successive properties share
@@ -8147,6 +8237,13 @@ static int _cmd_check_sat_assuming(Smt2Frontend *fe, const Sexpr *cmd) {
         fe->has_result = 1;
         return 0;
     }
+    if (crc < 0 && !fe->nb_hard && !getenv("DV_NO_BITBLAST")) {
+        /* CDCL could not build a context; the bit-blaster still can, as in
+         * _cmd_check_sat_body. */
+        fe->needs_bitblast = 1; fe->nb_hard = 1;
+        if (!fe->nb_why) fe->nb_why = "compile-failed";
+        if (_engine_is_bitblast(fe)) return _cmd_check_sat_assuming(fe, cmd);
+    }
     if (crc < 0) {
         SMT2_EMIT_UNKNOWN(fe, "incomplete: the CDCL compile could not build a context");
         fflush(fe->out);
@@ -8157,8 +8254,10 @@ static int _cmd_check_sat_assuming(Smt2Frontend *fe, const Sexpr *cmd) {
     fe->has_result = 0;
     int frc = _flush_aux(fe);
     if (frc < 0 && frc != -2) {
+        int retry = !fe->nb_hard && !getenv("DV_NO_BITBLAST");   /* as in _cmd_check_sat_body */
         fe->needs_bitblast = 1; fe->nb_hard = 1;            /* the context missed some (B87) */
         if (!fe->nb_why) fe->nb_why = "flush-failed";
+        if (retry && _engine_is_bitblast(fe)) return _cmd_check_sat_assuming(fe, cmd);
         SMT2_EMIT_UNKNOWN(fe, "incomplete: an assertion could not be added to the CDCL context; later checks bit-blast");
         fflush(fe->out);
         return -1;
@@ -8216,7 +8315,9 @@ static int _cmd_check_sat_assuming(Smt2Frontend *fe, const Sexpr *cmd) {
             fe->last_assump_names[k][cpy] = '\0';
             fe->last_assump_positive[k] = (uint8_t)positive;
         }
+        _add_budget(fe, 1);      /* a pin propagates, as an add does */
         int rc = dvs_solver_pin_var(fe->ctx, v->var_id, positive ? 1 : 0);
+        _add_budget(fe, 0);
         if (rc != 0) { forced_unsat = 1; break; }
     }
 
@@ -8227,6 +8328,9 @@ static int _cmd_check_sat_assuming(Smt2Frontend *fe, const Sexpr *cmd) {
         dvs_solve_opts_t opts;
         memset(&opts, 0, sizeof(opts));
         opts.seed = fe->seed;
+        uint64_t budget = _cdcl_work_budget(fe);
+    solve:
+        fe->ctx->work_budget = budget;
         fe->last_result = dvs_solver_solve(fe->ctx, &opts);
         /* The validation net check-sat has: a constraint the compile could
          * not take is missing from the context, so its `sat` must be checked
@@ -8250,6 +8354,21 @@ static int _cmd_check_sat_assuming(Smt2Frontend *fe, const Sexpr *cmd) {
             if (cp < 0) {
                 fprintf(fe->err, "error: check-sat-assuming: no checkpoint slot\n");
                 return -1;
+            }
+            if (budget) {
+                /* The session could not take it: solve again without the
+                 * budget. The literals were valid and consistent above. */
+                for (uint32_t i = 0; i < lits->list.count; i++) {
+                    const Sexpr *lit = lits->list.items[i];
+                    int positive = lit->kind == SEXPR_SYMBOL;
+                    const Sexpr *sym = positive ? lit : lit->list.items[1];
+                    _add_budget(fe, 1);
+                    dvs_solver_pin_var(fe->ctx,
+                        _find_var(fe, sym->sym.str, sym->sym.len)->var_id, positive);
+                    _add_budget(fe, 0);
+                }
+                budget = 0;
+                goto solve;
             }
         }
         switch (fe->last_result) {
@@ -8434,6 +8553,7 @@ static void smt2_frontend_soft_reset(Smt2Frontend *fe) {
     int      verilator_cdcl = fe->verilator_cdcl;
     int      vlt_hash_ignore = fe->vlt_hash_ignore;
     uint64_t cdcl_probe_fp = fe->cdcl_probe_fp;
+    uint64_t wide_declined_fp = fe->wide_declined_fp;
     uint8_t  cdcl_route = fe->cdcl_route;
     void    *shape_tab = fe->shape_tab;
     uint32_t n_input_errors = fe->n_input_errors;   /* drives the exit status */
@@ -8512,6 +8632,7 @@ static void smt2_frontend_soft_reset(Smt2Frontend *fe) {
     fe->verilator_cdcl = verilator_cdcl;
     fe->vlt_hash_ignore = vlt_hash_ignore;
     fe->cdcl_probe_fp = cdcl_probe_fp;
+    fe->wide_declined_fp = wide_declined_fp;
     fe->cdcl_route = cdcl_route;
     fe->shape_tab = shape_tab;
     fe->n_input_errors = n_input_errors;
@@ -8616,6 +8737,7 @@ static int _silent_command(const Sexpr *head);
 
 int smt2_frontend_dispatch(Smt2Frontend *fe, const Sexpr *cmd) {
     fe->model_reused = 0;
+    fe->assumed = 0;
     fe->cmd_dropped = 0;
     fe->last_validate_viol = -1;
     int record = fe->produce_unsat_cores && cmd && cmd->kind == SEXPR_LIST

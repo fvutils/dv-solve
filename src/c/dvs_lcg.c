@@ -3,6 +3,7 @@
 #include <string.h>
 #include "dvs_kb.h"
 #include "dvs_lcg.h"
+#include "dvs_relate.h"
 #include "dvs_ctx.h"
 #include "dvs_explain.h"
 #include "dvs_wide.h"
@@ -745,7 +746,7 @@ static int _explains_without_own_bound(const Propagator *p) {
         || p->explain == explain_bounds_eq || p->explain == explain_bounds_add
         || p->explain == explain_sum_eq    || p->explain == explain_implication
         || p->explain == explain_ite_value || p->explain == explain_reification
-        || p->explain == explain_wide_bounds;
+        || p->explain == explain_wide_bounds || prop_is_relate(p);
 }
 
 #ifdef DVS_STEP_CHECK
@@ -889,6 +890,7 @@ static int _analyze(LCGCtx *lcg, dvs_ctx_t *ctx, Literal *out_lits, uint32_t *ou
             cur_level, _pname(ctx, ctx->conflict_prop_ref));
     }
 
+    ctx->extra_work += ctx->n_vars / DVS_SCAN_PER_WORK;
     memset(lcg->seen, 0, 2u * ctx->n_vars * sizeof(uint8_t));
     memset(lcg->seen_lit, 0, 2u * ctx->n_vars * sizeof(Literal));
     memset(lcg->body_pos, 0, 2u * ctx->n_vars * sizeof(uint32_t));

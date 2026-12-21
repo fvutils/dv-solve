@@ -37,7 +37,7 @@ extern size_t g_smt2_translate_stack_bytes;
 /* ------------------------------------------------------------------ */
 
 #define SMT2_MAX_NAME       128
-#define SMT2_MAX_BV_BITS  65535   /* widest BitVec sort accepted (>64-bit is bitblast-routed) */
+#define SMT2_MAX_BV_BITS  65535   /* widest BitVec sort accepted (see DV_WIDE_CDCL for >64-bit routing) */
 #define SMT2_MAX_ARRAY_BV_BITS 192 /* widest Array index or element sort */
 #define SMT2_MAX_FUNS      8192   /* yosys-smtbmc emits one per BMC unroll step */
 #define SMT2_MAX_FUN_PARAMS   8
@@ -450,6 +450,9 @@ typedef struct {
      * Verilator's variety request is not honoured. Off by default; the
      * results pages measure both settings. */
     int                  vlt_hash_ignore;
+    int                  vlt_changed;       /* verilator mode: the assertions changed since the last
+                                             * check-sat by more than bit pins (_is_vlt_pin), so its
+                                             * answer and model no longer stand */
     int                  vlt_hash_pending;  /* a hash was skipped since the last check-sat */
     int                  vlt_enum;          /* session holds UniGen2 enumeration asserts: bitblast */
     const char          *vlt_route;         /* DV_LOG: route of the current check-sat */
@@ -462,6 +465,8 @@ typedef struct {
      * by the internal model validation of this check-sat, or -1 if it did not
      * run. */
     uint8_t              model_reused;
+    uint8_t              assumed;      /* this check-sat-assuming was solved under its assumptions
+                                        * (verilator mode may skip them) */
     uint8_t              cmd_dropped;
     int                  last_validate_viol;
     const char          *nb_why;            /* DV_LOG: first needs_bitblast trigger */
@@ -628,6 +633,11 @@ typedef struct {
     /* The compile found the assertions unsat (fe->ctx kept, compiled == 0)
      * at this push depth; a pop below it drops the context. */
     uint32_t             ctx_unsat_depth;
+    /* The push depth the context was compiled at. Frames below it hold no
+     * checkpoint (a push does not compile a problem that must bit-blast, but
+     * a check of a wide one tries CDCL first), so a pop below it drops the
+     * context, and the builder is kept whole to rebuild from. */
+    uint32_t             ctx_depth;
     /* A flush into the context met a conflict at push depth flush_unsat - 1
      * (0: none): the assertions are unsat until a pop below that depth. */
     uint32_t             flush_unsat;
@@ -700,6 +710,10 @@ typedef struct {
 
     int                  verilator_cdcl;
     uint64_t             cdcl_probe_fp;
+    /* Verilator mode: the last wide problem CDCL gave up on (survives (reset)),
+     * and whether this check-sat's is that one. */
+    uint64_t             wide_declined_fp;
+    uint8_t              wide_bb;
     uint8_t              cdcl_route;
 
     uint64_t             cdcl_ticks;      /* propagator firings of the last CDCL solve */

@@ -790,6 +790,7 @@ int dvs_solver_validate_model(dvs_ctx_t *ctx, dvs_problem_t *sp, FILE *err) {
         ConstraintSpec *cs = (ConstraintSpec *)dvs_pool_ptr(&sp->pool, cref);
         int skip = 0;
         int holds = _truth(ctx, sp, cs->root, &skip);
+        if (skip) ctx->validate_skipped++;
         if (!skip && !holds) {
             violations++;
             if (err) {

@@ -285,10 +285,8 @@ static uint32_t _uf_find(uint32_t *p, uint32_t x) {
     return x;
 }
 
-/* Strongly connected components of the graph of n nodes and the m edges
- * u[k] -> v[k] (Kosaraju, iterative): comp[x] for each node. 0, or -1 on
- * allocation failure. */
-static int _scc(uint32_t n, uint32_t m, const uint32_t *u, const uint32_t *v, uint32_t *comp) {
+/* Kosaraju, iterative. */
+int dvs_scc(uint32_t n, uint32_t m, const uint32_t *u, const uint32_t *v, uint32_t *comp) {
     uint32_t *off  = (uint32_t *)calloc(2u * (n + 1u), sizeof(uint32_t));
     uint32_t *adj  = (uint32_t *)malloc(((size_t)2u * m + 1u) * sizeof(uint32_t));
     uint32_t *ord  = (uint32_t *)malloc(((size_t)n + 1u) * sizeof(uint32_t));
@@ -429,7 +427,7 @@ int diffcycle_build(dvs_ctx_t *ctx) {
         }
 #undef DIR
     }
-    if (_scc(n0, ne, eu, ev, comp) != 0) { rc = -1; goto out; }
+    if (dvs_scc(n0, ne, eu, ev, comp) != 0) { rc = -1; goto out; }
     /* loc[c] (reused): 0 no edge inside component c yet, 1 + the relation
      * of the first, or UINT32_MAX once edges of two relations are inside. */
     for (uint32_t c = 0; c < n0; c++) loc[c] = 0;

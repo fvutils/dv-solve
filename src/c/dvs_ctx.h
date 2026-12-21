@@ -95,6 +95,8 @@ typedef struct {
     uint64_t         assumption_active0;
     uint32_t         assumption_active_saved;
     uint32_t         n_assumptions;
+    uint32_t         n_rels_at_cp;     /* dvs_relate.h */
+    uint32_t         relprop_at_cp;
 } CheckpointMark;
 
 /* `r == a % b` with b a positive constant, all unsigned: the value picker
@@ -215,14 +217,15 @@ typedef struct dvs_ctx_s {
     uint8_t            fair_pick;     /* dvs_solve_opts_t.fair_pick for this solve */
     /* Propagation guard (B61). A self-referential strict compare can climb one
      * value per round for 2^w rounds, growing the trail until memory runs out,
-     * with no deadline check reached. dvs_solver_propagate checks prop_deadline
+     * with no budget check reached. dvs_solver_propagate checks work_limit
      * (set for the duration of a solve; 0 = none) and a trail-size cap, and on
      * either sets prop_aborted and returns PROP_CONFLICT. Whoever acts on a
      * propagation result must check prop_aborted first: that conflict proves
      * nothing, so the answer is a timeout, never unsat, and nothing is learnt
      * from it. */
     uint8_t            prop_aborted;
-    double             prop_deadline;
+    uint64_t           steps;         /* decision steps this search has left
+                                       * (while work_limit is set)           */
     uint32_t           prop_ticks;
     uint8_t            bail_reason;   /* DVS_BAIL_*: why the last solve returned
                                        * DVS_SOLVE_TIMEOUT. Purely diagnostic -- a
@@ -240,6 +243,9 @@ typedef struct dvs_ctx_s {
     uint8_t            trail_hit;     /* this solve's trail passed
                                        * DVS_TRAIL_TOTAL_CAP (see
                                        * DVS_BAIL_TRAIL)                  */
+    uint64_t           extra_work;    /* work of firings that cost many, beyond
+                                       * the one prop_fires counts; as it, never
+                                       * reset                                */
     uint64_t           diffcycle_at;  /* its firings at which it next queues
                                        * the cycle check                   */
     uint32_t           diffcycle_ref; /* the cycle check (dvs_diffcycle.h),
@@ -546,12 +552,17 @@ typedef struct dvs_ctx_s {
     dvs_spool_t        pool;          /* offset-addressed, growable    */
     /* Deterministic budget for one solve, in work units (dvs_ctx_work). The
      * caller sets work_budget before a dvs_solver_solve; the solve consumes
-     * and clears it. Unlike time_limit_ms, where it stops does not depend on
-     * the machine's load, so a decision made on it (an engine route) is the
-     * same on every run. docs/deterministic_routing_plan.md. */
+     * and clears it. Nothing in a solve reads the clock: a limit given as time
+     * (time_limit_ms) is converted at DVS_WORK_PER_MS, so where a solve stops,
+     * and which engine then answers, is the same on every run and machine.
+     * docs/deterministic_routing_plan.md. */
     uint64_t           work_budget;
     uint64_t           work_limit;    /* dvs_ctx_work past which this solve stops */
+    uint32_t           validate_skipped; /* constraints dvs_solver_validate_model could
+                                       * not evaluate, added up by each call      */
     uint8_t            work_hit;      /* this solve reached work_limit            */
+    uint8_t            work_fixed;    /* work_limit came from work_budget: it covers
+                                       * the whole solve, not each search of it    */
     void              *pick_ix;       /* the value picker's propagator index
                                        * (dvs_search.c DvsPickIx), made on use    */
     size_t             pick_ix_bytes;
@@ -562,6 +573,22 @@ typedef struct dvs_ctx_s {
      * the context, so learnt clauses outlive backtracks (dvs_wide.c). */
     uint64_t          *wlit;
     uint32_t           wlit_n, wlit_cap;
+    /* The relations between variables that hold unconditionally
+     * (dvs_relate.h), oldest first. */
+    struct dvs_rel_s  *rels;
+    uint32_t          *rel_uf;        /* the connectivity filter             */
+    uint32_t           n_rels, rels_cap, rel_uf_n;
+    uint32_t           rel_conflict;  /* they have no solution: n_rels when
+                                       * that was found; 0 = not known        */
+    uint32_t           rel_checked;   /* n_rels at the last check             */
+    uint8_t            rel_dirty;     /* one added since may close a conflict */
+    uint8_t            rel_watch_dirty; /* the same since dvs_relate_watch,
+                                       * guarded ones included               */
+    uint8_t            rel_opened;    /* an arm was given a guard            */
+    uint32_t           n_rels_guarded;
+    uint32_t           rel_watched;   /* n_rels at the last dvs_relate_watch  */
+    uint32_t           relprop_ref;   /* the propagator in force, EXPR_NULL
+                                       * when there is none                   */
 } dvs_ctx_t;
 
 /* Search work so far, in units of one propagator firing: firings plus
@@ -569,8 +596,30 @@ typedef struct dvs_ctx_s {
  * cost about that many firings; tests/perf/route_calib.py). A deterministic
  * count, for budgets that must not depend on wall-clock time. */
 #define DVS_WORK_PER_CONFLICT 1300u
+/* Variables a pass over all of them covers for one unit: picking a decision and
+ * clearing the conflict analysis' marks. Next to nothing on a small problem and
+ * 9 parts in 10 of a search over 25,000 variables, which without it ran 5 times
+ * as long as its limit said. */
+#define DVS_SCAN_PER_WORK 8u
 static inline uint64_t dvs_ctx_work(const dvs_ctx_t *ctx) {
-    return ctx->prop_fires + (uint64_t)DVS_WORK_PER_CONFLICT * ctx->conflict_count;
+    return ctx->prop_fires + ctx->extra_work + (uint64_t)DVS_WORK_PER_CONFLICT * ctx->conflict_count;
+}
+/* What a limit given as time is worth in work units: 1 ms at 19 ns a firing on
+ * the reference machine. Only a conversion rate, never compared with a clock. */
+#define DVS_WORK_PER_MS 52600ull
+static inline uint64_t dvs_work_of_sec(double sec) {
+    double w = sec * 1000.0 * (double)DVS_WORK_PER_MS;
+    return w >= 9e18 ? (uint64_t)9e18 : w < 1.0 ? 1u : (uint64_t)w;
+}
+/* The part of the work a reset never zeroes: f0 of dvs_ctx_work_since. */
+static inline uint64_t dvs_ctx_work_base(const dvs_ctx_t *ctx) {
+    return ctx->prop_fires + ctx->extra_work;
+}
+/* Work done since dvs_ctx_work_base was f0 and conflict_count c0. A reset in
+ * between zeroes conflict_count only. */
+static inline uint64_t dvs_ctx_work_since(const dvs_ctx_t *ctx, uint64_t f0, uint64_t c0) {
+    uint64_t c = ctx->conflict_count;
+    return dvs_ctx_work_base(ctx) - f0 + (uint64_t)DVS_WORK_PER_CONFLICT * (c >= c0 ? c - c0 : c);
 }
 
 /* ------------------------------------------------------------------ */
@@ -786,7 +835,9 @@ static inline int32_t var_hi32(const Variable *v) {
  * the domain [2, 0] -- empty -- and the solve reported UNSAT. If tier-2 search
  * is ever implemented (see _init_tier2), these need a real tier-2 arm; the
  * assert is what makes that requirement impossible to miss. */
-static inline int64_t var_lo64(const dvs_ctx_t *ctx, const Variable *v) {
+/* Forced inline: these have so many callers that GCC otherwise emits them out
+ * of line, and the calls cost up to 10% of a small solve. */
+static inline __attribute__((always_inline)) int64_t var_lo64(const dvs_ctx_t *ctx, const Variable *v) {
     if (VAR_IS_TIER0(v->flags)) {
         return (v->flags & VAR_SIGNED) ? (int64_t)v->lo
                                        : (int64_t)(uint32_t)v->lo;
@@ -797,7 +848,7 @@ static inline int64_t var_lo64(const dvs_ctx_t *ctx, const Variable *v) {
     return wb->lo;
 }
 
-static inline int64_t var_hi64(const dvs_ctx_t *ctx, const Variable *v) {
+static inline __attribute__((always_inline)) int64_t var_hi64(const dvs_ctx_t *ctx, const Variable *v) {
     if (VAR_IS_TIER0(v->flags)) {
         return (v->flags & VAR_SIGNED) ? (int64_t)v->hi
                                        : (int64_t)(uint32_t)v->hi;

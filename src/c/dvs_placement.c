@@ -840,7 +840,10 @@ int dvs_solver_optimize(dvs_ctx_t *ctx, uint32_t objective_var_id,
     double t_start = _now_sec();
 
     uint32_t max_rounds = (opts && opts->max_rounds > 0) ? opts->max_rounds : 1000;
-    double time_limit   = (opts && opts->time_limit_sec > 0.0) ? opts->time_limit_sec : 300.0;
+    /* Work, not time, so the result depends on the seed alone. */
+    uint64_t work_limit = dvs_work_of_sec(opts && opts->time_limit_sec > 0.0
+                                          ? opts->time_limit_sec : 300.0);
+    uint64_t work       = 0;
 
     /* Save initial variable state for restoring between rounds */
     int64_t *best_values = NULL;
@@ -874,13 +877,14 @@ int dvs_solver_optimize(dvs_ctx_t *ctx, uint32_t objective_var_id,
     }
 
     for (uint32_t round = 0; round < max_rounds; round++) {
-        double elapsed = _now_sec() - t_start;
-        if (elapsed >= time_limit) break;
+        if (work >= work_limit) break;
 
         /* Vary seed each round for diversity */
         sopts.seed = (opts ? opts->seed : 42) + round * 1000003ULL;
 
+        const uint64_t f0 = dvs_ctx_work_base(ctx), c0 = ctx->conflict_count;
         dvs_result_t sr = dvs_solver_solve(ctx, &sopts);
+        work += dvs_ctx_work_since(ctx, f0, c0);
 
         if (sr == DVS_SOLVE_OK) {
             int64_t obj_val = dvs_solver_get_value(ctx, objective_var_id);

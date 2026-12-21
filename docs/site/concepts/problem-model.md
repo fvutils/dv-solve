@@ -139,9 +139,14 @@ Each part of this example builds and solves one small problem:
 
 ## Limits
 
-- Variables are at most 64 bits wide. A wider variable raises
-  `CompileUnsupportedError`; wider bit-vectors are supported through the
-  SMT-LIB2 front end.
+- A variable wider than 64 bits is declared with no range (`lo=0`, or
+  `-2**63` when signed, and `hi=2**63 - 1`) and read with
+  `SolveCtx.get_value_wide`. The CDCL engine solves it when it is only
+  compared with a constant or with a variable of its width, added or
+  subtracted, or sliced and concatenated within 64-bit words, up to 4096
+  bits. Any other use, such as a product or a bitwise operator, raises
+  `CompileUnsupportedError`; the SMT-LIB2 front end solves those on the
+  bit-blaster (see {ref}`wide bit-vectors <smt2-wide>`).
 - Some constraint shapes can't be compiled yet and raise
   `CompileIncompleteError` instead of being ignored. These are mostly
   64-bit expressions, such as `>>` of a signed 64-bit variable.

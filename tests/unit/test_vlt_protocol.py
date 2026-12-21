@@ -1,19 +1,22 @@
-"""Fidelity of the swizzle driver (tests/perf/vlt_protocol.py) to real Verilator.
+"""Fidelity of the randomize() drivers (tests/perf/vlt_protocol.py) to real
+Verilator: a simulation is compiled and run with z3 behind a logging wrapper,
+and the driver must say to the solver what it said.
 
-The `<solver>-swizzle` arms of the results pages only mean something if the
-driver says to the solver what Verilator 5.046 says. Two checks, each against
-a real simulation compiled with the pinned Verilator and run with z3 behind a
-logging wrapper:
+Verilator's protocol changed when UniGen2 became its default sampler, so each
+driver is checked against the versions it models:
 
-- **Commands.** Every randomize() sends the same commands in the same order,
-  with each XOR-hash assert reduced to its shape (the hash bit and the number
-  of bits it covers: about half of all rand bits). Constraint text is reduced
-  to "an assert": Verilator's encoding of an expression is its own.
-- **Distribution.** For `a < b`, which both encode as `(bvult a b)`, the values
-  real Verilator + z3 returns and the values the driver + z3 returns are the
-  same distribution (two-sample chi-square on each variable's marginal).
+- **5.054 and later** (what ivpm installs), `Session5055`: exact. The class is
+  seeded with srandom() and the driver uses the same generator, so every byte
+  sent and every value returned must be equal. A release that changes the
+  protocol fails here; that is the signal to update the driver.
+- **Before that** (5.046, which the perf runs pin), `Session`: the same commands
+  in the same order, with each XOR-hash assert reduced to its shape (the hash
+  bit and the number of bits it covers), and for `a < b` the same distribution
+  of values (two-sample chi-square on each variable's marginal).
 
-Needs the bundled Verilator, a C++ compiler and z3; skips otherwise.
+The Verilator is the one tests.perf.tools finds: the pinned one if fetched
+(DVS_PERF_TOOLS), else packages/verilator. Tests for the other protocol skip.
+Needs a C++ compiler and z3.
 """
 from __future__ import annotations
 
@@ -78,12 +81,17 @@ def _tool(name):
 
 
 _VLT, _Z3 = _tool("verilator"), _tool("z3")
-_HAVE = bool(_VLT and _Z3 and shutil.which("c++"))
+_VERSION = tools.version("verilator") if _VLT else None
+_HAVE = bool(_VERSION and _Z3 and shutil.which("c++"))
 # The perf job sets DVS_REQUIRE_FIDELITY: there a skip would let unverified
 # swizzle numbers through, so a missing tool is a failure instead.
-pytestmark = pytest.mark.skipif(
-    not _HAVE and not os.environ.get("DVS_REQUIRE_FIDELITY"),
-    reason="needs the bundled Verilator, a C++ compiler and z3")
+_REQUIRED = bool(os.environ.get("DVS_REQUIRE_FIDELITY"))
+pytestmark = pytest.mark.skipif(not _HAVE and not _REQUIRED,
+                                reason="needs Verilator, a C++ compiler and z3")
+_UNIGEN2 = _HAVE and tuple(int(x) for x in _VERSION.split(".")[:2]) >= (5, 54)
+_hash_protocol = pytest.mark.skipif(_UNIGEN2, reason=f"Verilator {_VERSION} samples with UniGen2")
+_unigen2_protocol = pytest.mark.skipif(_HAVE and not _UNIGEN2,
+                                       reason=f"Verilator {_VERSION} predates UniGen2")
 
 
 @pytest.fixture(autouse=True)
@@ -182,6 +190,7 @@ def _two_sample_p(xs: list, ys: list) -> float:
     return float(chi2_contingency([[cx[k] for k in keys], [cy[k] for k in keys]])[1])
 
 
+@_hash_protocol
 def test_a_lt_b_commands_and_distribution(tmp_path):
     real_log, real_rows = _real(tmp_path, _A_LT_B_SV, N)
     ours_log, our_rows = _driver(Bench("a_lt_b"), N)
@@ -192,6 +201,7 @@ def test_a_lt_b_commands_and_distribution(tmp_path):
         assert p > 0.001, f"variable {i}: real Verilator and the driver differ (p={p:.2g})"
 
 
+@_hash_protocol
 def test_wide_hash_commands(tmp_path):
     real_log, _ = _real(tmp_path, _ADDR_SV, 20)
     ours_log, _ = _driver(Bench("addr_aligned"), 20)
@@ -199,3 +209,64 @@ def test_wide_hash_commands(tmp_path):
     # as the benchmark does.
     _same_commands(real_log, ours_log, (3, 3))
     assert "HASH/16" in "".join(_shape(ours_log)[0])
+
+
+_SEEDED_SV = """
+class C;
+%s
+endclass
+module t;
+  initial begin
+    C c = new;
+    c.srandom(%d);
+    for (int i = 0; i < %%d; i++) begin
+      if (!c.randomize()) $display("FAIL");
+      $display("V %s", %s);
+    end
+    $finish;
+  end
+endmodule
+"""
+
+# One per path through UniGen2, by the size of the solution space:
+_EXACT = {
+    # enumerated whole (at most 60 solutions)
+    "tiny": ({"a": 4, "b": 4}, "a < b; b < 6;", 60),
+    # XORs cut out cells of a countable size
+    "hashed": ({"a": 6, "b": 6}, "a < b;", 200),
+    # too large to count: 10 XORs, and each solution pushed off the last one
+    "large": ({"addr": 32, "kind": 3, "len": 9},
+              "addr[1:0] == 0; addr >= 32'h1000_0000; len inside {[1:256]}; kind != 5;", 40),
+    # a value wider than 64 bits
+    "wide": ({"k": 2, "w": 100}, "w[7:0] == 8'h5a; k != 0;", 40),
+}
+
+
+@_unigen2_protocol
+@pytest.mark.parametrize("seed", [1, 7])
+@pytest.mark.parametrize("name", sorted(_EXACT))
+def test_unigen2_commands_and_values_are_exact(tmp_path, name, seed):
+    widths, cons, n = _EXACT[name]
+    decl = "\n".join(f"  rand bit [{w - 1}:0] {v};" for v, w in widths.items())
+    sv = _SEEDED_SV % (decl + f"\n  constraint c {{ {cons} }}", seed,
+                       " ".join(["%%0d"] * len(widths)), ", ".join(f"c.{v}" for v in widths))
+    real_log, real_rows = _real(tmp_path, sv, n)
+    # Verilator's encoding of the constraints is its own: take it from the log.
+    first = real_log.split("(reset)\n")[1].split("(check-sat)")[0]
+    text = re.findall(r"^\(assert \(= #b1 (.*)\)\)$", first, re.M)
+    assert text
+
+    log, rows = [], []
+    s = vlt_protocol.Session5055([_Z3, "-in"], widths, text, log=log)
+    rng = vlt_protocol.VlRNG(seed)
+    try:
+        for _ in range(n):
+            m, _ = s.randomize(rng)
+            rows.append(tuple(m[v] for v in widths))
+    finally:
+        s.close()
+    ours, real = "".join(log).splitlines(), real_log.splitlines()
+    for i, (o, r) in enumerate(zip(ours, real)):
+        assert o == r, f"line {i + 1}"
+    assert len(ours) == len(real)
+    assert rows == real_rows

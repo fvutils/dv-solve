@@ -4,6 +4,7 @@
 #include <stdint.h>
 #include <string.h>
 #include "dvs_linprobe.h"
+#include "dvs_relate.h"
 #include "dvs_ctx.h"
 #include "dvs_propagator.h"
 
@@ -54,13 +55,15 @@ static uint32_t _n_props(const dvs_ctx_t *ctx) {
     return ctx->n_props < ctx->n_prop_refs_capacity ? ctx->n_props : ctx->n_prop_refs_capacity;
 }
 
-/* Propagator k, or NULL for none and for the negative-cycle check, which
+/* Propagator k, or NULL for none, for the relation check (dvs_relate.h: only
+ * consequences of the others) and for the negative-cycle check, which
  * adds nothing a settled propagation needs (dvs_diffcycle.h): a crawl round
  * a cycle exhausts the row budget instead. */
 static const Propagator *_prop(const dvs_ctx_t *ctx, uint32_t k) {
     uint32_t ref = ctx->prop_refs[k];
     if (ref == EXPR_NULL || ref == ctx->diffcycle_ref) return NULL;
-    return (const Propagator *)dvs_spool_ptr(&ctx->pool, ref);
+    const Propagator *p = (const Propagator *)dvs_spool_ptr(&ctx->pool, ref);
+    return prop_is_relate(p) ? NULL : p;
 }
 
 static int _guarded(const dvs_ctx_t *ctx, uint32_t k) {

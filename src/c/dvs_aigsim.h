@@ -24,6 +24,9 @@ extern "C" {
  * The AIG is only read, so a sweep may run on another thread while a SAT
  * solver works on the same problem.
  */
+/* The most inputs dvs_aigsim_exhaustive sweeps. */
+#define DVS_AIGSIM_MAX_INPUTS 32u
+
 enum {
     DVS_AIGSIM_UNDECIDED = 0,
     DVS_AIGSIM_SAT       = 1,

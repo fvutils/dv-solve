@@ -120,7 +120,8 @@ typedef struct {
     uint32_t max_conflicts;
     uint32_t max_restarts;
     uint32_t max_rounds;        /* max B&B iterations (0=unlimited)   */
-    double   time_limit_sec;    /* wall-clock limit (0=unlimited)     */
+    double   time_limit_sec;    /* solve work, in seconds of the
+                                * reference machine (0=300); no clock */
     uint8_t  use_phase_save;
     uint8_t  _pad[3];
     uint32_t max_shave_iters;

@@ -335,15 +335,15 @@ static void _check(Smt2Oracle *o, Smt2Frontend *fe, const Sexpr *cmd,
     int is_csa = sexpr_is_symbol(cmd->list.items[0], "check-sat-assuming");
     int reused = fe->model_reused;
     const char *sem = !o->verilator_mode ? "literal"
-                    : is_csa ? "vlt-diversity"
+                    : is_csa ? (fe->assumed ? "literal" : "vlt-diversity")
                     : reused ? "vlt-parity-skip" : "literal";
     const char *engine = reused ? "reused" : smt2_frontend_engine(fe);
     if (!reused) o->model_epoch = o->epoch++;
 
     /* The oracle's form of the query: literal, except that verilator mode
-     * answers check-sat-assuming without the assumptions (§2.2). */
+     * answers a check-sat-assuming on bit pins without them (§2.2). */
     DvsOBuf query = {0}, pins = {0}, partial = {0};
-    if (is_csa && !o->verilator_mode) dvs_ob_add(&query, text, len);
+    if (is_csa && (!o->verilator_mode || fe->assumed)) dvs_ob_add(&query, text, len);
     else dvs_ob_str(&query, "(check-sat)");
     dvs_ob_str(&query, "\n");
 

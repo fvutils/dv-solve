@@ -266,6 +266,51 @@ def test_push_pop_with_wide_variables(width, cmds, expect):
     assert _results(out) == expect
 
 
+@pytest.mark.parametrize("width", [8, 65, 128])
+def test_assumptions_with_wide_variables(width):
+    # An assertion the CDCL context could not take (a wide variable, after a
+    # compile) made that one check answer unknown before bit-blasting the rest.
+    out, _, _ = _run_interactive(
+        f"(set-logic QF_BV)(declare-const x (_ BitVec {width}))(declare-const p Bool)"
+        f"(push 1)(assert (= x (_ bv1 {width})))(check-sat)"
+        f"(push 1)(assert (=> p (= x (_ bv2 {width}))))"
+        "(check-sat-assuming (p))(check-sat-assuming ((not p)))(pop 1)"
+        "(check-sat-assuming (p))(exit)")
+    assert _results(out) == ["sat", "unsat", "sat", "sat"]
+
+
+def test_assumption_when_cdcl_cannot_compile_a_wide_problem():
+    out, _, _ = _run_interactive(
+        "(set-logic QF_BV)(declare-const y (_ BitVec 128))(declare-const z (_ BitVec 128))"
+        "(declare-const q Bool)(assert (=> q (= y (bvadd z z))))(assert (= y (_ bv1 128)))"
+        "(check-sat-assuming (q))(check-sat-assuming ((not q)))(check-sat)(exit)")
+    assert _results(out) == ["unsat", "sat", "sat"]
+
+
+@pytest.mark.parametrize("cap", [None, "64"])
+@pytest.mark.parametrize("width", [8, 65, 128])
+@pytest.mark.parametrize("cmds,expect", [
+    ("(push 1)(check-sat)(assert (not (= x x)))(check-sat-assuming (p))(pop 1)(check-sat)",
+     ["sat", "unsat", "sat"]),
+    ("(push 1)(check-sat)(assert (not (= x x)))(push 1)(pop 1)(pop 1)(check-sat-assuming (p))",
+     ["sat", "sat"]),
+    ("(push 1)(assert (=> p (bvult x x)))(check-sat)(pop 1)(check-sat-assuming (p))",
+     ["sat", "sat"]),
+    ("(assert (bvult x y))(push 1)(push 1)(assert (= x y))(check-sat)(pop 1)(check-sat)"
+     "(assert (= y (_ bv0 {w})))(check-sat)(pop 1)(check-sat)", ["unsat", "sat", "unsat", "sat"]),
+])
+def test_pop_of_the_scope_a_wide_problem_was_compiled_in(monkeypatch, cmds, expect, width, cap):
+    # The push took no checkpoint of a wide problem; the check inside the scope
+    # compiled a context, and the pop left the popped assertions in it: a wrong
+    # unsat. cap: the same past the builder's retention cap.
+    if cap:
+        monkeypatch.setenv("DV_RETAIN_MAX_BYTES", cap)
+    out, _, _ = _run_interactive(
+        f"(set-logic QF_BV)(declare-const x (_ BitVec {width}))(declare-const y (_ BitVec {width}))"
+        f"(declare-const p Bool){cmds.format(w=width)}(exit)")
+    assert _results(out) == expect
+
+
 _H = ("(set-logic QF_BV)(declare-fun x () (_ BitVec 4))(declare-fun y () (_ BitVec 4))"
       "(declare-fun c () (_ BitVec 3))")
 

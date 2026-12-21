@@ -576,8 +576,10 @@ int dvs_solver_lns_optimize(dvs_ctx_t *ctx, HPWLCostCtx *hctx,
 
     uint32_t max_iter  = (opts && opts->max_iterations > 0)
                          ? opts->max_iterations : 100;
-    double   time_lim  = (opts && opts->time_limit_sec > 0.0)
-                         ? opts->time_limit_sec : 10.0;
+    /* Work, not time, so the placement depends on the seed alone. */
+    uint64_t work_lim  = dvs_work_of_sec(opts && opts->time_limit_sec > 0.0
+                                         ? opts->time_limit_sec : 10.0);
+    uint64_t work      = 0;
     uint32_t neigh_sz  = (opts && opts->neighborhood_size > 0)
                          ? opts->neighborhood_size : 2;
     uint32_t sub_conf  = (opts && opts->subproblem_conflicts > 0)
@@ -620,7 +622,7 @@ int dvs_solver_lns_optimize(dvs_ctx_t *ctx, HPWLCostCtx *hctx,
     double t0 = _lns_now();
 
     for (uint32_t iter = 0; iter < max_iter; iter++) {
-        if (_lns_now() - t0 >= time_lim) break;
+        if (work >= work_lim) break;
         result->iterations++;
 
         /* Alternate between net-based and spatial neighborhoods.
@@ -716,7 +718,9 @@ int dvs_solver_lns_optimize(dvs_ctx_t *ctx, HPWLCostCtx *hctx,
         sopts.max_restarts = 50;
         sopts.use_phase_save = 0;
 
+        const uint64_t f0 = dvs_ctx_work_base(ctx), c0 = ctx->conflict_count;
         dvs_result_t sr = dvs_solver_solve(ctx, &sopts);
+        work += dvs_ctx_work_since(ctx, f0, c0);
 
         if (sr == DVS_SOLVE_OK) {
             /* Read new positions for unfrozen macros */

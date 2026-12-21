@@ -111,7 +111,7 @@ of 4.
 (smt2-wide)=
 ## Wide bit-vectors
 
-Bit-vectors of any width up to 2^24 bits are supported. A problem whose
+Bit-vectors of any width up to 65535 bits are supported. A problem whose
 variables are wider than 64 bits no longer has to go to the bit-blaster:
 
 - a variable of 65 to 128 bits is solved by the CDCL engine directly when it
