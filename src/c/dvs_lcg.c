@@ -696,6 +696,18 @@ static TrailEntry *_mk_newest(const LCGCtx *lcg, const dvs_ctx_t *ctx,
     return e > s ? lcg->mk_ent[e - 1u] : NULL;
 }
 
+int64_t lcg_root_bound(const dvs_ctx_t *ctx, uint32_t var_id, uint8_t is_lb) {
+    const LCGCtx *lcg = (const LCGCtx *)ctx->lcg;
+    if (lcg && lcg->mk_live && var_id < ctx->n_vars) {
+        /* Before its oldest above-root tightening, the bound was the root's. */
+        uint32_t slot = SEEN_IX(var_id, is_lb);
+        if (lcg->mk_cur[slot] > lcg->mk_start[slot])
+            return lcg->mk_ent[lcg->mk_start[slot]]->old_value;
+    }
+    const Variable *v = &ctx->vars[var_id];
+    return is_lb ? var_lo64(ctx, v) : var_hi64(ctx, v);
+}
+
 /* Does a level-0 trail entry of `kind` exist on var_id? Walks only the
  * root part of the trail (below the above-root entries _mk_index saw). */
 static int _root_has(const LCGCtx *lcg, const dvs_ctx_t *ctx, uint32_t var_id, uint8_t kind) {
@@ -840,6 +852,7 @@ int lcg_analyze_conflict(LCGCtx *lcg, dvs_ctx_t *ctx,
     lcg->n_undo = 0;
     uint32_t wmark = ctx->wlit_n;
     int rc = _analyze(lcg, ctx, out_lits, out_n, out_bt, out_lbd);
+    lcg->mk_live = 0;
     _restore_rewound(lcg, ctx);
     /* Wide literals made during the analysis live in ctx->wlit past
      * wmark. Keep only the learnt clause's: move their words down to
@@ -895,6 +908,7 @@ static int _analyze(LCGCtx *lcg, dvs_ctx_t *ctx, Literal *out_lits, uint32_t *ou
     memset(lcg->seen_lit, 0, 2u * ctx->n_vars * sizeof(Literal));
     memset(lcg->body_pos, 0, 2u * ctx->n_vars * sizeof(uint32_t));
     if (_mk_index(lcg, ctx) != 0) return -1;
+    lcg->mk_live = 1;
 
     uint32_t n_at_cur_level = 0;
     uint32_t learnt_idx = 0;

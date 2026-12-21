@@ -93,10 +93,11 @@ static void check_learnt_dropped(void) {
 /* A learnt clause that fires on every call is kept. base (32-bit RAND) with
  * base[7:0] == 0 and base + size <= 0x100000, wrapping, size in [256, 16384]:
  * base lies in [0, 0xFFF00] or [2^32 - 16384, 2^32 - 256], which bounds
- * cannot hold. The first call learns that (one clause on base alone) after
+ * cannot hold. The first call learns that (one clause on base alone) among
  * some 30 conflicts, and every later call's picks fire it. Kept, a later
- * call holds it and at most the odd clause it learns; dropped, each call
- * learnt it again, with the 30 others. */
+ * call holds it and the few that refine the upper interval (`base >= k`
+ * there needs `size >= 2^32 - k`); dropped, each call learnt it again, with
+ * the 30 others. */
 static void check_used_kept(void) {
     dvs_builder_t *b = dvs_builder_create(0, NULL);
     dvs_builder_add_var(b, 0, 32, 0, 0, 0xFFFFFFFFll);
@@ -123,10 +124,10 @@ static void check_used_kept(void) {
         ok &= dvs_randomize(h, refs, NULL, seed) == DVS_RANDOMIZE_OK
               && (base & 255) == 0 && (uint32_t)(base + size) <= 0x100000;
         uint32_t n = dvs_handle_n_learnt(h);
-        if (seed > 100 && n >= 1 && n <= 2) quiet++;
+        if (seed > 100 && n >= 1 && n <= 8) quiet++;
     }
     CHECK(ok, "wrapping base + size: valid on every call");
-    printf("  calls 101-200 holding 1 or 2 clauses: %u\n", quiet);
+    printf("  calls 101-200 holding 1 to 8 clauses: %u\n", quiet);
     CHECK(quiet >= 90, "a clause every call uses is kept (and spares the relearning)");
     dvs_handle_free(h);
 }

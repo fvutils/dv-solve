@@ -813,10 +813,67 @@ int explain_bounds_lshr(Propagator *self, dvs_ctx_t *ctx,
     return _explain_binary_bitwise(self, ctx, var_id, is_lb, new_bound, out);
 }
 
+/* r = {h, l}, l of lo_w bits: r = h * 2^lo_w + l with 0 <= l <= mask. Cites
+ * the weakest bounds that imply the bound asked for, not the operands'
+ * current ones: a conflict on r's range then learns a range of h, not h's
+ * one value (02-mem-map learnt `base_hi != 16052484` per conflict; it now
+ * learns `base_hi` outside [4093, 16777211]). The analysis rewinds the
+ * domains to the propagation's, so the bounds read here are the ones the
+ * propagator read. The 64-bit or signed regime (_concat_u64) gets the
+ * conservative explanation. */
 int explain_bounds_concat(Propagator *self, dvs_ctx_t *ctx,
                            uint32_t var_id, uint8_t is_lb,
                            int64_t new_bound, Explanation *out) {
-    return _explain_binary_bitwise(self, ctx, var_id, is_lb, new_bound, out);
+    PropWatchSect *ws = PROP_WS(self);
+    const uint32_t rid = ws->var_ids[0], hid = ws->var_ids[1], lid = ws->var_ids[2];
+    const uint32_t w = ((const BoundsConcat_64_t *)self)->lo_width;
+    const uint32_t ids[3] = { rid, hid, lid };
+    for (int i = 0; i < 3; i++) {
+        const Variable *v = &ctx->vars[ids[i]];
+        if ((v->flags & VAR_SIGNED) || v->width >= 64 || w >= 63 || new_bound < 0)
+            return _explain_binary_bitwise(self, ctx, var_id, is_lb, new_bound, out);
+    }
+    const int64_t mask = ((int64_t)1 << w) - 1;
+    const int64_t H = new_bound >> w, L = new_bound & mask;
+    const int64_t hlo = var_lo64(ctx, &ctx->vars[hid]), hhi = var_hi64(ctx, &ctx->vars[hid]);
+    out->n_lits = 0;
+    if (var_id == rid) {
+        /* Forward: r >= (h.lo << w) | l.lo, r <= (h.hi << w) | l.hi. */
+        if (is_lb) {
+            if (hlo > H) {
+                out->lits[out->n_lits++] = _mk_lb(hid, H + 1);
+            } else {
+                out->lits[out->n_lits++] = _mk_lb(hid, H);
+                if (L) out->lits[out->n_lits++] = _mk_lb(lid, L);
+            }
+        } else {
+            if (hhi < H) {
+                out->lits[out->n_lits++] = _mk_ub(hid, H - 1);
+            } else {
+                out->lits[out->n_lits++] = _mk_ub(hid, H);
+                if (L != mask) out->lits[out->n_lits++] = _mk_ub(lid, L);
+            }
+        }
+    } else if (var_id == hid) {
+        /* Backward: h = r >> w. */
+        if (new_bound > (INT64_MAX >> w))
+            return _explain_binary_bitwise(self, ctx, var_id, is_lb, new_bound, out);
+        if (is_lb) out->lits[out->n_lits++] = _mk_lb(rid, new_bound << w);
+        else       out->lits[out->n_lits++] = _mk_ub(rid, (new_bound << w) | mask);
+    } else if (var_id == lid) {
+        /* l's own range needs nothing; otherwise h is one value and l is r's
+         * low bits at that end of r. */
+        if (is_lb ? new_bound <= 0 : new_bound >= mask) return 0;
+        if (hlo != hhi)
+            return _explain_binary_bitwise(self, ctx, var_id, is_lb, new_bound, out);
+        out->lits[out->n_lits++] = _mk_lb(hid, hlo);
+        out->lits[out->n_lits++] = _mk_ub(hid, hlo);
+        if (is_lb) out->lits[out->n_lits++] = _mk_lb(rid, (hlo << w) + new_bound);
+        else       out->lits[out->n_lits++] = _mk_ub(rid, (hlo << w) + new_bound);
+    } else {
+        return -1;
+    }
+    return 0;
 }
 
 int explain_countones(Propagator *self, dvs_ctx_t *ctx,

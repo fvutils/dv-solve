@@ -294,6 +294,7 @@ typedef struct {
     uint32_t *mk_touch;      /* the n_touch slots with a non-empty bucket */
     uint32_t  n_touch;
     struct TrailEntry *mk_root; /* newest level-0 trail entry (or NULL) */
+    uint8_t   mk_live;       /* the index is of the analysis running now */
     /* Bounds temporarily rewound during analysis (see _rewind_before), to
      * be restored before it returns. One block: val[cap], var[cap],
      * kind[cap]. */
@@ -348,6 +349,11 @@ uint32_t lcg_n_clauses(const LCGCtx *lcg);
 int lcg_analyze_conflict(LCGCtx *lcg, dvs_ctx_t *ctx,
                           Literal *out_lits, uint32_t *out_n,
                           uint32_t *out_bt, uint32_t *out_lbd);
+
+/** var_id's bound at the root of the search (is_lb: its lower) while a
+ *  conflict analysis runs, which explainers may cite as the weakest true
+ *  bound (analysis drops it from the clause); otherwise its current one. */
+int64_t lcg_root_bound(const dvs_ctx_t *ctx, uint32_t var_id, uint8_t is_lb);
 
 /* ================================================================== */
 /* Event-driven clause propagation                                     */

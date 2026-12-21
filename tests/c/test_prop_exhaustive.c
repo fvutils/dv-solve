@@ -523,6 +523,49 @@ static void run_case(const Case *c) {
                     for (int j = 0; j < c->nv; j++) set_bounds(ctx, (uint32_t)j, nl[j], nh[j]);
                     if (erc != 0) { n_refused++; continue; }
                     n_expl++;
+                    /* Conflict analysis asks for the bound its clause
+                     * needs, often weaker than the one set: each weaker
+                     * bound inside the box must be explained by literals
+                     * that hold in the box and imply it. Checked for the
+                     * concat explainer, which lifts to the bound asked for;
+                     * band, bor and the 64-bit compares at 2^63 still cite
+                     * bounds the box breaks there (analysis refuses those). */
+                    for (uint64_t kw = key(c, (int)vi, is_lb ? bl[vi] : bh[vi]),
+                                  kn = key(c, (int)vi, lit.bound);
+                         p->explain == explain_bounds_concat && kw != kn;) {
+                        kw = is_lb ? kw + 1 : kw - 1;
+                        if (kw == kn) break;
+                        Literal wl = lit;
+                        wl.bound = unkey(c, (int)vi, kw);
+                        for (int j = 0; j < c->nv; j++) set_bounds(ctx, (uint32_t)j, bl[j], bh[j]);
+                        Explanation wx;
+                        memset(&wx, 0, sizeof wx);
+                        int wrc = p->explain(p, ctx, vi, is_lb, wl.bound, &wx);
+                        for (int j = 0; j < c->nv; j++) set_bounds(ctx, (uint32_t)j, nl[j], nh[j]);
+                        if (wrc != 0) continue;
+                        Literal wa[MAX_EXPLAIN_LITS + 1];
+                        memcpy(wa, wx.lits, wx.n_lits * sizeof(Literal));
+                        int held = 1;
+                        for (uint32_t j = 0; j < wx.n_lits; j++) {
+                            const Literal *l = &wx.lits[j];
+                            if (l->var_id >= (uint32_t)c->nv) { held = 0; break; }
+                            int64_t at = l->is_lb ? bl[l->var_id] : bh[l->var_id];
+                            uint64_t ka = key(c, (int)l->var_id, at), kb = key(c, (int)l->var_id, l->bound);
+                            if (l->is_lb ? ka < kb : ka > kb) held = 0;
+                        }
+                        uint32_t nw = wx.n_lits;
+                        if (own) {
+                            memset(&wa[nw], 0, sizeof wa[nw]);
+                            wa[nw].var_id = vi; wa[nw].is_lb = is_lb; wa[nw].bound = t->old_value;
+                            nw++;
+                        }
+                        if (held && implied(c, wa, nw, &wl)) continue;
+                        if (errs++ < max_report)
+                            printf("FAIL %s: explanation of v%u %s %lld (weaker than %lld)"
+                                   " %s\n", c->name, vi, is_lb ? ">=" : "<=",
+                                   (long long)wl.bound, (long long)lit.bound,
+                                   held ? "does not imply it" : "cites a bound the box breaks");
+                    }
                     Literal a[MAX_EXPLAIN_LITS + 2];
                     uint32_t na = ex.n_lits;
                     memcpy(a, ex.lits, na * sizeof(Literal));
