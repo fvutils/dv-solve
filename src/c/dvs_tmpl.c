@@ -145,7 +145,18 @@ static ty_t type_of(const dvs_tmpl_t *t, dvs_expr_t r) {
         }
         case EXPR_BINARY: {
             uint32_t op = ((const ExprBinary *)n)->op;
-            if (op < DVS_BIN_EQ || op == DVS_BIN_ASHR) next = ((const ExprBinary *)n)->lhs;
+            if (op < DVS_BIN_EQ || op == DVS_BIN_ASHR) {
+                next = ((const ExprBinary *)n)->lhs;
+            } else if (dvs_binop_is_typed(op) && !dvs_binop_is_typed_cmp(op)) {
+                /* The wider operand's width, the operator's own signedness. */
+                ty_t l = type_of(t, ((const ExprBinary *)n)->lhs);
+                ty.w = l.w;
+                if (op != DVS_BIN_LSHR) {
+                    ty_t rr = type_of(t, ((const ExprBinary *)n)->rhs);
+                    if (rr.w > ty.w) ty.w = rr.w;
+                }
+                ty.sg = dvs_binop_typed_signed(op);
+            }
             break;
         }
         case EXPR_UNARY:

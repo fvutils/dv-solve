@@ -106,7 +106,7 @@ typedef struct {
                                              * DVS_MAX_WIDTH bits or nested
                                              * too deeply, or
                                              * an all-different over a
-                                             * variable wider than 32 bits   */
+                                             * variable wider than 64 bits   */
 #define DVS_COMPILE_BAD_VAR           (-4)  /* variable ids are not 0..n-1, each
                                              * declared once, or an expression
                                              * names an undeclared variable  */
@@ -680,17 +680,16 @@ enum {
  * A problem with a variable over 64 bits is solved on bit-blast (the CDCL
  * engine searches only up to 64), the STATE values pinned by equalities; the
  * instance is kept while they stay the same. Its solve order is not
- * honoured (the solutions are the same), and one with soft constraints, a
- * dist or a RANDC variable is DVS_RANDOMIZE_ERROR (dvs_problem_validate
- * refuses it).
+ * honoured (the solutions are the same). Soft constraints are kept by
+ * priority; the values of dist and RANDC variables are drawn, then checked by
+ * solving. A RANDC variable over 64 bits is DVS_RANDOMIZE_ERROR
+ * (dvs_problem_validate refuses it).
  *
  * An expression over 64 bits whose variables are 64 bits or less, in a
  * problem that stays on CDCL (STATE or RANDC variables, soft constraints, a
  * dist, a solve order, or arrays), is narrowed to an equal one of 64 bits or
  * less where one exists (dvs_narrow.h). What cannot be narrowed is solved
- * the same way on bit-blast, with the STATE values pinned, when the problem
- * has no soft constraint, dist or RANDC variable; otherwise the call is
- * DVS_RANDOMIZE_ERROR (dvs_problem_validate refuses it).
+ * the same way on bit-blast.
  *
  * @param refs   dvs_handle_n_vars(h) entries.
  * @param modes  constraint_mode / rand_mode bits. The buffer format has none

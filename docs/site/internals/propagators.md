@@ -35,8 +35,8 @@ variables keep 64-bit bounds. The rules are the same for both.
 Variables of 65 to 128 bits keep their bounds as two 64-bit words, least
 significant first, and only a few propagators read them: a hard constraint
 comparing one with a constant or with another wide variable of its width and
-signedness, and `r == a + b` or `r == a - b` modulo 2^width. Compile refuses
-a problem that uses a wide variable any other way
+signedness, and `r == a + b` or `r == a - b` modulo 2^width. Compiling on a
+context refuses a problem that uses a wide variable any other way
 ({c:macro}`DVS_COMPILE_UNSUPPORTED_WIDTH`); the SMT-LIB2 front end and a
 handle then solve it on the bit-blaster. A
 wide variable of any width that is read only through slices within one 64-bit

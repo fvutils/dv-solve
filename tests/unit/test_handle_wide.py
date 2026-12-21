@@ -13,7 +13,7 @@ import ctypes
 import pytest
 
 from dv_solve.builder import SolveProblemBuilder
-from dv_solve.handle import (REF_SCALAR, REF_WORDS, RANDOMIZE_ERROR, RANDOMIZE_OK,
+from dv_solve.handle import (REF_SCALAR, REF_WORDS, RANDOMIZE_OK,
                              RANDOMIZE_UNSAT, SolveHandle, _Ref)
 from dv_solve.problem import (BIN_ADD, BIN_EQ, BIN_LT, BIN_NEQ, BIN_RSHIFT, VAR_RANDC,
                               VAR_STATE)
@@ -223,10 +223,13 @@ def _wide_with(kind):
 
 
 @pytest.mark.parametrize("kind", ["randc", "soft"])
-def test_wide_with_unsupported_features_is_an_error(kind):
-    """randc and soft constraints are not solved beside a wide variable yet:
-    the call fails rather than ignore them."""
-    assert _wide_with(kind).randomize(1)[0] == RANDOMIZE_ERROR
+def test_wide_with_randc_or_soft(kind):
+    """randc and soft constraints beside a wide variable are honoured."""
+    h = _wide_with(kind)
+    got = [h.randomize(s + 1) for s in range(4)]
+    assert all(rc == RANDOMIZE_OK and v[0] != 0 for rc, v, _ in got)
+    small = [v[1] for _, v, _ in got]
+    assert len(set(small)) == 4 if kind == "randc" else small == [3] * 4
 
 
 def test_narrow_ref_on_a_wide_var_reads_and_writes_its_width():

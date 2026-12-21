@@ -3557,14 +3557,18 @@ static PropResult _fire_in_set_64(Propagator *self, dvs_ctx_t *ctx) {
     uint32_t       n     = iself->n_elems;
     int64_t xlo = var_lo64(ctx,&ctx->vars[xid]), xhi = var_hi64(ctx,&ctx->vars[xid]);
 
-    int64_t new_lo = INT64_MAX, new_hi = INT64_MIN;
+    /* In x's own order: an unsigned 64-bit x has bounds and elements from 2^63
+     * up as negative int64s. */
+    const Variable *v = &ctx->vars[xid];
+    int have = 0;
+    int64_t new_lo = 0, new_hi = 0;
     for (uint32_t i = 0; i < n; i++) {
-        if (elems[i] >= xlo && elems[i] <= xhi) {
-            if (elems[i] < new_lo) new_lo = elems[i];
-            if (elems[i] > new_hi) new_hi = elems[i];
-        }
+        if (var_b_lt(v, elems[i], xlo) || var_b_gt(v, elems[i], xhi)) continue;
+        if (!have || var_b_lt(v, elems[i], new_lo)) new_lo = elems[i];
+        if (!have || var_b_gt(v, elems[i], new_hi)) new_hi = elems[i];
+        have = 1;
     }
-    if (new_lo == INT64_MAX) return PROP_CONFLICT;
+    if (!have) return PROP_CONFLICT;
 
     PropResult r;
     if ((r = ctx_tighten_lb64(ctx, xid, new_lo)) != PROP_OK) return r;

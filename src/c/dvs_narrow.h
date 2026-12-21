@@ -2,9 +2,8 @@
 #define DVS_NARROW_H
 /*
  * Narrowing of expressions wider than 64 bits over variables of 64 bits or
- * less (dvs_narrow.c, compiled as part of dvs_image.c). Needs only libc: the
- * writer runs it in dvs_problem_validate(), the runtime when a handle is
- * made, so the two agree on what is left.
+ * less (dvs_narrow.c, compiled as part of dvs_image.c). Needs only libc. The
+ * runtime runs it when a handle is made; what is left is solved on bit-blast.
  */
 #include <stddef.h>
 #include "dvs_problem.h"

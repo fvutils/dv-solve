@@ -4652,6 +4652,22 @@ static void _pin_inactive_assumptions(dvs_ctx_t *ctx) {
     }
 }
 
+/* Drop the learnt clauses: the set of active soft constraints changes. An
+ * assumption is a root bound, and a learnt clause drops its root literals, so
+ * one learnt under a soft constraint would outlive it as a hard one: a false
+ * UNSAT, or satisfiable softs dropped. Call it before the reset, which drops
+ * the trail's clause reasons. Inside a checkpoint scope the marks forget the
+ * dropped clauses too: a restore to a count of them would keep clauses learnt
+ * since in their slots. */
+static void _forget_learnt(dvs_ctx_t *ctx) {
+    if (!ctx->lcg || lcg_is_pristine((LCGCtx *)ctx->lcg)) return;
+    lcg_reset((LCGCtx *)ctx->lcg);
+    for (uint32_t i = 0; i < ctx->n_checkpoints; i++) {
+        ctx->checkpoints[i].n_clauses_at_cp = 0;
+        ctx->checkpoints[i].lcg_pristine = 1;
+    }
+}
+
 /* Additive re-add refinement (soft soundness).
  *
  * The subtractive loop in dvs_solver_solve stops at the *first* satisfiable kept-soft
@@ -4702,6 +4718,7 @@ static void _refine_readd_softs(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts) {
         last_pri = best_pri;
 
         dvs_soft_activate(ctx, (uint32_t)best);
+        _forget_learnt(ctx);
         _solver_reset(ctx);
         _pin_inactive_assumptions(ctx);
         if (ctx->pin_conflict || dvs_solver_propagate(ctx) == PROP_CONFLICT ||
@@ -4711,6 +4728,7 @@ static void _refine_readd_softs(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts) {
     }
     /* Materialize the final accepted set: the last trial may have been a revert,
      * leaving stale search state. The final mask was proven SAT, so this resolves. */
+    _forget_learnt(ctx);
     _solver_reset(ctx);
     _pin_inactive_assumptions(ctx);
     dvs_solver_propagate(ctx);
@@ -4885,8 +4903,10 @@ static dvs_result_t _solver_solve_relax(dvs_ctx_t *ctx, const dvs_solve_opts_t *
      * assumption vars are already [1,1] (compile or dvs_solver_reset restored them);
      * any var the previous call pinned to [0,0] was a direct live-write that
      * dvs_solver_reset has since undone from initial_vars. */
-    if (ctx->n_assumptions > 0)
+    if (ctx->n_assumptions > 0 && !dvs_soft_all_active(ctx)) {
+        _forget_learnt(ctx);
         dvs_soft_activate_all(ctx);
+    }
     /* Subtractive MaxSAT relaxation: drop the lowest-preference (highest priority
      * value) active soft on each UNSAT, re-propagate, retry.
      *
@@ -4945,6 +4965,7 @@ static dvs_result_t _solver_solve_relax(dvs_ctx_t *ctx, const dvs_solve_opts_t *
         /* Relax this assumption */
         dvs_soft_relax(ctx, worst_idx);
         relaxed_any = 1;
+        _forget_learnt(ctx);
 
         /* Reset solver to post-compile state, keeping the pins */
         _solver_reset(ctx);
@@ -5076,6 +5097,8 @@ void dvs_solver_reset(dvs_ctx_t *ctx) {
         ctx->n_root_pins = 0;
         if (ctx->lcg) lcg_reset((LCGCtx *)ctx->lcg);
     }
+    /* Learnt under relaxed soft constraints, which the next solve has. */
+    if (ctx && ctx->n_assumptions > 0 && !dvs_soft_all_active(ctx)) _forget_learnt(ctx);
     _solver_reset(ctx);
     if (ctx && ctx->oracle) dvs_oracle_on_reset(ctx);
 }

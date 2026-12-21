@@ -14,7 +14,10 @@
  * handle only passes on what dvs_handle_set_engine() asked for. The
  * bit-blast engine has no pins or value exclusion, and its resample ignores
  * soft constraints, dist weights and solve-order, so a problem with any of
- * them stays on CDCL (cdcl_only).
+ * them stays on CDCL (cdcl_only). What CDCL cannot take, a variable over 64
+ * bits or an expression that cannot be narrowed, wide_solve() bit-blasts:
+ * STATE values pinned, soft constraints kept by priority, dist and randc
+ * values drawn and checked by solving.
  *
  * randc: each RANDC value returned is excluded (dvs_solver_exclude_value,
  * which lasts across resets) and kept in the var's history. The cycle ends
@@ -37,6 +40,8 @@
 #include "dvs_tmpl.h"
 #include "dvs_bbsolver.h"
 #include "dvs_narrow.h"
+#include "dvs_bv.h"
+#include "dvs_sv.h"
 
 struct dvs_handle_s {
     dvs_problem_t *p;          /* the copied image                          */
@@ -95,8 +100,12 @@ struct dvs_handle_s {
                                 * is over 64 bits, or (wide_open) CDCL left
                                 * a constraint out of a problem bit-blast
                                 * can solve with the STATE values pinned   */
-    int             wide_bad;  /* and the problem has what bit-blast cannot
-                                * honour: randc, soft constraints, dist     */
+    int             wide_draw; /* the problem has randc or dist variables:
+                                * wide_draw() picks their values, anew on
+                                * each call                                 */
+    uint8_t        *wkeep;     /* n_softs flags, in softs_head order: the
+                                * soft constraints a call keeps             */
+    int             wkeep_ok;  /* wkeep is the answer for the pins in wkey  */
     uint32_t       *woff;      /* [n_vars + 1]: each var's first limb       */
     uint64_t       *wkey;      /* the pins `wbb` was built for: per var, a
                                 * pinned flag limb, then its limbs          */
@@ -125,7 +134,10 @@ static int wide_setup(dvs_handle_t *h) {
     h->woff[h->n_vars] = (uint32_t)nl;
     h->wkey = calloc(nl ? nl : 1, sizeof *h->wkey);
     h->wcur = calloc(nl ? nl : 1, sizeof *h->wcur);
-    return nl > UINT32_MAX || !h->wkey || !h->wcur ? -1 : 0;
+    free(h->wkeep);
+    h->wkeep = malloc(h->p->n_softs + 1);
+    h->wkeep_ok = 0;
+    return nl > UINT32_MAX || !h->wkey || !h->wcur || !h->wkeep ? -1 : 0;
 }
 
 /* Whether the problem stays on CDCL whatever it reads: STATE or RANDC
@@ -166,9 +178,8 @@ static dvs_handle_t *handle_new(const void *buf, size_t size, int top) {
         return NULL;
     }
     size_t psize = size;
-    /* What it cannot narrow stays as it is: dvs_problem_validate() refuses
-     * it when soft constraints, a dist or randc keep it from bit-blast, and
-     * otherwise solve_once hands the problem to wide_solve. */
+    /* What it cannot narrow stays as it is: solve_once hands the problem to
+     * wide_solve. */
     if (stays_on_cdcl(h->p) && !dvs_narrow_has_wide_decl(h->p)
             && dvs_narrow_problem(&h->p, &psize, NULL, 0) < 0) {
         dvs_handle_free(h);
@@ -197,7 +208,7 @@ static dvs_handle_t *handle_new(const void *buf, size_t size, int top) {
         dvs_handle_free(h);
         return NULL;
     }
-    int randc = 0;
+    h->wide_draw = h->p->n_dists != 0;
     for (dvs_expr_t r = h->p->vars_head; r != EXPR_NULL;) {
         VarSpec *vs = POOL_PTR(h->p, r);
         h->kind[vs->var_id] = vs->kind;
@@ -207,7 +218,7 @@ static dvs_handle_t *handle_new(const void *buf, size_t size, int top) {
         h->lo[vs->var_id] = vs->lo;
         h->hi[vs->var_id] = vs->hi;
         h->wide |= vs->width > 64;
-        randc |= vs->kind == DVS_VAR_RANDC;
+        h->wide_draw |= vs->kind == DVS_VAR_RANDC;
         h->cdcl_only |= vs->kind == DVS_VAR_STATE || vs->kind == DVS_VAR_RANDC
                         || vs->order != 0;
         r = vs->next;
@@ -215,7 +226,6 @@ static dvs_handle_t *handle_new(const void *buf, size_t size, int top) {
     h->cdcl_only |= h->p->n_softs != 0 || h->p->n_dists != 0;
     /* Solve order changes only which solution is drawn, never the set, so
      * the wide path solves an ordered problem (without the order). */
-    h->wide_bad = randc || h->p->n_softs != 0 || h->p->n_dists != 0;
     if (h->wide && wide_setup(h)) {
         dvs_handle_free(h);
         return NULL;
@@ -314,6 +324,7 @@ void dvs_handle_free(dvs_handle_t *h) {
     free(h->wp);
     free(h->woff);
     free(h->wkey);
+    free(h->wkeep);
     free(h->wcur);
     free(h->p);
     free(h);
@@ -505,12 +516,12 @@ static int handle_open(dvs_handle_t *h, int same_pins) {
 static int solve_once(dvs_handle_t *h, const dvs_ref_t *refs, uint64_t seed) {
     if (handle_open(h, pins_same(h, refs)) != 0) return DVS_RANDOMIZE_ERROR;
     if (h->compile_rc == DVS_COMPILE_UNSAT) return DVS_RANDOMIZE_UNSAT;
-    /* CDCL left a constraint out (one over 64 bits it could not narrow) of a
-     * problem it kept because of its STATE variables or solve order: solved
-     * on bit-blast with the STATE values pinned, as a wide problem is. Not
-     * with randc, soft constraints or dists, which bit-blast cannot honour,
-     * nor when the caller asked for CDCL. */
-    if (h->compile_rc > 0 && !h->wide_bad && h->engine != DVS_ENGINE_CDCL)
+    /* CDCL left a constraint out (one over 64 bits it could not narrow), or
+     * refused the problem for a width: solved on bit-blast with the STATE
+     * values pinned, as a wide problem is. Not when the caller asked for
+     * CDCL. */
+    if ((h->compile_rc > 0 || h->compile_rc == DVS_COMPILE_UNSUPPORTED_WIDTH)
+            && h->engine != DVS_ENGINE_CDCL)
         return RANDOMIZE_PINNED;
     if (h->compile_rc != DVS_COMPILE_OK) return DVS_RANDOMIZE_ERROR;
 
@@ -620,42 +631,647 @@ static void wide_drop(dvs_handle_t *h) {
     h->wp = NULL;
 }
 
-/* A copy of the problem with `var == value` added for each pinned var of
- * h->wcur; NULL when memory runs out. */
-static dvs_problem_t *wide_pinned(const dvs_handle_t *h) {
+/* The model's value of a variable of 64 bits or less. As the context's
+ * bit-blast engine does (dvs_engine.c): a variable no constraint reads may
+ * come back outside its declared bounds, and is then drawn between them from
+ * the seed. */
+static int wide_value(const dvs_handle_t *h, uint32_t v, uint64_t seed, uint64_t *l) {
+    int64_t x = 0;
+    uint64_t span = (uint64_t)h->hi[v] - (uint64_t)h->lo[v] + 1;   /* 0: all 2^64 */
+    if (dvs_bbsolver_value(h->wbb, v, &x) != 0
+            || (uint64_t)x - (uint64_t)h->lo[v] > span - 1) {
+        uint64_t r = mix64(seed * 0x9e3779b97f4a7c15ull + v + 1);
+        x = (int64_t)((uint64_t)h->lo[v] + (span ? r % span : r));
+    }
+    l[0] = (uint64_t)x;
+    limbs_fill(l, 1, h->width[v], 0);
+    return 0;
+}
+
+/* What a call adds to the problem beside the STATE pins: `var` is lo (hi
+ * NULL) or lies in lo..hi, n_limbs(width) limbs each. */
+typedef struct {
+    uint32_t        var;
+    const uint64_t *lo, *hi;
+} fact_t;
+
+/* A constraint `root` in q; -1 when it does not fit. */
+static int wide_assert(dvs_problem_t *q, dvs_expr_t root) {
+    return root == EXPR_NULL || problem_add_constraint(q, root) == EXPR_NULL ? -1 : 0;
+}
+
+static dvs_expr_t wide_const(const dvs_handle_t *h, dvs_problem_t *q, uint32_t v,
+                             const uint64_t *l) {
+    return expr_const_wide(q, n_limbs(h->width[v]), l, h->width[v], h->sgn[v]);
+}
+
+static int wide_fact(const dvs_handle_t *h, dvs_problem_t *q, uint32_t v,
+                     const uint64_t *lo, const uint64_t *hi) {
+    dvs_expr_t x = expr_var(q, v), a = wide_const(h, q, v, lo);
+    dvs_expr_t b = hi ? wide_const(h, q, v, hi) : a;
+    if (x == EXPR_NULL || a == EXPR_NULL || b == EXPR_NULL) return -1;
+    return wide_assert(q, hi ? expr_in_range(q, x, a, b) : expr_binary(q, DVS_BIN_EQ, x, a));
+}
+
+/* The declared bounds of a variable over 64 bits, as limbs of its width; 0
+ * when it is declared with no range (dvs_builder_add_var). */
+static int wide_range(const dvs_handle_t *h, uint32_t v, uint64_t *lo, uint64_t *hi) {
+    const uint32_t nl = n_limbs(h->width[v]);
+    const int s = h->sgn[v], no_lo = h->lo[v] == (s ? INT64_MIN : 0), no_hi = h->hi[v] == INT64_MAX;
+    if (h->width[v] <= 64 || (no_lo && no_hi)) return 0;
+    for (uint32_t i = 0; i < nl; i++) {
+        lo[i] = i ? (s && h->lo[v] < 0 ? ~0ull : 0) : (uint64_t)h->lo[v];
+        hi[i] = i ? (s && h->hi[v] < 0 ? ~0ull : 0) : (uint64_t)h->hi[v];
+    }
+    /* No bound on one side: the extreme of the type. */
+    const uint32_t top = h->width[v] - (s ? 1 : 0);
+    if (no_lo) { memset(lo, 0, nl * sizeof *lo); limbs_fill(lo, nl, top, s); }
+    if (no_hi) { memset(hi, 0xff, nl * sizeof *hi); limbs_fill(hi, nl, top, 0); }
+    limbs_fill(lo, nl, h->width[v], 0);
+    limbs_fill(hi, nl, h->width[v], 0);
+    return 1;
+}
+
+/* A copy of the problem to blast, NULL when memory runs out. Added to it: the
+ * STATE pins of h->wcur, the facts, the declared range of each variable over
+ * 64 bits (bit-blast keeps to it only where a constraint reads the variable),
+ * and with `excl` the randc values held.
+ * Its dists are dropped (a dist draws, it does not constrain), and its soft
+ * constraints too, those `keep` flags becoming hard; keep NULL: they stay.
+ * `room`: pool bytes for the caller. */
+static dvs_problem_t *wide_build(const dvs_handle_t *h, const uint8_t *keep, int excl,
+                                 const fact_t *f, uint32_t nf, uint64_t room) {
     const dvs_problem_t *p = h->p;
-    uint64_t extra = 0;
-    for (uint32_t v = 0; v < h->n_vars; v++)
-        if (h->declared[v] && h->wcur[h->woff[v]])
-            extra += 256 + 8 * (uint64_t)n_limbs(h->width[v]);
+    uint64_t extra = room + 64;
+    for (uint32_t v = 0; v < h->n_vars; v++) {
+        if (!h->declared[v]) continue;
+        if (h->wcur[h->woff[v]]) extra += 256 + 8 * (uint64_t)n_limbs(h->width[v]);
+        if (h->width[v] > 64) extra += 384 + 16 * (uint64_t)n_limbs(h->width[v]);
+        if (excl) extra += 256 + 64 * (uint64_t)h->n_hist[v];
+    }
+    for (uint32_t i = 0; i < nf; i++) extra += 384 + 16 * (uint64_t)n_limbs(h->width[f[i].var]);
+    if (keep) extra += 64 * (uint64_t)p->n_softs;
     const uint64_t cap = (uint64_t)p->pool.used + extra;
     if (cap > UINT32_MAX - 64) return NULL;
     dvs_problem_t *q = malloc(sizeof *q + (size_t)cap);
     if (!q) return NULL;
     memcpy(q, p, sizeof *q + p->pool.used);
     q->pool.capacity = (uint32_t)cap;
-    for (uint32_t v = 0; v < h->n_vars; v++) {
-        const uint64_t *k = &h->wcur[h->woff[v]];
-        if (!h->declared[v] || !k[0]) continue;
-        dvs_expr_t c = expr_const_wide(q, n_limbs(h->width[v]), k + 1, h->width[v], h->sgn[v]);
-        dvs_expr_t x = expr_var(q, v);
-        dvs_expr_t eq = c == EXPR_NULL || x == EXPR_NULL ? EXPR_NULL
-                                                        : expr_binary(q, DVS_BIN_EQ, x, c);
-        if (eq == EXPR_NULL || problem_add_constraint(q, eq) == EXPR_NULL) {
-            free(q);
-            return NULL;
+    q->dists_head = EXPR_NULL;
+    q->n_dists = 0;
+    int bad = 0;
+    if (keep) {
+        uint32_t i = 0;
+        for (dvs_expr_t r = p->n_softs ? p->softs_head : EXPR_NULL; r != EXPR_NULL && !bad; i++) {
+            const SoftSpec *ss = POOL_PTR(p, r);
+            if (keep[i]) bad = wide_assert(q, ss->root);
+            r = ss->next;
         }
+        q->softs_head = EXPR_NULL;
+        q->n_softs = 0;
     }
+    for (uint32_t v = 0; v < h->n_vars && !bad; v++) {
+        if (!h->declared[v]) continue;
+        const uint64_t *k = &h->wcur[h->woff[v]];
+        if (k[0]) bad = wide_fact(h, q, v, k + 1, NULL);
+        if (h->width[v] > 64 && !(h->lo[v] == (h->sgn[v] ? INT64_MIN : 0) && h->hi[v] == INT64_MAX)) {
+            uint64_t *b = malloc(2 * (size_t)n_limbs(h->width[v]) * sizeof *b);
+            bad |= !b || (wide_range(h, v, b, b + n_limbs(h->width[v]))
+                          && wide_fact(h, q, v, b, b + n_limbs(h->width[v])));
+            free(b);
+        }
+        if (!excl || !h->n_hist[v] || bad) continue;
+        dvs_expr_t *e = malloc(h->n_hist[v] * sizeof *e);
+        if (!e) { bad = 1; break; }
+        for (uint32_t i = 0; i < h->n_hist[v]; i++) {
+            const uint64_t l = (uint64_t)h->hist[v][i];
+            e[i] = wide_const(h, q, v, &l);
+            bad |= e[i] == EXPR_NULL;
+        }
+        dvs_expr_t x = expr_var(q, v);
+        dvs_expr_t in = bad || x == EXPR_NULL ? EXPR_NULL
+                                              : expr_in_set(q, x, h->n_hist[v], e);
+        free(e);
+        bad = in == EXPR_NULL || wide_assert(q, expr_unary(q, DVS_UN_NOT, in));
+    }
+    for (uint32_t i = 0; i < nf && !bad; i++) bad = wide_fact(h, q, f[i].var, f[i].lo, f[i].hi);
+    if (bad) { free(q); return NULL; }
     return q;
 }
 
+/* Solve wide_build's problem. On SAT it becomes the handle's instance, whose
+ * model the call reads. `again`: later calls will resample it. */
+static int wide_try(dvs_handle_t *h, const uint8_t *keep, int excl, const fact_t *f,
+                    uint32_t nf, uint64_t seed, int again) {
+    dvs_problem_t *q = wide_build(h, keep, excl, f, nf, 0);
+    dvs_bbsolver_t *bb = q ? dvs_bbsolver_new(NULL, q) : NULL;
+    if (!bb) { free(q); return DVS_BB_ERROR; }
+    if (again) dvs_bbsolver_set_resample(bb, 1);
+    int rc = dvs_bbsolver_check(bb, seed);
+    if (rc != DVS_BB_SAT) {
+        dvs_bbsolver_free(bb);
+        free(q);
+        return rc;
+    }
+    wide_drop(h);
+    h->wp = q;
+    h->wbb = bb;
+    return rc;
+}
+
+/* The soft constraints to keep, by priority, into h->wkeep (the relaxation of
+ * dvs_solver_solve); UNSAT when the hard constraints have no solution. */
+static int wide_softs(dvs_handle_t *h, int excl, uint64_t seed) {
+    dvs_problem_t *q = wide_build(h, NULL, excl, NULL, 0, 0);
+    if (!q) return DVS_BB_ERROR;
+    dvs_bbsolver_t *bb = NULL;
+    int rc = dvs_bbsolver_check_maxsat(NULL, q, seed, &bb, h->wkeep, h->p->n_softs);
+    if (bb) dvs_bbsolver_free(bb);
+    free(q);
+    return rc;
+}
+
+/* ---- Drawing randc and dist values --------------------------------- */
+
+/* One dist entry in the variable's domain: lo..hi, n_limbs(width) limbs. */
+typedef struct {
+    uint64_t *lo, *hi;
+    uint64_t  weight;          /* of the whole range */
+} draw_ent_t;
+
+typedef struct {
+    uint32_t    var;
+    uint8_t     randc, late;   /* late: its dist reads RAND values          */
+    uint8_t     done;
+    draw_ent_t *ent;
+    uint32_t    n_ent;
+    uint64_t   *val;           /* the value drawn                           */
+} draw_t;
+
+typedef struct mblk { struct mblk *next; } mblk_t;   /* 16 bytes, then the data */
+
+typedef struct {
+    dvs_handle_t *h;
+    uint64_t      seed, rng;
+    mblk_t       *mem;
+    draw_t       *d;
+    uint32_t      n_d;
+    fact_t       *f;           /* settled                                   */
+    uint32_t      n_f;
+    int           excl;        /* the randc histories are constraints       */
+} draws_t;
+
+static void *dr_alloc(draws_t *D, size_t n) {
+    mblk_t *b = calloc(1, 16 + n);
+    if (!b) return NULL;
+    b->next = D->mem;
+    D->mem = b;
+    return (char *)b + 16;
+}
+
+static uint64_t dr_rand(draws_t *D) { return mix64(D->rng += 0x9e3779b97f4a7c15ull); }
+
+/* r: uniform in lo..hi (width w, wrapping). */
+static void dr_uniform(draws_t *D, uint64_t *r, const uint64_t *lo, const uint64_t *hi,
+                       uint32_t w) {
+    const uint32_t nl = n_limbs(w);
+    uint64_t *span = dr_alloc(D, nl * sizeof *span);
+    if (!span) { dvs_bv_copy(r, lo, w); return; }
+    dvs_bv_sub(span, hi, lo, w);
+    uint32_t bits = w;
+    while (bits && !limb_bit(span, bits - 1)) bits--;
+    for (int t = 0;; t++) {
+        for (uint32_t i = 0; i < nl; i++) r[i] = dr_rand(D);
+        limbs_fill(r, nl, t < 64 || !bits ? bits : bits - 1, 0);
+        if (dvs_bv_ucmp(r, span, w) <= 0) break;
+    }
+    dvs_bv_add(r, r, lo, w);
+}
+
+/* A value of randc variable v not in its history, uniformly; -1: none. */
+static int dr_randc(draws_t *D, uint32_t v, uint64_t *val) {
+    const dvs_handle_t *h = D->h;
+    const uint64_t lo = (uint64_t)h->lo[v], span = (uint64_t)h->hi[v] - lo;
+    const uint32_t nh = h->n_hist[v];
+    uint64_t x = 0;
+    int found = 0;
+    if (nh > span) return -1;
+    for (int t = 0; t < 16 && !found; t++) {
+        x = span == UINT64_MAX ? dr_rand(D) : dr_rand(D) % (span + 1);
+        found = 1;
+        for (uint32_t i = 0; i < nh && found; i++) found = (uint64_t)h->hist[v][i] - lo != x;
+    }
+    if (!found) {
+        /* Most are held, so the domain is small: the k-th that is not. */
+        uint8_t *held = calloc((size_t)(span / 8 + 1), 1);
+        if (!held) return -1;
+        for (uint32_t i = 0; i < nh; i++) {
+            uint64_t o = (uint64_t)h->hist[v][i] - lo;
+            if (o <= span) held[o / 8] |= (uint8_t)(1u << (o % 8));
+        }
+        uint64_t left = 0;
+        for (uint64_t o = 0; o <= span; o++) left += !((held[o / 8] >> (o % 8)) & 1);
+        uint64_t k = left ? dr_rand(D) % left : 0;
+        for (uint64_t o = 0; o <= span && left && !found; o++)
+            if (!((held[o / 8] >> (o % 8)) & 1) && k-- == 0) { x = o; found = 1; }
+        free(held);
+        if (!found) return -1;
+    }
+    val[0] = lo + x;
+    limbs_fill(val, 1, h->width[v], 0);
+    return 0;
+}
+
+/* Draw a value for `d`: -1 when it has none to draw. */
+static int dr_value(draws_t *D, draw_t *d) {
+    if (d->randc) return dr_randc(D, d->var, d->val);
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < d->n_ent; i++) total += d->ent[i].weight;
+    if (!total) return -1;
+    uint64_t roll = dr_rand(D) % total;
+    uint32_t i = 0;
+    while (roll >= d->ent[i].weight) roll -= d->ent[i++].weight;
+    dr_uniform(D, d->val, d->ent[i].lo, d->ent[i].hi, D->h->width[d->var]);
+    return 0;
+}
+
+/* `x` of type (w, s), compared with variable v, as a signed value of cw bits
+ * (more than either has): what v must equal to match it. */
+static void dr_conv(draws_t *D, uint64_t *r, uint32_t cw, const uint64_t *x, uint32_t w, int s,
+                    uint32_t v) {
+    const uint32_t vw = D->h->width[v];
+    uint64_t *t = w <= vw ? dr_alloc(D, n_limbs(vw) * sizeof *t) : NULL;
+    if (t) {
+        (s ? dvs_bv_sext : dvs_bv_zext)(t, vw, x, w);
+        x = t; w = vw; s = D->h->sgn[v];
+    }
+    (s ? dvs_bv_sext : dvs_bv_zext)(r, cw, x, w);
+}
+
+/* Add the entry lo..hi (types (lw, ls), (hw, hs)) to `d`, clipped to the
+ * variable's domain. */
+static int dr_entry(draws_t *D, draw_t *d, const uint64_t *lo, uint32_t lw, int ls,
+                    const uint64_t *hi, uint32_t hw, int hs, uint32_t weight, int per_value,
+                    uint32_t n_all) {
+    const dvs_handle_t *h = D->h;
+    const uint32_t v = d->var, w = h->width[v];
+    if (!weight) return 0;
+    uint32_t cw = w > lw ? w : lw;
+    if (hw > cw) cw = hw;
+    cw += 2;
+    const uint32_t nc = n_limbs(cw);
+    uint64_t *b = dr_alloc(D, 6 * (size_t)nc * sizeof *b);
+    if (!b) return -1;
+    uint64_t *l = b, *u = b + nc, *dl = b + 2 * nc, *dh = b + 3 * nc, *n = b + 4 * nc;
+    dr_conv(D, l, cw, lo, lw, ls, v);
+    dr_conv(D, u, cw, hi, hw, hs, v);
+    if (w <= 64) {
+        const uint64_t a = (uint64_t)h->lo[v], z = (uint64_t)h->hi[v];
+        (h->sgn[v] ? dvs_bv_sext : dvs_bv_zext)(dl, cw, &a, w);
+        (h->sgn[v] ? dvs_bv_sext : dvs_bv_zext)(dh, cw, &z, w);
+    } else {
+        dvs_bv_zero(dl, cw);
+        dvs_bv_zero(dh, cw);
+        limbs_fill(dh, nc, 0, 1);
+        limbs_fill(dh, nc, w - (h->sgn[v] ? 1 : 0), 0);
+        if (h->sgn[v]) dvs_bv_not(dl, dh, cw);
+        if (wide_range(h, v, n, n + nc)) {
+            (h->sgn[v] ? dvs_bv_sext : dvs_bv_zext)(dl, cw, n, w);
+            (h->sgn[v] ? dvs_bv_sext : dvs_bv_zext)(dh, cw, n + nc, w);
+        }
+    }
+    if (dvs_bv_scmp(l, dl, cw) < 0) l = dl;
+    if (dvs_bv_scmp(u, dh, cw) > 0) u = dh;
+    if (dvs_bv_scmp(l, u, cw) > 0) return 0;
+    draw_ent_t *e = &d->ent[d->n_ent++];
+    e->weight = weight;
+    if (per_value) {
+        /* weight * (hi - lo + 1), kept small enough that a sum cannot wrap */
+        const uint64_t most = (UINT64_MAX >> 1) / n_all;
+        dvs_bv_sub(n, u, l, cw);
+        int big = n[0] >= most;
+        for (uint32_t i = 1; i < nc; i++) big |= n[i] != 0;
+        e->weight = big || (n[0] + 1) > most / weight ? most : (n[0] + 1) * weight;
+    }
+    limbs_fill(l, nc, w, 0);
+    limbs_fill(u, nc, w, 0);
+    e->lo = l;
+    e->hi = u;
+    return 0;
+}
+
+typedef struct { uint32_t w; uint8_t s; uint64_t *l; } ex_val_t;
+
+/* The values of a dist's guard and entry expressions, the variables they
+ * read being pinned by the facts: solved, as `aux == expression`, in a
+ * problem with no other constraint. */
+static int dr_eval(draws_t *D, const DistSpec *ds, ex_val_t *out) {
+    dvs_handle_t *h = D->h;
+    const uint32_t n = dist_spec_n_exprs(ds);
+    /* The facts, and per expression a variable and an equality. The pins are
+     * added a second time below, once the constraints are gone. */
+    uint64_t room = 384 * (uint64_t)n + 384 * (uint64_t)h->n_vars
+                    + 16 * (uint64_t)h->woff[h->n_vars];
+    for (uint32_t i = 0; i < D->n_f; i++)
+        room += 384 + 16 * (uint64_t)n_limbs(h->width[D->f[i].var]);
+    dvs_problem_t *q = wide_build(h, NULL, 0, NULL, 0, room);
+    dvs_bbsolver_t *bb = NULL;
+    int rc = -1;
+    if (!q) return -1;
+    q->constraints_head = q->softs_head = q->allDiff_head = EXPR_NULL;
+    q->n_constraints = q->n_softs = q->n_alldiffs = 0;
+    for (uint32_t v = 0; v < h->n_vars; v++)
+        if (h->declared[v] && h->wcur[h->woff[v]]
+                && wide_fact(h, q, v, &h->wcur[h->woff[v] + 1], NULL))
+            goto out;
+    for (uint32_t i = 0; i < D->n_f; i++)
+        if (!D->f[i].hi && wide_fact(h, q, D->f[i].var, D->f[i].lo, NULL)) goto out;
+    for (uint32_t i = 0; i < n; i++) {
+        dvs_expr_t e = dist_spec_expr(ds, i);
+        ex_val_t *o = &out[i];
+        if (e == EXPR_NULL) continue;
+        if (dvs_sv_expr_type(q, e, &o->w, &o->s)) goto out;
+        const int64_t lo = !o->s ? 0 : o->w >= 64 ? INT64_MIN : -(int64_t)(1ull << (o->w - 1));
+        const int64_t hi = o->w > 64  ? INT64_MAX
+                           : o->s     ? (int64_t)((1ull << (o->w - 1)) - 1)
+                           : o->w < 64 ? (int64_t)((1ull << o->w) - 1) : -1;
+        if (problem_add_var(q, h->n_vars + i, o->w, o->s, lo, hi) == EXPR_NULL) goto out;
+        dvs_expr_t x = expr_var(q, h->n_vars + i);
+        if (x == EXPR_NULL || wide_assert(q, expr_binary(q, DVS_BIN_EQ, x, e))) goto out;
+    }
+    if (!(bb = dvs_bbsolver_new(NULL, q)) || dvs_bbsolver_check(bb, 1) != DVS_BB_SAT) goto out;
+    for (uint32_t i = 0; i < n; i++) {
+        ex_val_t *o = &out[i];
+        if (!o->w) continue;
+        if (!(o->l = dr_alloc(D, n_limbs(o->w) * sizeof *o->l))) goto out;
+        if (o->w > 64 ? dvs_bbsolver_value_wide(bb, h->n_vars + i, o->l, n_limbs(o->w)) != 0
+                      : dvs_bbsolver_value(bb, h->n_vars + i, (int64_t *)o->l) != 0)
+            goto out;
+        limbs_fill(o->l, n_limbs(o->w), o->w, 0);
+    }
+    rc = 0;
+out:
+    if (bb) dvs_bbsolver_free(bb);
+    free(q);
+    return rc;
+}
+
+/* The entries of d's distribution as this call has them: the first added one
+ * on the variable whose guard holds and that has a weight. */
+static int dr_entries(draws_t *D, draw_t *d) {
+    const dvs_problem_t *p = D->h->p;
+    d->n_ent = 0;
+    uint32_t n = 0, k = 0;
+    for (dvs_expr_t r = p->dists_head; r != EXPR_NULL; r = ((const DistSpec *)POOL_PTR(p, r))->next)
+        n += ((const DistSpec *)POOL_PTR(p, r))->var_id == d->var;
+    const DistSpec **ds = dr_alloc(D, (n + 1) * sizeof *ds);
+    if (!ds) return -1;
+    for (dvs_expr_t r = p->dists_head; r != EXPR_NULL;) {
+        const DistSpec *s = POOL_PTR(p, r);
+        if (s->var_id == d->var) ds[k++] = s;     /* newest first */
+        r = s->next;
+    }
+    while (k-- > 0 && !d->n_ent) {
+        const uint32_t ne = ds[k]->n_entries;
+        if (!(d->ent = dr_alloc(D, (ne + 1) * sizeof *d->ent))) return -1;
+        if (!ds[k]->has_exprs) {
+            const dvs_dist_entry_t *e = (const dvs_dist_entry_t *)(ds[k] + 1);
+            for (uint32_t i = 0; i < ne; i++) {
+                const uint64_t lo = (uint64_t)e[i].lo, hi = (uint64_t)e[i].hi;
+                if (dr_entry(D, d, &lo, 64, 1, &hi, 64, 1, e[i].weight, e[i].is_per_value, ne))
+                    return -1;
+            }
+            continue;
+        }
+        ex_val_t *x = dr_alloc(D, dist_spec_n_exprs(ds[k]) * sizeof *x);
+        if (!x || dr_eval(D, ds[k], x)) return -1;
+        if (x[0].w && dvs_bv_is_zero(x[0].l, x[0].w)) continue;
+        const dvs_dist_entry_ex_t *e = (const dvs_dist_entry_ex_t *)(ds[k] + 1);
+        for (uint32_t i = 0; i < ne; i++) {
+            const ex_val_t *lo = &x[1 + 3 * i], *hi = lo + 1, *w = lo + 2;
+            uint64_t wt = w->l[0];
+            if (w->s && limb_bit(w->l, w->w - 1)) wt = 0;
+            else for (uint32_t j = 1; j < n_limbs(w->w); j++) if (w->l[j]) wt = UINT32_MAX;
+            if (wt > UINT32_MAX) wt = UINT32_MAX;
+            if (dr_entry(D, d, lo->l, lo->w, lo->s, hi->l, hi->w, hi->s, (uint32_t)wt,
+                         e[i].is_per_value, ne))
+                return -1;
+        }
+    }
+    return 0;
+}
+
+static fact_t dr_fact(uint32_t v, const uint64_t *lo, const uint64_t *hi) {
+    fact_t f = { v, lo, hi };
+    return f;
+}
+
+/* The settled facts and one more: kept when there is a solution. */
+static int dr_try(draws_t *D, fact_t f) {
+    D->f[D->n_f] = f;
+    int rc = wide_try(D->h, D->h->wkeep, D->excl, D->f, D->n_f + 1, dr_rand(D) | 1, 0);
+    if (rc == DVS_BB_SAT) D->n_f++;
+    return rc;
+}
+
+/* Settle variable `d`: the value it has drawn, else other draws, else (a
+ * dist) any value of an entry, its entries tried by weight, else nothing:
+ * the solver picks. An undecided try counts as one that failed. 0, or -1. */
+#define DRAW_TRIES 8
+static int dr_settle(draws_t *D, draw_t *d) {
+    const uint32_t nl = n_limbs(D->h->width[d->var]);
+    d->done = 1;
+    for (int t = 0; t < DRAW_TRIES; t++) {
+        if (t) {
+            if (!(d->val = dr_alloc(D, nl * sizeof *d->val))) return -1;
+            if (dr_value(D, d)) return 0;
+        }
+        int rc = dr_try(D, dr_fact(d->var, d->val, NULL));
+        if (rc == DVS_BB_SAT) return 0;
+        if (rc == DVS_BB_ERROR) return -1;
+    }
+    for (;;) {
+        uint64_t total = 0;
+        for (uint32_t i = 0; i < d->n_ent; i++) total += d->ent[i].weight;
+        if (!total) return 0;
+        uint64_t roll = dr_rand(D) % total;
+        uint32_t i = 0;
+        while (roll >= d->ent[i].weight) roll -= d->ent[i++].weight;
+        int rc = dr_try(D, dr_fact(d->var, d->ent[i].lo, d->ent[i].hi));
+        if (rc == DVS_BB_SAT) return 0;
+        if (rc == DVS_BB_ERROR) return -1;
+        d->ent[i].weight = 0;
+    }
+}
+
+/* The variables to draw, in order: randc ones, then those with a dist. */
+static int dr_open(draws_t *D) {
+    dvs_handle_t *h = D->h;
+    const dvs_problem_t *p = h->p;
+    D->d = dr_alloc(D, (h->n_vars + 1) * sizeof *D->d);
+    D->f = dr_alloc(D, 2 * ((size_t)h->n_vars + 1) * sizeof *D->f);
+    uint8_t *has = dr_alloc(D, h->n_vars + 1);   /* 1: a dist, 2: a late one */
+    if (!D->d || !D->f || !has) return -1;
+    for (dvs_expr_t r = p->n_dists ? p->dists_head : EXPR_NULL; r != EXPR_NULL;) {
+        const DistSpec *ds = POOL_PTR(p, r);
+        uint32_t one;
+        if (ds->var_id >= h->n_vars || !h->declared[ds->var_id]) return -1;
+        has[ds->var_id] |= ds->has_exprs && dvs_dist_rand_reads(p, ds, h->kind, &one, 1) ? 3 : 1;
+        r = ds->next;
+    }
+    for (int randc = 1; randc >= 0; randc--)
+        for (uint32_t v = 0; v < h->n_vars; v++) {
+            if (!h->declared[v] || h->wcur[h->woff[v]]) continue;
+            if (randc ? h->kind[v] != DVS_VAR_RANDC : h->kind[v] == DVS_VAR_RANDC || !has[v])
+                continue;
+            draw_t *d = &D->d[D->n_d++];
+            d->var = v;
+            d->randc = (uint8_t)randc;
+            d->late = !randc && (has[v] & 2);
+            if (!(d->val = dr_alloc(D, n_limbs(h->width[v]) * sizeof *d->val))) return -1;
+        }
+    return 0;
+}
+
+/* Pin the RAND variables d's dist reads to the model's values. Returns 1 when
+ * one of them is still to be drawn itself, -1 on failure. */
+static int dr_pin_reads(draws_t *D, const draw_t *d) {
+    dvs_handle_t *h = D->h;
+    const dvs_problem_t *p = h->p;
+    uint32_t *rd = dr_alloc(D, (h->n_vars + 1) * sizeof *rd);
+    uint8_t *seen = dr_alloc(D, h->n_vars + 1);
+    if (!rd || !seen) return -1;
+    for (int pin = 0; pin < 2; pin++)
+        for (dvs_expr_t r = p->dists_head; r != EXPR_NULL;) {
+            const DistSpec *ds = POOL_PTR(p, r);
+            r = ds->next;
+            if (ds->var_id != d->var || !ds->has_exprs) continue;
+            uint32_t n = dvs_dist_rand_reads(p, ds, h->kind, rd, h->n_vars);
+            for (uint32_t i = 0; i < n && i < h->n_vars; i++) {
+                const uint32_t v = rd[i];
+                if (!pin) {
+                    for (uint32_t k = 0; k < D->n_d; k++)
+                        if (D->d[k].var == v && !D->d[k].done) return 1;
+                    continue;
+                }
+                int fixed = seen[v];
+                seen[v] = 1;
+                for (uint32_t k = 0; k < D->n_f && !fixed; k++)
+                    fixed = D->f[k].var == v && !D->f[k].hi;
+                if (fixed) continue;
+                uint64_t *l = dr_alloc(D, n_limbs(h->width[v]) * sizeof *l);
+                if (!l) return -1;
+                if (h->width[v] > 64
+                        ? dvs_bbsolver_value_wide(h->wbb, v, l, n_limbs(h->width[v])) != 0
+                        : wide_value(h, v, D->seed, l) != 0)
+                    return -1;
+                D->f[D->n_f++] = dr_fact(v, l, NULL);
+            }
+        }
+    return 0;
+}
+
+/* Solve with the randc and dist variables drawn. DVS_BB_*; on SAT the
+ * handle's instance has the model. */
+static int wide_drawn(dvs_handle_t *h, uint64_t seed, int same_pins) {
+    draws_t Dv = { 0 }, *D = &Dv;
+    D->h = h;
+    D->seed = seed;
+    D->rng = mix64(seed ^ 0x5851f42d4c957f2dull);
+    int rc = DVS_BB_ERROR, held = 0, randc = 0;
+    if (dr_open(D)) goto out;
+    for (uint32_t v = 0; v < h->n_vars; v++) {
+        held |= h->n_hist[v] != 0;
+        randc |= h->declared[v] && h->kind[v] == DVS_VAR_RANDC;
+    }
+    /* A solution with every soft constraint and every value drawn is the
+     * answer the steps below would reach, in one solve. */
+    if (!same_pins || randc || !h->wkeep_ok) {
+        memset(h->wkeep, 1, h->p->n_softs);
+        h->wkeep_ok = 0;
+    }
+    uint32_t n = 0;
+    int spent = 0;
+    for (uint32_t i = 0; i < D->n_d; i++) {
+        draw_t *d = &D->d[i];
+        if (d->late) continue;
+        if (!d->randc && dr_entries(D, d)) goto out;
+        if (dr_value(D, d)) { spent |= d->randc; d->done = 1; continue; }
+        D->f[n++] = dr_fact(d->var, d->val, NULL);
+    }
+    rc = spent ? DVS_BB_UNSAT : wide_try(h, h->wkeep, 0, D->f, n, seed, 0);
+    if (rc == DVS_BB_SAT) {
+        D->n_f = n;
+        for (uint32_t i = 0; i < D->n_d; i++) D->d[i].done |= !D->d[i].late;
+    } else {
+        D->excl = held;
+        if (!h->wkeep_ok) {
+            rc = wide_try(h, h->wkeep, D->excl, NULL, 0, seed, 0);
+            if (rc == DVS_BB_UNSAT && h->p->n_softs) {
+                rc = wide_softs(h, D->excl, seed);
+                if (rc == DVS_BB_SAT) rc = wide_try(h, h->wkeep, D->excl, NULL, 0, seed, 0);
+            }
+        } else {
+            rc = wide_try(h, h->wkeep, D->excl, NULL, 0, seed, 0);
+        }
+        if (rc != DVS_BB_SAT) goto out;
+        for (uint32_t i = 0; i < D->n_d; i++)
+            if (!D->d[i].late && !D->d[i].done && dr_settle(D, &D->d[i])) {
+                rc = DVS_BB_ERROR;
+                goto out;
+            }
+    }
+    h->wkeep_ok = !randc;
+    /* The dists that read RAND values, each once what it reads is settled
+     * (validate and compile refuse a cycle). */
+    for (int more = 1; more;) {
+        more = 0;
+        for (uint32_t i = 0; i < D->n_d; i++) {
+            draw_t *d = &D->d[i];
+            if (d->done) continue;
+            int w = dr_pin_reads(D, d);
+            if (w > 0) continue;
+            if (w < 0 || dr_entries(D, d)) { rc = DVS_BB_ERROR; goto out; }
+            more = 1;
+            d->done = 1;
+            if (dr_value(D, d) == 0 && dr_settle(D, d)) { rc = DVS_BB_ERROR; goto out; }
+        }
+    }
+out:
+    while (D->mem) { mblk_t *b = D->mem->next; free(D->mem); D->mem = b; }
+    return rc;
+}
+
+/* Hold the randc values of this call; a variable whose every value has come
+ * up starts its next cycle. */
+static void wide_hold(dvs_handle_t *h) {
+    for (uint32_t v = 0; v < h->n_vars; v++) {
+        if (!h->declared[v] || h->kind[v] != DVS_VAR_RANDC) continue;
+        if (h->n_hist[v] >= (uint64_t)h->hi[v] - (uint64_t)h->lo[v]) {
+            h->n_hist[v] = 0;
+            continue;
+        }
+        if (h->n_hist[v] == h->cap_hist[v]) {
+            uint32_t cap = h->cap_hist[v] ? 2 * h->cap_hist[v] : 16;
+            int64_t *n = realloc(h->hist[v], cap * sizeof *n);
+            if (!n) { h->n_hist[v] = 0; continue; }
+            h->hist[v] = n;
+            h->cap_hist[v] = cap;
+        }
+        uint64_t x = h->wcur[h->woff[v] + 1];
+        if (h->sgn[v] && h->width[v] < 64 && (x >> (h->width[v] - 1)) & 1) x |= ~0ull << h->width[v];
+        h->hist[v][h->n_hist[v]++] = (int64_t)x;
+    }
+}
+
 /* Solve a problem with a variable over 64 bits once, and write the RAND
- * values on OK. A new instance is built when the STATE values differ from
- * those of the last one; otherwise the last one is resampled. */
+ * values on OK. Without randc or a dist, a new instance is built when the
+ * STATE values differ from those of the last one; otherwise the last one is
+ * resampled. */
 static int wide_solve(dvs_handle_t *h, const dvs_ref_t *refs, uint64_t seed) {
-    if (h->wide_bad) return DVS_RANDOMIZE_ERROR;
     for (uint32_t v = 0; v < h->n_vars; v++) {
         if (!h->declared[v]) continue;
+        if (h->kind[v] == DVS_VAR_RANDC && h->width[v] > 64) return DVS_RANDOMIZE_ERROR;
         uint64_t *k = &h->wcur[h->woff[v]];
         memset(k, 0, (h->woff[v + 1] - h->woff[v]) * sizeof *k);
         if (h->kind[v] != DVS_VAR_STATE || !refs[v].addr) continue;
@@ -664,52 +1280,52 @@ static int wide_solve(dvs_handle_t *h, const dvs_ref_t *refs, uint64_t seed) {
     }
     const size_t nk = h->woff[h->n_vars];
     if (!seed) seed = 0x9e3779b97f4a7c15ull;
-    if (h->wbb && memcmp(h->wkey, h->wcur, nk * sizeof *h->wkey) == 0) {
-        if (h->wrc == DVS_BB_UNSAT) return DVS_RANDOMIZE_UNSAT;
+    const int same = h->wrc != 0 && memcmp(h->wkey, h->wcur, nk * sizeof *h->wkey) == 0;
+    if (h->wide_draw) {
+        if (dvs_problem_dist_order(h->p, NULL, NULL, 0) < 0) return DVS_RANDOMIZE_ERROR;
+        h->wrc = wide_drawn(h, seed, same);
+        int held = 0;
+        for (uint32_t v = 0; v < h->n_vars && h->wrc == DVS_BB_UNSAT; v++) {
+            held |= h->n_hist[v] != 0;
+            h->n_hist[v] = 0;
+        }
+        /* The randc cycle is over: the next one starts. */
+        if (held) h->wrc = wide_drawn(h, seed, 0);
+    } else if (same && h->wrc == DVS_BB_UNSAT) {
+        return DVS_RANDOMIZE_UNSAT;
+    } else if (same && h->wbb) {
         if (dvs_bbsolver_resample(h->wbb, seed) != 0) return DVS_RANDOMIZE_ERROR;
     } else {
         wide_drop(h);
-        h->wp = wide_pinned(h);
-        h->wbb = h->wp ? dvs_bbsolver_new(NULL, h->wp) : NULL;
-        if (!h->wbb) {
-            wide_drop(h);
-            return DVS_RANDOMIZE_ERROR;
+        if (h->p->n_softs) memset(h->wkeep, 1, h->p->n_softs);
+        h->wrc = wide_try(h, h->wkeep, 0, NULL, 0, seed, 1);
+        if (h->wrc == DVS_BB_UNSAT && h->p->n_softs) {
+            h->wrc = wide_softs(h, 0, seed);
+            if (h->wrc == DVS_BB_SAT) h->wrc = wide_try(h, h->wkeep, 0, NULL, 0, seed, 1);
         }
-        dvs_bbsolver_set_resample(h->wbb, 1);
-        h->wrc = dvs_bbsolver_check(h->wbb, seed);
-        if (h->wrc != DVS_BB_SAT && h->wrc != DVS_BB_UNSAT) {
-            wide_drop(h);
-            return DVS_RANDOMIZE_ERROR;
-        }
-        memcpy(h->wkey, h->wcur, nk * sizeof *h->wkey);
-        if (h->wrc == DVS_BB_UNSAT) return DVS_RANDOMIZE_UNSAT;
     }
+    if (h->wrc != DVS_BB_SAT && h->wrc != DVS_BB_UNSAT) {
+        wide_drop(h);
+        h->wrc = 0;
+        h->wkeep_ok = 0;
+        return DVS_RANDOMIZE_ERROR;
+    }
+    memcpy(h->wkey, h->wcur, nk * sizeof *h->wkey);
+    if (h->wrc == DVS_BB_UNSAT) return DVS_RANDOMIZE_UNSAT;
     /* Read every value before writing any: a ref may alias a STATE input. */
     for (uint32_t v = 0; v < h->n_vars; v++) {
-        if (!h->declared[v] || !refs[v].addr) continue;
-        if (h->kind[v] != DVS_VAR_RAND) continue;
+        if (!h->declared[v]) continue;
+        if (h->kind[v] != DVS_VAR_RANDC && (h->kind[v] != DVS_VAR_RAND || !refs[v].addr)) continue;
         uint64_t *l = &h->wcur[h->woff[v] + 1];
         const uint32_t w = h->width[v];
-        if (w > 64) {
-            if (dvs_bbsolver_value_wide(h->wbb, v, l, n_limbs(w)) != 0)
-                return DVS_RANDOMIZE_ERROR;
-            continue;
-        }
-        /* As the context's bit-blast engine does (dvs_engine.c): a variable
-         * no constraint reads may come back outside its declared bounds, and
-         * is then drawn between them from the seed. */
-        int64_t x = 0;
-        uint64_t span = (uint64_t)h->hi[v] - (uint64_t)h->lo[v] + 1;   /* 0: all 2^64 */
-        if (dvs_bbsolver_value(h->wbb, v, &x) != 0
-                || (uint64_t)x - (uint64_t)h->lo[v] > span - 1) {
-            uint64_t r = mix64(seed * 0x9e3779b97f4a7c15ull + v + 1);
-            x = (int64_t)((uint64_t)h->lo[v] + (span ? r % span : r));
-        }
-        l[0] = (uint64_t)x;
-        limbs_fill(l, 1, w, 0);
+        if (w > 64 ? dvs_bbsolver_value_wide(h->wbb, v, l, n_limbs(w)) != 0
+                   : wide_value(h, v, seed, l) != 0)
+            return DVS_RANDOMIZE_ERROR;
     }
+    wide_hold(h);
     for (uint32_t v = 0; v < h->n_vars; v++) {
-        if (!h->declared[v] || !refs[v].addr || h->kind[v] != DVS_VAR_RAND) continue;
+        if (!h->declared[v] || !refs[v].addr) continue;
+        if (h->kind[v] != DVS_VAR_RAND && h->kind[v] != DVS_VAR_RANDC) continue;
         ref_write_limbs(&refs[v], &h->wcur[h->woff[v] + 1], h->width[v], h->sgn[v]);
     }
     return DVS_RANDOMIZE_OK;

@@ -1,8 +1,8 @@
 /**
  * dvs_narrow.c -- rewrite expressions over 64 bits whose variables are 64
  * bits or less into expressions of 64 bits or less (dvs_narrow.h). Needs only
- * libc. Not a translation unit of its own: dvs_image.c includes it, so it is
- * in the writer (dvs_problem_validate) and the runtime (dvs_handle.c).
+ * libc. Not a translation unit of its own: dvs_image.c includes it, and the
+ * runtime runs it (dvs_handle.c).
  *
  * A value in a context of W bits (W over 64) is held as segments, from bit 0
  * up, each of at most 64 bits: a constant; bits [b, b + w) of a narrow node;
@@ -1143,6 +1143,12 @@ static Ty node_type(Nw *N, dvs_expr_t r) {
             t.s = l.s && rr.s;
         } else if (is_shift(b->op)) {
             t = ty(N, b->lhs);
+        } else if (b->op == DVS_BIN_LSHR) {
+            t.w = ty(N, b->lhs).w;
+        } else if (dvs_binop_is_typed(b->op) && !dvs_binop_is_typed_cmp(b->op)) {
+            Ty l = ty(N, b->lhs), rr = ty(N, b->rhs);
+            t.w = l.w > rr.w ? l.w : rr.w;
+            t.s = (uint8_t)dvs_binop_typed_signed(b->op);
         }
         break;
     }

@@ -6,9 +6,7 @@ zero/sign extensions, concatenations, slices, casts, bitwise operators,
 shifts by a constant, and + - * whose result fits are taken apart into
 slices of at most 64 bits, and a comparison is done at 64 bits or less or
 slice by slice. What it cannot narrow is solved on bit-blast, with the STATE
-values pinned, unless soft constraints, a dist or randc keep the problem on
-CDCL: then dvs_problem_validate() refuses it (UNSUPPORTED_WIDTH) and
-dvs_randomize() returns DVS_RANDOMIZE_ERROR, the two agreeing.
+values pinned, soft constraints, dists and randc included.
 
 The shapes Verilator's --solver-dvs wrote, which validate passed and
 randomize refused: a wide value read as a concatenation of 32-bit words in a
@@ -23,7 +21,7 @@ import random
 import pytest
 
 from dv_solve.builder import SolveProblemBuilder
-from dv_solve.handle import RANDOMIZE_ERROR, RANDOMIZE_OK, RANDOMIZE_UNSAT, SolveHandle
+from dv_solve.handle import RANDOMIZE_OK, RANDOMIZE_UNSAT, SolveHandle
 from dv_solve.problem import (BIN_ADD, BIN_AND, BIN_ASHR, BIN_BAND, BIN_BOR, BIN_BXOR,
                               BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE, BIN_LSHIFT, BIN_LT,
                               BIN_LTE, BIN_MUL, BIN_NEQ, BIN_OR, BIN_RSHIFT, BIN_SUB,
@@ -226,15 +224,21 @@ def _unnarrowable(b, kind):
 
 
 @pytest.mark.parametrize("kind", ["mul", "div"])
-def test_unnarrowable_with_soft_is_refused(kind):
+def test_unnarrowable_with_soft_solves_on_bitblast(kind):
     b = _explicit()
     b.add_constraint(_unnarrowable(b, kind))
     b.add_soft_constraint(b.expr_binary(BIN_EQ, b.expr_var(0), _c(b, 77, 40)), 1)
+    b.add_soft_constraint(b.expr_binary(BIN_EQ, b.expr_extract(b.expr_var(1), 7, 0),
+                                        _c(b, 0x5A, 8)), 2)
     ok, why = b.validate()
-    assert not ok
-    assert why.startswith("UNSUPPORTED_WIDTH:") and "96-bit" in why and "narrow" in why, why
+    assert ok, why
     h = SolveHandle(b.finalize_bytes(), vars=[(40, False)] * 2)
-    assert h.randomize(1)[0] == RANDOMIZE_ERROR
+    for seed in range(1, 6):
+        rc, v, _ = h.randomize(seed)
+        assert rc == RANDOMIZE_OK
+        # The first soft constraint cannot hold; the second one can.
+        assert v[0] * v[1] > 1 << 70 if kind == "mul" else v[0] // 3 == 12345
+        assert v[0] != 77 and v[1] & 0xFF == 0x5A
 
 
 @pytest.mark.parametrize("kind", ["mul", "div"])
@@ -262,14 +266,15 @@ def test_unnarrowable_with_state_solves_on_bitblast(kind):
             assert v[0] // 3 == 12345
 
 
-def test_soft_with_wide_var_still_refused():
-    """A variable over 64 bits with a soft constraint: bit-blast only, and it
-    cannot honour the soft constraint (unchanged)."""
+def test_soft_with_wide_var():
+    """A variable over 64 bits with a soft constraint, which holds."""
     b = _explicit()
     b.add_var(0, 70, False, 0, _FULL)
     b.add_soft_constraint(b.expr_binary(BIN_EQ, b.expr_var(0), _c(b, 7, 70)), 1)
     ok, why = b.validate()
-    assert not ok and why.startswith("UNSUPPORTED_WIDTH:"), why
+    assert ok, why
+    rc, v, _ = SolveHandle(b.finalize_bytes(), vars=[(70, False)]).randomize(1)
+    assert rc == RANDOMIZE_OK and v[0] == 7
 
 
 # ---------------------------------------------------------------------------
@@ -457,25 +462,19 @@ def _fuzz_case(seed, soft):
 
 @pytest.mark.parametrize("chunk", range(8))
 def test_fuzz_soft_validate_agrees(chunk):
-    """With a soft constraint the problem stays on CDCL: validate passes it
-    exactly when randomize solves it, and then every verdict is the
-    evaluator's (STATE values pinned, so it is OK or UNSAT)."""
-    n_ok = 0
+    """With a soft constraint, narrowed or not: validate passes every shape and
+    every verdict is the evaluator's (STATE values pinned, so it is OK or
+    UNSAT)."""
     for i in range(40):
         seed = 1000 * chunk + i
         ok, why, h, fn, envs, rv = _fuzz_case(seed, True)
-        n_ok += ok
+        assert ok, (seed, why)
         for k, env in enumerate(envs):
             rc, v, _ = h.randomize(k + 1, state=dict(enumerate(env)))
-            if not ok:
-                assert rc == RANDOMIZE_ERROR, (seed, why)
-                assert why.startswith("UNSUPPORTED_WIDTH:"), why
-                break
             want = fn(env)
             assert rc == (RANDOMIZE_OK if want else RANDOMIZE_UNSAT), (seed, env, rc)
             if rc == RANDOMIZE_OK:
                 assert v[rv] == 1
-    assert n_ok >= 10   # most shapes narrow
 
 
 @pytest.mark.parametrize("chunk", range(4))

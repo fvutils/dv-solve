@@ -616,19 +616,14 @@ DVS_API void dvs_builder_set_soft_iter(dvs_builder_t *b);
  * program writing problems can refuse one when it writes it rather than have
  * it fail at run time. It checks that the image is well formed, and makes
  * the checks dvs_solver_compile() makes: variable ids 0..n-1, each declared
- * once, 1 to 64 bits wide (or, for a problem solved through a handle, to
- * DVS_MAX_WIDTH when it has no soft constraint, distribution or randc
- * variable: dvs_randomize() solves it on bit-blast); all-different over at
- * most 16 variables of at most 32 bits; every variable named is declared;
+ * once, at most DVS_MAX_WIDTH bits wide; every variable named is declared;
  * no width over DVS_MAX_WIDTH, no reversed slice, no expression nested over
  * 20000 deep; a distribution's guard and entries read only STATE variables
  * and variables that can be solved before the distribution's variable
- * (dvs_builder_add_dist_ex); and, in a problem with soft constraints,
- * distributions or randc variables (which stays on CDCL), no constraint
- * reading an expression over 64 bits that a handle cannot narrow to 64 bits
- * or less (dvs_randomize(): the same narrowing runs here; "UNSUPPORTED_WIDTH:
- * [soft ]constraint <id> has a <W>-bit expression that cannot be narrowed
- * ...").
+ * (dvs_builder_add_dist_ex); a randc variable or array element is at most 64
+ * bits wide. It answers for a handle, which solves on bit-blast what the
+ * CDCL engine does not take (dvs_randomize()); dvs_solver_compile() still
+ * refuses some variables over 64 bits.
  *
  * @param why     If not NULL, receives the reason for a refusal, starting
  *                with the dvs_solver_compile() code it stands for

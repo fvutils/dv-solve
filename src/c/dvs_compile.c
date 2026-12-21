@@ -7054,17 +7054,26 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
          * can never differ. */
         uint32_t *vids = malloc((ad->n_vars ? ad->n_vars : 1) * sizeof *vids);
         if (!vids) return DVS_COMPILE_NOMEM;
-        int rc = 0;
+        int rc = 0, over32 = 0;
         for (uint32_t i = 0; i < ad->n_vars && !rc; i++) {
             vids[i] = _resolve(ctx, spec_vids[i]);
             if (vids[i] >= ctx->n_vars) rc = DVS_COMPILE_BAD_VAR;
-            else if (ctx->vars[vids[i]].width > 32) rc = DVS_COMPILE_UNSUPPORTED_WIDTH;
+            else if (ctx->vars[vids[i]].width > 64) rc = DVS_COMPILE_UNSUPPORTED_WIDTH;
+            else over32 |= ctx->vars[vids[i]].width > 32;
             for (uint32_t j = 0; j < i && !rc; j++)
                 if (vids[j] == vids[i]) rc = -2;  /* UNSAT */
         }
-        if (!rc && ad->n_vars >= 2 &&
-            prop_add_all_different(ctx, ad->n_vars, vids, 1) == EXPR_NULL)
+        if (!rc && over32) {
+            /* The all-different propagator reads 32-bit values: with a wider
+             * member, each pair is a != of its own. */
+            for (uint32_t i = 1; i < ad->n_vars && !rc; i++)
+                for (uint32_t j = 0; j < i && !rc; j++)
+                    if (prop_add_bounds_ne_64(ctx, vids[i], vids[j], 0) == EXPR_NULL)
+                        rc = DVS_COMPILE_NOMEM;
+        } else if (!rc && ad->n_vars >= 2 &&
+                   prop_add_all_different(ctx, ad->n_vars, vids, 1) == EXPR_NULL) {
             rc = DVS_COMPILE_NOMEM;
+        }
         free(vids);
         if (rc) return rc;
         adref = ad->next;

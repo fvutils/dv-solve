@@ -135,6 +135,11 @@ int dvs_sv_elaborate_more(dvs_problem_t **elab, const dvs_problem_t *orig,
 DVS_HIDDEN dvs_problem_t *dvs_sv_rewrite_masks(dvs_problem_t *sp, dvs_sv_var_type_fn fn,
                                               void *ud);
 
+/** The self-determined type of expression `ref` of `sp`. @return 0, or -1 when
+ * it has none (an undeclared variable, nesting too deep, no memory). */
+DVS_HIDDEN int dvs_sv_expr_type(dvs_problem_t *sp, dvs_expr_t ref, uint32_t *width,
+                                uint8_t *is_signed);
+
 /** Release a problem returned by dvs_sv_elaborate (no-op when it is `orig`). */
 void dvs_sv_release(dvs_problem_t *orig, dvs_problem_t *elab);
 

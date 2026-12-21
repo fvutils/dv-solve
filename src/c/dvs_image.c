@@ -121,7 +121,7 @@ AT(dvs_problem_t, n_array_exports, 108); AT(dvs_problem_t, array_exports_head, 1
 AT(dvs_problem_t, _p32, 116); AT(dvs_problem_t, pool, 120);
 
 /* The stored enumerations: the last value of each. */
-_Static_assert(EXPR_REDUCE == 21 && DVS_BIN_ASHR == 18 && DVS_UN_INVERT == 2
+_Static_assert(EXPR_REDUCE == 21 && DVS_BIN_ASHR == 18 && DVS_BIN_LSHR == 32 && DVS_UN_INVERT == 2
                && DVS_VAR_IMPORT == 4, "stored enumeration values");
 
 /* The fixed part of each node kind, by ExprKind. */
@@ -151,7 +151,7 @@ int dvs_image_node(const void *node, uint64_t avail, image_node_t *out) {
     }
     case EXPR_BINARY: {
         const ExprBinary *n = node;
-        if (n->op > DVS_BIN_ASHR) return -1;
+        if (n->op > DVS_BIN_LSHR) return -1;
         k[0] = n->lhs; k[1] = n->rhs; out->n_kids = 2;
         break;
     }
@@ -553,21 +553,6 @@ static int _node_widths(const void *node, char *why, size_t whylen, uint32_t at)
     return 0;
 }
 
-/* The CDCL engine compiles nothing over 64 bits, and a handle narrows what
- * it can (dvs_narrow.c): the rest a problem kept on CDCL by soft constraints,
- * a distribution or randc cannot solve. Narrowed here as the handle does. */
-static int _narrow_check(const dvs_problem_t *p, char *why, size_t whylen) {
-    size_t size = sizeof *p + (size_t)p->pool.used;
-    dvs_problem_t *q = malloc(size);
-    if (!q) return _fail(why, whylen, "out of memory");
-    memcpy(q, p, size);
-    q->pool.capacity = p->pool.used;
-    int n = dvs_narrow_problem(&q, &size, why, whylen);
-    free(q);
-    if (n < 0) return _fail(why, whylen, "out of memory");
-    return n ? -1 : 0;
-}
-
 int dvs_problem_validate(const dvs_problem_t *p, char *why, size_t whylen) {
     if (!p) return _fail(why, whylen, "no problem");
     if (dvs_problem_check_image(p, sizeof *p + (size_t)p->pool.capacity, why, whylen))
@@ -577,28 +562,15 @@ int dvs_problem_validate(const dvs_problem_t *p, char *why, size_t whylen) {
     int rc = 0;
 
     /* dvs_solver_compile: the ids are 0..n-1, each declared once, with a
-     * width of 1 to 64. A wider variable (or array element) is solved only
-     * through a handle (dvs_randomize, on bit-blast, its value read and
-     * written through a DVS_REF_WORDS ref), and only in a problem without
-     * soft constraints, distributions or randc variables, which bit-blast
-     * cannot honour: else UNSUPPORTED_WIDTH. */
-    int bb_bad = p->n_softs != 0 || p->n_dists != 0;
-    for (dvs_expr_t r = p->vars_head; r != EXPR_NULL;) {
-        const VarSpec *vs = dvs_pool_ptr(pool, r);
-        bb_bad |= vs->kind == DVS_VAR_RANDC;
-        r = vs->next;
-    }
-    for (dvs_expr_t f = p->n_foreachs ? p->foreachs_head : EXPR_NULL; f != EXPR_NULL;) {
-        const ForeachSpec *fe = dvs_pool_ptr(pool, f);
-        bb_bad |= fe->n_softs != 0 || fe->n_dists != 0;
-        f = fe->next;
-    }
+     * width of 1 or more. One over 64 bits (or such an array element) is
+     * solved only through a handle (dvs_randomize, on bit-blast, its value
+     * read and written through a DVS_REF_WORDS ref), and cannot be randc,
+     * whose history holds 64-bit values: UNSUPPORTED_WIDTH. */
     for (dvs_expr_t r = p->n_arrays ? p->arrays_head : EXPR_NULL; r != EXPR_NULL && !rc;) {
         const ArraySpec *a = dvs_pool_ptr(pool, r);
-        if (a->elem_width > 64 && bb_bad)
-            rc = _fail(why, whylen, "UNSUPPORTED_WIDTH: array %u has elements of %u bits, "
-                       "over 64, in a problem with soft constraints, a distribution or "
-                       "randc", a->array_id, a->elem_width);
+        if (a->elem_width > 64 && a->kind == DVS_VAR_RANDC)
+            rc = _fail(why, whylen, "UNSUPPORTED_WIDTH: array %u has randc elements of %u "
+                       "bits, over 64", a->array_id, a->elem_width);
         r = a->next;
     }
     uint32_t *width = calloc(n ? n : 1, sizeof *width);
@@ -612,27 +584,26 @@ int dvs_problem_validate(const dvs_problem_t *p, char *why, size_t whylen) {
             rc = _fail(why, whylen, "BAD_VAR: variable %u is declared twice", vs->var_id);
         else if (vs->width == 0)
             rc = _fail(why, whylen, "BAD_VAR: variable %u has width 0", vs->var_id);
-        else if (vs->width > 64 && bb_bad)
-            rc = _fail(why, whylen, "UNSUPPORTED_WIDTH: variable %u is %u bits, over 64, "
-                       "in a problem with soft constraints, a distribution or randc",
-                       vs->var_id, vs->width);
+        else if (vs->width > 64 && vs->kind == DVS_VAR_RANDC)
+            rc = _fail(why, whylen, "UNSUPPORTED_WIDTH: variable %u is randc and %u bits, "
+                       "over 64", vs->var_id, vs->width);
         else
             width[vs->var_id] = vs->width;
         r = vs->next;
     }
 
-    /* The element widths of the arrays (a member of an all-different). */
-    uint32_t *awidth = calloc(p->n_arrays ? p->n_arrays : 1, sizeof *awidth);
-    if (!awidth) { free(width); return _fail(why, whylen, "out of memory"); }
     for (dvs_expr_t r = p->n_arrays ? p->arrays_head : EXPR_NULL; r != EXPR_NULL && !rc;) {
         const ArraySpec *a = dvs_pool_ptr(pool, r);
-        if (awidth[a->array_id])
-            rc = _fail(why, whylen, "BAD_VAR: array %u is declared twice", a->array_id);
-        awidth[a->array_id] = a->elem_width;
+        for (dvs_expr_t q = a->next; q != EXPR_NULL && !rc;) {
+            const ArraySpec *c = dvs_pool_ptr(pool, q);
+            if (c->array_id == a->array_id)
+                rc = _fail(why, whylen, "BAD_VAR: array %u is declared twice", a->array_id);
+            q = c->next;
+        }
         r = a->next;
     }
 
-    /* All-different: variables of up to 32 bits. */
+    /* All-different: declared variables and arrays. */
     for (dvs_expr_t r = p->allDiff_head; r != EXPR_NULL && !rc;) {
         const AllDiffSpec *ad = dvs_pool_ptr(pool, r);
         const uint32_t *ids = (const uint32_t *)(ad + 1);
@@ -642,15 +613,9 @@ int dvs_problem_validate(const dvs_problem_t *p, char *why, size_t whylen) {
                 if (a >= p->n_arrays)
                     rc = _fail(why, whylen, "BAD_VAR: all-different names array %u, with "
                                "%u arrays", a, p->n_arrays);
-                else if (awidth[a] > 32)
-                    rc = _fail(why, whylen, "UNSUPPORTED_WIDTH: all-different over array "
-                               "%u of %u bits, over 32", a, awidth[a]);
             } else if (ids[i] >= n)
                 rc = _fail(why, whylen, "BAD_VAR: all-different names variable %u, with "
                            "%u variables", ids[i], n);
-            else if (width[ids[i]] > 32)
-                rc = _fail(why, whylen, "UNSUPPORTED_WIDTH: all-different over variable "
-                           "%u of %u bits, over 32", ids[i], width[ids[i]]);
         }
         r = ad->next;
     }
@@ -673,7 +638,6 @@ int dvs_problem_validate(const dvs_problem_t *p, char *why, size_t whylen) {
         r = ds->next;
     }
     free(width);
-    free(awidth);
     if (rc) return rc;
 
     /* The expressions, as SV elaboration (and the check of the names an
@@ -768,7 +732,6 @@ int dvs_problem_validate(const dvs_problem_t *p, char *why, size_t whylen) {
 #undef SLOT
     free(depth);
     if (!rc) rc = dvs_problem_check_dists(p, why, whylen);
-    if (!rc && bb_bad && !dvs_narrow_has_wide_decl(p)) rc = _narrow_check(p, why, whylen);
     return rc;
 }
 

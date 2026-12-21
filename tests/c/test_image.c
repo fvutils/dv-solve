@@ -164,7 +164,7 @@ static void check_damage(void) {
     refused(q, sz, "unknown node kind");
     FRESH();
     ExprBinary *n = root(q, 0);   /* x < ~y */
-    n->op = DVS_BIN_ASHR + 1;
+    n->op = DVS_BIN_LSHR + 1;
     refused(q, sz, "unknown operator");
     FRESH();
     n->lhs = cs->root;   /* a later node: a child above its parent */
@@ -226,24 +226,24 @@ static void check_validate(void) {
     p = finish();
     ((VarSpec *)POOL_PTR(p, p->vars_head))->width = 0;
     invalid(p, DVS_COMPILE_BAD_VAR, "variable of width 0");
-    /* Over 64 bits: a handle solves it on bit-blast, which has no soft
-     * constraints (dvs_solver_compile refuses any such variable). */
+    /* Over 64 bits: a handle solves it on bit-blast, soft constraints
+     * included, but not randc (dvs_solver_compile refuses this one, for its
+     * declared range). */
     dvs_builder_add_var(b, 0, 65, 0, 0, 255);
-    dvs_builder_add_soft_constraint(b, dvs_builder_expr_binary(b, DVS_BIN_EQ,
-        dvs_builder_expr_var(b, 0), dvs_builder_expr_const(b, 1, 0)), 0);
-    invalid(finish(), DVS_COMPILE_UNSUPPORTED_WIDTH, "variable over 64 bits, soft constraint");
+    dvs_builder_set_var_kind(b, 0, DVS_VAR_RANDC);
+    invalid(finish(), DVS_COMPILE_UNSUPPORTED_WIDTH, "randc variable over 64 bits");
     /* An expression over 64 bits a handle narrows: {w1, w0} > 2^40, then one
      * it cannot (a 96-bit product of two 40-bit values, which may need 80
-     * bits). With a soft constraint the problem stays on CDCL, which takes
-     * the first and leaves the second out: validate refuses only it, and
-     * dvs_randomize() fails only on it (compile on a context, which does not
-     * narrow, leaves both out). */
+     * bits). With a soft constraint the problem starts on CDCL, which takes
+     * the first and leaves the second out: that one is solved on bit-blast,
+     * the soft constraint kept (compile on a context, which does not narrow,
+     * leaves both out). */
     for (int narrow = 1; narrow >= 0; narrow--) {
         const int w = narrow ? 32 : 40;
         dvs_builder_add_var(b, 0, (uint32_t)w, 0, 0, (int64_t)((1ull << w) - 1));
         dvs_builder_add_var(b, 1, (uint32_t)w, 0, 0, (int64_t)((1ull << w) - 1));
         dvs_expr_t v0 = dvs_builder_expr_var(b, 0), v1 = dvs_builder_expr_var(b, 1);
-        uint64_t k[2] = { narrow ? 1ull << 40 : 0, narrow ? 0 : 1ull << 6 };
+        uint64_t k[2] = { narrow ? 1ull << 40 : 1ull << 41, 0 };
         x = narrow ? dvs_builder_expr_extend(b, dvs_builder_expr_concat(b, v1, v0, 32), 64, 96, 0)
                    : dvs_builder_expr_binary(b, DVS_BIN_MUL,
                                              dvs_builder_expr_extend(b, v0, 40, 96, 0),
@@ -265,19 +265,22 @@ static void check_validate(void) {
             CHECK(v == 0 && r == DVS_RANDOMIZE_OK && val[0] == 3 && (val[1] << 32 | val[0]) > 1ull << 40,
                   "wide concatenation of words with a soft constraint: narrowed, solved");
         else
-            CHECK(v == -1 && strncmp(why, "UNSUPPORTED_WIDTH:", 18) == 0
-                  && r == DVS_RANDOMIZE_ERROR,
-                  "un-narrowable wide product with a soft constraint: refused by both");
+            CHECK(v == 0 && r == DVS_RANDOMIZE_OK && val[0] == 3
+                  && (val[1] >> 40) == 0 && 3 * val[1] > 1ull << 41,
+                  "un-narrowable wide product with a soft constraint: solved on bit-blast");
         dvs_handle_free(h);
         dvs_builder_free_problem(b, p, sz);
     }
     /* All-different */
     uint32_t ids[16];
     for (uint32_t i = 0; i < 16; i++) ids[i] = i;
-    dvs_builder_add_var(b, 0, 33, 0, 0, 255);
-    dvs_builder_add_var(b, 1, 33, 0, 0, 255);
+    dvs_builder_add_var(b, 0, 33, 0, 0, 1);
+    dvs_builder_add_var(b, 1, 33, 0, 0, 1);
     dvs_builder_add_all_different(b, 2, ids);
-    invalid(finish(), DVS_COMPILE_UNSUPPORTED_WIDTH, "all-different over 33 bits");
+    p = finish();
+    CHECK(dvs_problem_validate(p, NULL, 0) == 0 && compile_rc(p) == 0,
+          "all-different over 33 bits: accepted");
+    dvs_builder_free_problem(b, p, sz);
     dvs_builder_add_var(b, 0, 8, 0, 0, 255);
     dvs_builder_add_var(b, 1, 8, 0, 0, 255);
     ids[1] = 5;

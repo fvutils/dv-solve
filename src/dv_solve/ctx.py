@@ -193,7 +193,7 @@ class SolveCtx:
                 "64 bits with a declared range or used other than in "
                 "comparisons, sums and differences or 64-bit slices, an "
                 "expression wider than %d bits or nested more than 20000 "
-                "deep, or an all-different over a variable wider than 32 "
+                "deep, or an all-different over a variable wider than 64 "
                 "bits" % self._lib.dvs_max_width()
             )
         if rc == _COMPILE_BAD_VAR:

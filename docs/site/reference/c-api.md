@@ -135,8 +135,8 @@ Declare a variable.
   0 to *n*−1, each declared once.
 :param width: Width in bits, 1 to {c:macro}`DVS_MAX_WIDTH`. Over 64 bits,
   give `lo` 0 (`INT64_MIN` when signed) and `hi` `INT64_MAX`, meaning no
-  range; any other range makes compiling return
-  {c:macro}`DVS_COMPILE_UNSUPPORTED_WIDTH`. A context solves such a variable
+  range; any other range makes compiling on a context return
+  {c:macro}`DVS_COMPILE_UNSUPPORTED_WIDTH` (a handle solves it). A context solves such a variable
   on CDCL in the shapes that code's entry lists, and a handle on the
   bit-blaster ({c:func}`dvs_randomize`). Read its value with
   {c:func}`dvs_solver_get_value_wide`.
@@ -152,8 +152,9 @@ Require the Boolean expression `root` to hold.
 
 ```{c:function} dvs_expr_t dvs_builder_add_all_different(dvs_builder_t *b, uint32_t n_vars, const uint32_t *var_ids)
 Require the variables to take pairwise different values (SystemVerilog
-`unique`). Any number of variables, each at most 32 bits wide; a wider one
-makes compiling return {c:macro}`DVS_COMPILE_UNSUPPORTED_WIDTH`.
+`unique`). Any number of variables. One over 64 bits makes compiling on a
+context return {c:macro}`DVS_COMPILE_UNSUPPORTED_WIDTH`; a handle solves it on
+bit-blast.
 ```
 
 ```{c:function} dvs_expr_t dvs_builder_add_soft_constraint(dvs_builder_t *b, dvs_expr_t root, uint32_t priority)
@@ -448,10 +449,8 @@ writes problems (a compiler embedding them) can refuse one when it writes it
 rather than have it fail at run time. It checks that the image is well formed,
 then makes the checks {c:func}`dvs_solver_compile` makes:
 
-- variable ids are 0 to n-1, each declared once, 1 to 64 bits wide, or wider
-  in a problem a handle solves on bit-blast (below)
-  ({c:macro}`DVS_COMPILE_BAD_VAR`, {c:macro}`DVS_COMPILE_UNSUPPORTED_WIDTH`);
-- an all-different is over variables of at most 32 bits;
+- variable ids are 0 to n-1, each declared once
+  ({c:macro}`DVS_COMPILE_BAD_VAR`);
 - every variable an expression, all-different, source group or distribution
   names is declared;
 - no width over {c:macro}`DVS_MAX_WIDTH`, no reversed slice, and no expression
@@ -459,17 +458,13 @@ then makes the checks {c:func}`dvs_solver_compile` makes:
 - a distribution's guard and entries read only STATE values and variables
   that can be solved before the distribution's own
   ({c:macro}`DVS_COMPILE_DIST_RAND`; see {c:func}`dvs_builder_add_dist_ex`);
-- a variable or array element over 64 bits is only in a problem without soft
-  constraints, distributions or randc variables (a handle solves it on
-  bit-blast, {c:func}`dvs_randomize`);
-- in a problem with soft constraints, distributions or randc variables (at
-  the top or in a foreach body), which stays on CDCL, every constraint and
-  soft constraint reads no expression over 64 bits once a handle has narrowed
-  it (see {c:func}`dvs_randomize`): it runs the same narrowing.
-  `UNSUPPORTED_WIDTH: [soft ]constraint <id> has a <W>-bit expression that
-  cannot be narrowed to 64 bits, in a problem with soft constraints, a
-  distribution or randc`, `<id>` the constraint id the builder returned and
-  `<W>` the width of the context it could not narrow.
+- a RANDC variable or array element is at most 64 bits wide
+  ({c:macro}`DVS_COMPILE_UNSUPPORTED_WIDTH`).
+
+It answers for a handle ({c:func}`dvs_randomize`), which solves on bit-blast
+what the CDCL engine does not take: variables and expressions over 64 bits,
+with or without soft constraints, distributions and randc. A context
+({c:func}`dvs_solver_compile`) still refuses some of those.
 
 It needs only libc, and is in the writer library. A problem it passes can
 still fail where the solve's own stack is smaller than that nesting needs.
@@ -1053,7 +1048,7 @@ is wider than 64 bits and has a declared range, is added to an already
 compiled problem, or is used in a way the CDCL engine cannot solve on wide
 values, an expression is wider than {c:macro}`DVS_MAX_WIDTH` bits or nested
 more than 20000 deep, or an all-different constraint has a variable wider
-than 32 bits. The CDCL engine solves a variable over 64 bits that is only
+than 64 bits. The CDCL engine solves a variable over 64 bits that is only
 compared (`== != < <= > >=`) with a constant or with a variable of its width,
 is the sum or difference of such variables, or is read and built only in
 pieces within 64-bit words (slices and concatenations), up to 4096 bits (see
@@ -1440,8 +1435,11 @@ must not overlap.
 A problem with a variable over 64 bits is solved on bit-blast (a handle does not
 use the CDCL engine's wide search), the STATE values pinned by equalities; the instance
 is kept while they stay the same. Its solve order is not honoured (the
-solutions are the same), and one with soft constraints, a distribution or a
-RANDC variable is {c:enumerator}`DVS_RANDOMIZE_ERROR`.
+solutions are the same). Soft constraints are kept by priority, as on CDCL.
+Values of variables with a distribution, and of RANDC variables, are drawn
+first and checked by solving; a distribution's value the constraints exclude
+is drawn again. A RANDC variable over 64 bits is
+{c:enumerator}`DVS_RANDOMIZE_ERROR`.
 
 An expression over 64 bits whose variables (and array elements) are all 64
 bits or less, in a problem that stays on CDCL (STATE or RANDC variables, soft
@@ -1454,10 +1452,8 @@ comparison of two values is done at 64 bits or less when both are such
 values (or one is a constant), else slice by slice from the top. What it
 cannot narrow (a wide `/` or `%`, a product or sum that may need more than 64
 bits, a shift by a variable, `>>` of a signed value, `inside` over 64 bits)
-the CDCL compile leaves out: such a problem without soft constraints, a
-distribution or randc is then solved on bit-blast with the STATE values
-pinned, as above; with them it is {c:enumerator}`DVS_RANDOMIZE_ERROR`, and
-{c:func}`dvs_problem_validate` refuses it. Distribution expressions are not
+the CDCL compile leaves out: such a problem is then solved on bit-blast, as
+above. Distribution expressions are not
 narrowed.
 
 :param refs: {c:func}`dvs_handle_n_vars` entries.

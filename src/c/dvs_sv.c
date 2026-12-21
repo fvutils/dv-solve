@@ -1059,6 +1059,48 @@ dvs_problem_t *dvs_sv_lower_typed(dvs_problem_t *sp, dvs_sv_var_type_fn fn,
     return _elaborate(sp, fn, ud, err);
 }
 
+/* Fill in the types of the variables E->src declares. */
+static void _var_types(SvE *E) {
+    const dvs_problem_t *sp = E->src;
+    uint32_t max_id = 0;
+    int any = 0;
+    for (dvs_expr_t c = sp->vars_head; c != EXPR_NULL; ) {
+        VarSpec *v = (VarSpec *)POOL_PTR(sp, c);
+        if (!any || v->var_id > max_id) max_id = v->var_id;
+        any = 1;
+        c = v->next;
+    }
+    if (any) {
+        E->nv = max_id + 1;
+        E->vw = (uint32_t *)calloc(E->nv, sizeof(uint32_t));
+        E->vs = (uint8_t *)calloc(E->nv, 1);
+        E->vk = (uint8_t *)calloc(E->nv, 1);
+        if (!E->vw || !E->vs || !E->vk) E->err = E->oom = 1;
+        for (dvs_expr_t c = sp->vars_head; c != EXPR_NULL && !E->err; ) {
+            VarSpec *v = (VarSpec *)POOL_PTR(sp, c);
+            E->vw[v->var_id] = v->width;
+            E->vs[v->var_id] = v->is_signed ? 1 : 0;
+            E->vk[v->var_id] = 1;
+            c = v->next;
+        }
+    }
+}
+
+int dvs_sv_expr_type(dvs_problem_t *sp, dvs_expr_t ref, uint32_t *width, uint8_t *is_signed) {
+    SvE E;
+    memset(&E, 0, sizeof(E));
+    E.src = sp;
+    _var_types(&E);
+    SvTy t = _type(&E, ref);
+    free(E.vw); free(E.vs); free(E.vk);
+    free(E.memo);
+    free(E.dst);
+    if (E.err || t.w == 0) return -1;
+    *width = t.w;
+    *is_signed = t.s;
+    return 0;
+}
+
 static dvs_problem_t *_elaborate(dvs_problem_t *sp, dvs_sv_var_type_fn fn,
                                  void *ud, int *err) {
     if (err) *err = 0;
@@ -1071,29 +1113,7 @@ static dvs_problem_t *_elaborate(dvs_problem_t *sp, dvs_sv_var_type_fn fn,
     E.vfn = fn;
     E.vud = ud;
 
-    /* Variable types from the VarSpecs. */
-    uint32_t max_id = 0;
-    int any = 0;
-    for (dvs_expr_t c = sp->vars_head; c != EXPR_NULL; ) {
-        VarSpec *v = (VarSpec *)POOL_PTR(sp, c);
-        if (!any || v->var_id > max_id) max_id = v->var_id;
-        any = 1;
-        c = v->next;
-    }
-    if (any) {
-        E.nv = max_id + 1;
-        E.vw = (uint32_t *)calloc(E.nv, sizeof(uint32_t));
-        E.vs = (uint8_t *)calloc(E.nv, 1);
-        E.vk = (uint8_t *)calloc(E.nv, 1);
-        if (!E.vw || !E.vs || !E.vk) E.err = E.oom = 1;
-        for (dvs_expr_t c = sp->vars_head; c != EXPR_NULL && !E.err; ) {
-            VarSpec *v = (VarSpec *)POOL_PTR(sp, c);
-            E.vw[v->var_id] = v->width;
-            E.vs[v->var_id] = v->is_signed ? 1 : 0;
-            E.vk[v->var_id] = 1;
-            c = v->next;
-        }
-    }
+    _var_types(&E);
 
     for (dvs_expr_t c = sp->constraints_head; c != EXPR_NULL && !E.err; ) {
         ConstraintSpec cs = *(ConstraintSpec *)_P(&E, c);
