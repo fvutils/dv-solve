@@ -807,6 +807,8 @@ signedness (sign for the `S` forms, zero for the `U` forms and
 `DVS_BIN_LSHR`), and the operator works at that width. Division by zero is
 defined, as in SMT-LIB: `x UDIV 0` is all ones, `x UREM 0` is `x`, `x SDIV 0`
 is −1 for `x ≥ 0` and 1 otherwise, `x SREM 0` and `x SMOD 0` are `x`.
+The result of `SDIV`, `SREM` or `SMOD` is signed, that of the `U` forms and
+`DVS_BIN_LSHR` unsigned; so `<` between two `SREM` results compares signed.
 
 | Enumerator | Operator |
 |---|---|

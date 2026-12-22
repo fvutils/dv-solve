@@ -56,6 +56,18 @@ def width(e, W, sw):
 def sgn(x, w): return x - (1 << w) if x >> (w - 1) else x
 
 
+def signed(e):
+    """Does e read as signed (variables and constants here are unsigned)? The
+    S-form arithmetic operators give a signed result, and a plain < of two
+    signed operands compares signed, as in SystemVerilog."""
+    k = e[0]
+    if k in ("s/", "s%", "smod"): return True
+    if k in ("~", "neg", "<<", ">>", "zx", "sx"): return signed(e[1])
+    if k in ("+", "-", "*", "/", "%", "&", "|", "^"): return signed(e[1]) and signed(e[2])
+    if k == "?": return signed(e[2]) and signed(e[3])
+    return False
+
+
 def ev(e, m, W, sw):
     k = e[0]
     r = lambda x: ev(x, m, W, sw)
@@ -84,6 +96,8 @@ def ev(e, m, W, sw):
         q = abs(sx) // abs(sy) * (1 if (sx < 0) == (sy < 0) else -1)
         return {"s/": q, "s%": sx - q * sy, "smod": sx % sy}[k] & msk
     if k in ("/", "%", "u/") and y == 0: return None
+    if k in ("<", "<=", ">", ">=") and signed(e[1]) and signed(e[2]):
+        x, y = sgn(x, ow), sgn(y, ow)
     return {"+": lambda: x + y, "-": lambda: x - y, "*": lambda: x * y, "/": lambda: x // y,
             "u/": lambda: x // y, "%": lambda: x % y, "&": lambda: x & y, "|": lambda: x | y,
             "^": lambda: x ^ y, "<<": lambda: x << y if y < wd else 0,

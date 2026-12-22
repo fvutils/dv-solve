@@ -59,13 +59,47 @@ Checked: the four Python test files of this work and `docs/refusal_fuzz.py`
 (770 runs over three seed ranges, both engines, no failures), and the C test
 `test_image`.
 
-Outstanding:
+Checks against ffc0ef8, all done:
 
-- [ ] full unit suite and ctest on this code (neither has run to the end)
-- [ ] formal suite, failures compared with ffc0ef8 (earlier notes: 207 there)
-- [ ] rerun `docs/refusal_probe.py` on the final code (0 refused was measured
-      before bug 3 was fixed), and time `a srem 7 == b` at 200 bits alone: it
-      passed the 10 s limit in contexts plain and order on a loaded machine
-- [ ] `docs/refusal_fuzz.py` and the new tests under ASan
-- [ ] narrow problems: same speed as ffc0ef8, also with soft constraints that
-      relax (learnt clauses are now dropped there)
+- [x] full unit suite and ctest, rerun on the final code: ctest passes, and the
+      unit suite has five failures, all old. It had seven at first. Two came
+      from this work and are fixed: `type_of` (dvs_tmpl.c) recursed through
+      typed operators with no stack guard and walked a shared operand once per
+      use, so 60 nested levels never ended; and a test in `test_wide_watch.py`
+      expected all-different at 33 bits to be refused, which is now enforced.
+      Five are old: four in `test_doc_pages.py` and
+      `test_the_reported_incdirs_actually_hold_the_headers` need an installed
+      package, and `build/lib` has no headers or SV sources
+- [x] formal suite, failures compared with ffc0ef8: the same 207 tests fail on
+      both, 200 of them in `test_eval_fuzz.py`. `soundness/test_regressions.py`
+      passes on both except `r_7d680ff935`, which does not end on either (see
+      the older bugs below)
+- [x] `docs/refusal_probe.py` on the final code: 0 of 1840 refused, 0 wrong, no
+      time-outs. At 200 bits the slowest forms are division and remainder: a
+      call takes 0.04 to 0.2 s in most cases and up to 1.5 s. `a srem 7 == b`
+      takes up to 1.3 s, in line with `a / 7 == b`, which is as fast as on
+      ffc0ef8
+- [x] `docs/refusal_fuzz.py` and the new tests under ASan: no memory errors.
+      The fuzz reported six wrong answers, all from its own check: a plain `<`
+      of two `SREM` results is a signed compare. The check is corrected.
+- [x] narrow problems: same speed as ffc0ef8 (`tests/perf/ab_compare.py`: 1.000
+      to 1.007 of its time). Soft constraints that hold, or that clash by
+      propagation alone, also take the same time (1.00 to 1.02). Softs that
+      clash only by search are slower on a handle: 1.4x with 6 softs, 2.4x with
+      10, 39x with 24 (0.3 to 11 ms). ffc0ef8 was fast there because it was
+      wrong (bug 3): it gave a false UNSAT on 29 to 175 of 180 calls. With
+      clause learning off, where ffc0ef8 answers correctly, it takes about as
+      long as the new code and keeps as many softs
+
+Older bug, not changed: `(1 >> z) != 0` on a 32-bit `z`, built through
+`SolveProblemBuilder` and solved in a context with `use_lcg=1`
+(`r_7d680ff935`), runs on past its 10 s `time_limit_ms`; the test was stopped
+after 9 minutes. Without clause learning the solve gives up in 0.1 s. The
+SMT-LIB and scenario-protocol paths answer at once.
+
+Older limit, not changed: CDCL compiles an operand again for each use, so
+deeply nested operators that share operands grow exponentially. Nested
+`e % (e + 1)` takes 6 s at 16 levels, the same on ffc0ef8. The typed operators'
+lowering uses its operands several times, so they get there sooner: nested
+`e urem (e + 1)` takes 1.7 s at 8 levels, and `SMOD` nested six deep fails with
+an error (eight deep was killed, probably out of memory).

@@ -232,12 +232,28 @@ def test_dist_reaches_merged_variable(var: int) -> None:
     assert seen.count(5) > 40, seen
 
 
+def _all_different(width: int, hi: int):
+    b = SolveProblemBuilder()
+    for i in range(3):
+        b.add_var(i, width=width, is_signed=False, lo=0, hi=hi)
+    b.add_all_different(list(range(3)))
+    return b.finalize()[0]
+
+
+@pytest.mark.parametrize("width", [32, 33, 64])
+def test_all_different_over_32_bits(width: int) -> None:
+    """Enforced at every width up to 64: over 32 bits as a != per pair."""
+    with SolveCtx(_all_different(width, 2)) as ctx:
+        for seed in range(1, 21):
+            ctx.reset()
+            assert ctx.solve(seed=seed) == SOLVE_OK
+            assert sorted(ctx.get_value(i) for i in range(3)) == [0, 1, 2]
+    with SolveCtx(_all_different(width, 1)) as ctx:
+        assert ctx.solve(seed=1) == SOLVE_UNSAT
+
+
 def test_unsupported_all_different_is_refused() -> None:
     """Refused, not left unenforced: model validation does not check it."""
     from dv_solve.ctx import CompileUnsupportedError
-    b = SolveProblemBuilder()
-    for i in range(3):
-        b.add_var(i, width=33, is_signed=False, lo=0, hi=(1 << 33) - 1)
-    b.add_all_different(list(range(3)))
     with pytest.raises(CompileUnsupportedError):
-        SolveCtx(b.finalize()[0])
+        SolveCtx(_all_different(65, 2))

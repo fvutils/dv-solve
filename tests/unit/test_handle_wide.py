@@ -13,7 +13,7 @@ import ctypes
 import pytest
 
 from dv_solve.builder import SolveProblemBuilder
-from dv_solve.handle import (REF_SCALAR, REF_WORDS, RANDOMIZE_OK,
+from dv_solve.handle import (REF_SCALAR, REF_WORDS, RANDOMIZE_ERROR, RANDOMIZE_OK,
                              RANDOMIZE_UNSAT, SolveHandle, _Ref)
 from dv_solve.problem import (BIN_ADD, BIN_EQ, BIN_LT, BIN_NEQ, BIN_RSHIFT, VAR_RANDC,
                               VAR_STATE)
@@ -291,3 +291,61 @@ def test_wide_elements_one_at_a_time():
     assert rc == RANDOMIZE_OK
     assert all(x < lim for x in elems[0])
     assert len(set(elems[0])) == 8
+
+
+def _typed_reduce_problem(depth):
+    """rand bit [7:0] a[], x; bit [7:0] s; x == sum over a of e, with
+    e = e' urem (e' + 1), `depth` levels over s: e' is shared. An expansion
+    asks for the type of e, and over an empty array needs nothing else of it."""
+    from dv_solve.problem import BIN_UREM
+    b = SolveProblemBuilder()
+    b.add_var(0, 8, False, 0, 255)
+    b.set_var_kind(0, VAR_STATE)
+    b.add_var(1, 8, False, 0, 255)
+    b.add_array(0, 8, False, 0)
+    e = b.expr_var(0)
+    one = b.expr_const(1, False, 8)
+    for _ in range(depth):
+        e = b.expr_binary(BIN_UREM, e, b.expr_binary(BIN_ADD, e, one))
+    b.add_constraint(b.expr_binary(BIN_EQ, b.expr_var(1), b.expr_reduce(BIN_ADD, 0, 0, e)))
+    return b.finalize_bytes()
+
+
+_REDUCE_ARGS = dict(vars=[(8, False), (8, False)], arrays=[(8, False)])
+
+
+def test_shared_typed_operators_in_a_reduction():
+    """The type of nested typed operators is found once per node: 60 levels
+    with a shared operand would otherwise take 2^60 steps."""
+    h = SolveHandle(_typed_reduce_problem(60), **_REDUCE_ARGS)
+    rc, v, _ = h.randomize(1, state={0: 7}, arrays=[[]])
+    assert rc == RANDOMIZE_OK and v[1] == 0
+    # Not empty, few levels: the terms are s each
+    h = SolveHandle(_typed_reduce_problem(2), **_REDUCE_ARGS)
+    rc, v, _ = h.randomize(1, state={0: 7}, arrays=[[0] * 3])
+    assert rc == RANDOMIZE_OK and v[1] == 21
+
+
+def test_deep_typed_operators_on_a_small_stack():
+    """Typed operators nested deeper than the stack allows: refused, neither a
+    crash nor an answer built on a wrong type."""
+    import threading
+    img = _typed_reduce_problem(20000)
+    out = []
+
+    def run():
+        try:
+            h = SolveHandle(img, **_REDUCE_ARGS)
+        except ValueError:        # the handle may refuse the image itself
+            out.append("refused")
+            return
+        out.append(h.randomize(1, state={0: 2}, arrays=[[]])[0])
+
+    old = threading.stack_size(512 * 1024)
+    try:
+        th = threading.Thread(target=run)
+        th.start()
+        th.join()
+    finally:
+        threading.stack_size(old)
+    assert out in (["refused"], [RANDOMIZE_ERROR])

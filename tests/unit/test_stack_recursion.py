@@ -103,6 +103,7 @@ BOUNDED = {
     ("dvs_tmpl", "fold"): "dvs_stack_low (not constant)",
     ("dvs_tmpl", "walk"): "dvs_stack_low",
     ("dvs_tmpl", "dep_of"): "dvs_stack_low",
+    ("dvs_tmpl", "type_of_typed"): "dvs_stack_low",
     ("dvs_tmpl", "xp"): "dvs_stack_low",
     ("dvs_tmpl", "expand_foreach"): "depth cap DVS_MAX_LOOP_LEVELS: a nested foreach binds a level of its own",
     ("dvs_tmpl", "assemble_foreach"): "depth cap DVS_MAX_LOOP_LEVELS: a nested foreach binds a level of its own",

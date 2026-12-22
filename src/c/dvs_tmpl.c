@@ -122,87 +122,6 @@ static int64_t sext(uint64_t v, uint32_t w) {
 #define NODE(t, r)  ((const void *)POOL_PTR((t)->p, (r)))
 #define KIND(t, r)  (*(const uint32_t *)NODE(t, r))
 
-static ty_t type_of(const dvs_tmpl_t *t, dvs_expr_t r) {
-    /* Each node's type is a leaf's or one operand's, so a loop down that
-     * operand: an extend above fixes the width, a concat above adds its low
-     * part and makes it unsigned. */
-    uint32_t add = 0, wfix = 0;
-    int fixed = 0, unsg = 0;
-    for (;;) {
-        const void *n = NODE(t, r);
-        ty_t ty = {1, 0};
-        dvs_expr_t next = EXPR_NULL;
-        switch (KIND(t, r)) {
-        case EXPR_CONST: dvs_sv_const_type(n, &ty.w, &ty.sg); break;
-        case EXPR_CONST_WIDE:
-            ty.w = ((const ExprConstWide *)n)->width;
-            ty.sg = ((const ExprConstWide *)n)->is_signed;
-            break;
-        case EXPR_VAR: {
-            uint32_t v = ((const ExprVar *)n)->var_id;
-            if (v < t->n_vars) { ty.w = t->vwidth[v]; ty.sg = t->vsigned[v]; }
-            break;
-        }
-        case EXPR_BINARY: {
-            uint32_t op = ((const ExprBinary *)n)->op;
-            if (op < DVS_BIN_EQ || op == DVS_BIN_ASHR) {
-                next = ((const ExprBinary *)n)->lhs;
-            } else if (dvs_binop_is_typed(op) && !dvs_binop_is_typed_cmp(op)) {
-                /* The wider operand's width, the operator's own signedness. */
-                ty_t l = type_of(t, ((const ExprBinary *)n)->lhs);
-                ty.w = l.w;
-                if (op != DVS_BIN_LSHR) {
-                    ty_t rr = type_of(t, ((const ExprBinary *)n)->rhs);
-                    if (rr.w > ty.w) ty.w = rr.w;
-                }
-                ty.sg = dvs_binop_typed_signed(op);
-            }
-            break;
-        }
-        case EXPR_UNARY:
-            if (((const ExprUnary *)n)->op != DVS_UN_NOT) next = ((const ExprUnary *)n)->operand;
-            break;
-        case EXPR_ITE: next = ((const ExprITE *)n)->then_e; break;
-        case EXPR_EXTEND:
-            if (!fixed) { wfix = ((const ExprExtend *)n)->to_bits + add; fixed = 1; }
-            next = ((const ExprExtend *)n)->operand;
-            break;
-        case EXPR_SV_CAST:
-            ty.w = ((const ExprSvCast *)n)->to_bits;
-            ty.sg = ((const ExprSvCast *)n)->dst_signed;
-            break;
-        case EXPR_CAST:
-            ty.w = ((const ExprCast *)n)->to_bits;
-            ty.sg = ((const ExprCast *)n)->to_signed;
-            break;
-        case EXPR_EXTRACT:
-            ty.w = ((const ExprExtract *)n)->hi_bit - ((const ExprExtract *)n)->lo_bit + 1;
-            break;
-        case EXPR_CONCAT:
-            if (!fixed) add += ((const ExprConcat *)n)->lo_width;
-            unsg = 1;
-            next = ((const ExprConcat *)n)->hi;
-            break;
-        case EXPR_ARRAY_SIZE:
-        case EXPR_LOOP_INDEX: ty.w = 32; ty.sg = 1; break;
-        case EXPR_ELEM: {
-            const array_t *a = &t->arr[((const ExprElem *)n)->array_id];
-            ty.w = a->width;
-            ty.sg = a->is_signed;
-            break;
-        }
-        case EXPR_REDUCE: next = ((const ExprReduce *)n)->body; break;
-        default: break;   /* in-range/in-set/in-ranges and the relations: Boolean */
-        }
-        if (next == EXPR_NULL) {
-            ty.w = fixed ? wfix : ty.w + add;
-            if (unsg) ty.sg = 0;
-            return ty;
-        }
-        r = next;
-    }
-}
-
 /* The binding of loop levels during an expansion. */
 typedef struct {
     int32_t  val[DVS_MAX_LOOP_LEVELS];
@@ -609,6 +528,9 @@ typedef struct {
     uint64_t      *memo_tick;
     uint8_t       *dep_done;
     uint8_t       *dep;      /* bit per loop level the node reads */
+    uint32_t       n_memo;   /* slots of each memo */
+    uint32_t      *ty_memo;  /* the width of a typed division, remainder or LSHR,
+                              * 0 if not known; allocated at the first one */
     /* element-local problems: the array and level, and the var of each source */
     uint32_t       local_array, local_level;
     uint32_t      *map_scalar, *map_elem, *map_size, map_index;
@@ -642,6 +564,108 @@ typedef struct {
     uint64_t       rank_base;       /* the ranks before the body being added */
     uint64_t       n_ranks;
 } xp_t;
+
+static ty_t type_of(xp_t *x, dvs_expr_t r);
+
+/* A typed division, remainder or LSHR: the wider operand's width (LSHR: the
+ * left one's), the operator's own signedness. */
+static ty_t type_of_typed(xp_t *x, dvs_expr_t r) {
+    const ExprBinary *n = NODE(x->t, r);
+    ty_t ty = {1, 0};
+    if (!x->ty_memo && !(x->ty_memo = calloc(x->n_memo, sizeof *x->ty_memo))) {
+        x->err = DVS_RANDOMIZE_ERROR;
+        return ty;
+    }
+    uint32_t *m = &x->ty_memo[slot_of(r)];
+    ty.sg = (uint8_t)dvs_binop_typed_signed(n->op);
+    if (*m) { ty.w = *m; return ty; }
+    if (deep(x->t)) { x->err = DVS_RANDOMIZE_ERROR; return ty; }
+    ty.w = type_of(x, n->lhs).w;
+    if (n->op != DVS_BIN_LSHR && !x->err) {
+        uint32_t w = type_of(x, n->rhs).w;
+        if (w > ty.w) ty.w = w;
+    }
+    if (!x->err) *m = ty.w;
+    return ty;
+}
+
+/* The type of `r`. x->err is set when the stack or the memory runs out; the
+ * type returned is then no type to build on. */
+static ty_t type_of(xp_t *x, dvs_expr_t r) {
+    const dvs_tmpl_t *t = x->t;
+    /* Each node's type is a leaf's or one operand's, so a loop down that
+     * operand: an extend above fixes the width, a concat above adds its low
+     * part and makes it unsigned. A typed division's is both operands': it
+     * recurses, once per node (ty_memo). */
+    uint32_t add = 0, wfix = 0;
+    int fixed = 0, unsg = 0;
+    for (;;) {
+        const void *n = NODE(t, r);
+        ty_t ty = {1, 0};
+        dvs_expr_t next = EXPR_NULL;
+        switch (KIND(t, r)) {
+        case EXPR_CONST: dvs_sv_const_type(n, &ty.w, &ty.sg); break;
+        case EXPR_CONST_WIDE:
+            ty.w = ((const ExprConstWide *)n)->width;
+            ty.sg = ((const ExprConstWide *)n)->is_signed;
+            break;
+        case EXPR_VAR: {
+            uint32_t v = ((const ExprVar *)n)->var_id;
+            if (v < t->n_vars) { ty.w = t->vwidth[v]; ty.sg = t->vsigned[v]; }
+            break;
+        }
+        case EXPR_BINARY: {
+            uint32_t op = ((const ExprBinary *)n)->op;
+            if (op < DVS_BIN_EQ || op == DVS_BIN_ASHR) {
+                next = ((const ExprBinary *)n)->lhs;
+            } else if (dvs_binop_is_typed(op) && !dvs_binop_is_typed_cmp(op)) {
+                ty = type_of_typed(x, r);
+            }
+            break;
+        }
+        case EXPR_UNARY:
+            if (((const ExprUnary *)n)->op != DVS_UN_NOT) next = ((const ExprUnary *)n)->operand;
+            break;
+        case EXPR_ITE: next = ((const ExprITE *)n)->then_e; break;
+        case EXPR_EXTEND:
+            if (!fixed) { wfix = ((const ExprExtend *)n)->to_bits + add; fixed = 1; }
+            next = ((const ExprExtend *)n)->operand;
+            break;
+        case EXPR_SV_CAST:
+            ty.w = ((const ExprSvCast *)n)->to_bits;
+            ty.sg = ((const ExprSvCast *)n)->dst_signed;
+            break;
+        case EXPR_CAST:
+            ty.w = ((const ExprCast *)n)->to_bits;
+            ty.sg = ((const ExprCast *)n)->to_signed;
+            break;
+        case EXPR_EXTRACT:
+            ty.w = ((const ExprExtract *)n)->hi_bit - ((const ExprExtract *)n)->lo_bit + 1;
+            break;
+        case EXPR_CONCAT:
+            if (!fixed) add += ((const ExprConcat *)n)->lo_width;
+            unsg = 1;
+            next = ((const ExprConcat *)n)->hi;
+            break;
+        case EXPR_ARRAY_SIZE:
+        case EXPR_LOOP_INDEX: ty.w = 32; ty.sg = 1; break;
+        case EXPR_ELEM: {
+            const array_t *a = &t->arr[((const ExprElem *)n)->array_id];
+            ty.w = a->width;
+            ty.sg = a->is_signed;
+            break;
+        }
+        case EXPR_REDUCE: next = ((const ExprReduce *)n)->body; break;
+        default: break;   /* in-range/in-set/in-ranges and the relations: Boolean */
+        }
+        if (next == EXPR_NULL) {
+            ty.w = fixed ? wfix : ty.w + add;
+            if (unsg) ty.sg = 0;
+            return ty;
+        }
+        r = next;
+    }
+}
 
 static uint8_t dep_of(xp_t *x, dvs_expr_t r) {
     uint32_t s = slot_of(r);
@@ -733,7 +757,8 @@ static dvs_expr_t xp_elem(xp_t *x, const ExprElem *n) {
         if (i >= 0 && (uint64_t)i < size) return dvs_builder_expr_var(x->b, base + (uint32_t)i);
         return const_of(x->b, 0, ety);
     }
-    ity = type_of(x->t, n->index);
+    ity = type_of(x, n->index);
+    if (x->err) return EXPR_NULL;
     if (ity.w > 64) { x->err = DVS_RANDOMIZE_ERROR; return EXPR_NULL; }
     dvs_expr_t idx = xp(x, n->index);
     if (idx == EXPR_NULL) return EXPR_NULL;
@@ -756,7 +781,8 @@ static dvs_expr_t xp_reduce(xp_t *x, const ExprReduce *n) {
                                                            x->array_map[n->array_id],
                                                            n->level, body);
     }
-    const ty_t ty = type_of(x->t, n->body);
+    const ty_t ty = type_of(x, n->body);
+    if (x->err) return EXPR_NULL;
     const uint32_t size = x->sizes[n->array_id];
     if ((x->env.bound >> n->level) & 1) { x->err = DVS_RANDOMIZE_ERROR; return EXPR_NULL; }
     if (size == 0) {
@@ -984,6 +1010,7 @@ static int xp_init(xp_t *x, dvs_tmpl_t *t, dvs_builder_t *b) {
     uint32_t n = t->n_slots ? t->n_slots : 1;
     x->memo = malloc(n * sizeof *x->memo);
     x->memo_tick = calloc(n, sizeof *x->memo_tick);
+    x->n_memo = (uint32_t)n;
     x->dep_done = calloc(n, 1);
     x->dep = calloc(n, 1);
     x->b = b ? b : dvs_builder_create(0, NULL);
@@ -998,6 +1025,7 @@ static void xp_fini(xp_t *x) {
     free(x->memo);
     free(x->memo_tick);
     free(x->dep_done);
+    free(x->ty_memo);
     free(x->dep);
     free(x->map_scalar);
     free(x->map_elem);
