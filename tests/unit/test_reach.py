@@ -237,3 +237,58 @@ def test_side_constraints_drive_learning(seed):
         finally:
             ctx.destroy()
             b.destroy()
+
+
+def _power_soft_ctx(H, target, soft_skips):
+    """The power chain with a soft "label k is a skip" for each k given."""
+    states, edges = _power_graph()
+    b, layers, labels = _chain(H)
+    for f in range(4):
+        _eq(b, layers[0][f], 0)
+        _eq(b, layers[H][f], target[f])
+    for k in soft_skips:
+        b.add_soft_constraint(b.expr_binary(BIN_EQ, b.expr_var(labels[k]), b.expr_const(0)))
+    buf, _ = b.finalize()
+    ctx = SolveCtx(buf)
+    rc = ctx.add_reach(layers, labels, states, edges)
+    return b, ctx, rc, layers, labels, states, edges
+
+
+@pytest.mark.parametrize("lcg,fair", [(False, False), (True, False), (False, True), (True, True)])
+@pytest.mark.parametrize("skips,all_hold", [
+    (range(20, 24), True),     # 20 moves, then 4 skips: every soft holds
+    (range(0, 24), False),     # all skips: some softs must be relaxed
+])
+def test_softs_relax_instead_of_refuting_the_add(lcg, fair, skips, all_hold):
+    # Softs are assumed active while the add propagates: a conflict then
+    # is not a refutation (rc=-2), the solve relaxes softs (B138).
+    H, target = 24, (5, 5, 5, 5)
+    b, ctx, rc, layers, labels, states, edges = _power_soft_ctx(H, target, skips)
+    try:
+        assert rc == 0
+        es = {(states[f], l, states[t]) for f, l, t in edges}
+        for seed in range(4):
+            cp = ctx.checkpoint()
+            assert ctx.solve(seed=seed, use_lcg=lcg, fair_pick=fair) == SOLVE_OK
+            path = [tuple(ctx.get_value(v) for v in layer) for layer in layers]
+            labs = [ctx.get_value(v) for v in labels]
+            assert path[0] == (0, 0, 0, 0) and path[-1] == target
+            for k in range(H):
+                assert (path[k], labs[k], path[k + 1]) in es
+            if all_hold:
+                assert all(labs[k] == 0 for k in skips)
+            ctx.restore(cp)
+    finally:
+        ctx.destroy()
+        b.destroy()
+
+
+def test_softs_do_not_hide_a_hard_refutation():
+    # Too short whatever the softs: the add stands, the solve says UNSAT.
+    b, ctx, rc, *_ = _power_soft_ctx(19, (5, 5, 5, 5), range(0, 19))
+    try:
+        assert rc == 0
+        assert ctx.solve(seed=1, use_lcg=True) == SOLVE_UNSAT
+    finally:
+        ctx.destroy()
+        b.destroy()

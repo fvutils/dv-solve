@@ -442,6 +442,12 @@ int dvs_solver_add_reach(dvs_ctx_t *ctx, uint32_t n_layers, uint32_t n_fields,
 
     DVS_RELEASE(ctx->alloc, ids, tmp_sz);
     ids = NULL;
+    /* Not with soft constraints in the context (as _solver_add_constraint_body):
+     * propagated now, the softs would be assumed active, and a conflict
+     * read as a refutation (rc=-2) when relaxing a soft resolves it. The
+     * narrowing would also sit below a later checkpoint, where relaxation
+     * can't undo it (B138). The solve propagates it (it is queued). */
+    if (ctx->n_assumptions > 0) return 0;
     PropResult pr = dvs_solver_propagate(ctx);
     if (pr == PROP_CONFLICT && ctx->prop_aborted) { ctx->prop_aborted = 0; return 0; }
     return pr == PROP_CONFLICT ? -2 : 0;
