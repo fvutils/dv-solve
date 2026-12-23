@@ -601,5 +601,8 @@ def test_deep(shape, depth, engine):
     a process of its own: a miss is stopped, not waited for."""
     limit = "import resource as r; r.setrlimit(r.RLIMIT_AS, (4 << 30, 4 << 30))\n" \
         if sys.platform == "linux" and "asan" not in os.environ.get("LD_PRELOAD", "") else ""
+    # The child imports what this process does (src/ may be on sys.path through
+    # conftest, not through PYTHONPATH).
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
     subprocess.run([sys.executable, "-c", limit + DEEP, shape, engine, str(depth)],
-                   check=True, timeout=20)
+                   check=True, timeout=20, env=env)
