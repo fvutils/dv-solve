@@ -13,6 +13,8 @@
  * countones / clog2, a division by zero, or a type wider than 64 bits are
  * skipped (skip flag) rather than misreported.
  */
+#include <stdlib.h>
+#include <string.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -592,6 +594,39 @@ static VI _ev(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
             if (*skip) return 0;
         }
         return 0;
+    }
+    case EXPR_REACH: {
+        /* Every step k is some edge: layer k is its source state, label k its
+         * label, layer k+1 its target; values compare as int64 (as bb_reach). */
+        const ExprReach *er = (const ExprReach *)dvs_pool_ptr(&sp->pool, ref);
+        const uint32_t L = er->n_layers, F = er->n_fields, E = er->n_edges;
+        const uint64_t nr = dvs_reach_n_refs(er);
+        const dvs_expr_t *refs = dvs_reach_refs(er);
+        const int64_t *st = dvs_reach_states(er), *lab = dvs_reach_labels(er);
+        const uint32_t *from = dvs_reach_from(er), *to = dvs_reach_to(er);
+        if (nr > (1u << 22)) { *skip = 1; return 0; }
+        int64_t *x = (int64_t *)malloc((size_t)nr * sizeof *x);
+        if (!x) { *skip = 1; return 0; }
+        for (uint64_t i = 0; i < nr && !*skip; i++) {
+            VTy t = _vtype(ctx, sp, refs[i], skip);
+            if (*skip) break;
+            if (t.w > 64) { *skip = 1; break; }
+            x[i] = (int64_t)(uint64_t)(VU)_ev(ctx, sp, refs[i], t.w, t.s, skip);
+        }
+        int ok = !*skip;
+        for (uint32_t k = 0; ok && k + 1 < L; k++) {
+            const int64_t *a = x + (uint64_t)k * F, *b = a + F;
+            int64_t lk = x[(uint64_t)L * F + k];
+            int found = 0;
+            for (uint32_t e = 0; e < E && !found; e++) {
+                if (lab[e] != lk) continue;
+                const int64_t *sf = st + (uint64_t)from[e] * F, *stt = st + (uint64_t)to[e] * F;
+                found = !memcmp(a, sf, (size_t)F * 8u) && !memcmp(b, stt, (size_t)F * 8u);
+            }
+            ok = found;
+        }
+        free(x);
+        return *skip ? 0 : ok;
     }
     case EXPR_ARRAY_SELECT: {
         /* r == base[idx]. An out-of-range index, or a result and element of

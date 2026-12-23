@@ -947,6 +947,13 @@ static int subst_reaches_var(dvs_bbsolver_t *S,
             if (subst_reaches_var(S, xs[i], target_var, visited)) return 1;
         return 0;
     }
+    case EXPR_REACH: {
+        const ExprReach *er = (const ExprReach *)kp;
+        const dvs_expr_t *xs = dvs_reach_refs(er);
+        for (uint64_t i = 0; i < dvs_reach_n_refs(er); i++)
+            if (subst_reaches_var(S, xs[i], target_var, visited)) return 1;
+        return 0;
+    }
     case EXPR_COUNTONES: {
         const ExprCountones *ec = (const ExprCountones *)kp;
         return subst_reaches_var(S, ec->result, target_var, visited)
@@ -1067,6 +1074,13 @@ static int _direct_vars(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t target,
         const dvs_expr_t *xs = (const dvs_expr_t *)(es + 1);
         if (_direct_vars(S, es->result, target, flag)) return 1;
         for (uint32_t i = 0; i < es->n_vars; i++)
+            if (_direct_vars(S, xs[i], target, flag)) return 1;
+        return 0;
+    }
+    case EXPR_REACH: {
+        const ExprReach *er = (const ExprReach *)kp;
+        const dvs_expr_t *xs = dvs_reach_refs(er);
+        for (uint64_t i = 0; i < dvs_reach_n_refs(er); i++)
             if (_direct_vars(S, xs[i], target, flag)) return 1;
         return 0;
     }
@@ -1561,6 +1575,12 @@ static void count_fanout_from(dvs_bbsolver_t *S, const dvs_expr_t *roots,
             for (uint32_t i = 0; i < es->n_vars; i++) FO_EDGE(xs[i]);
             break;
         }
+        case EXPR_REACH: {
+            const ExprReach *er = (const ExprReach *)kp;
+            const dvs_expr_t *xs = dvs_reach_refs(er);
+            for (uint64_t i = 0; i < dvs_reach_n_refs(er); i++) FO_EDGE(xs[i]);
+            break;
+        }
         case EXPR_COUNTONES:
             FO_EDGE(((ExprCountones *)kp)->result);
             FO_EDGE(((ExprCountones *)kp)->operand);
@@ -1707,6 +1727,12 @@ static void compute_components(dvs_bbsolver_t *S) {
                 const dvs_expr_t *xs = (const dvs_expr_t *)(es + 1);
                 CC_EDGE(es->result);
                 for (uint32_t i = 0; i < es->n_vars; i++) CC_EDGE(xs[i]);
+                break;
+            }
+            case EXPR_REACH: {
+                const ExprReach *er = (const ExprReach *)kp;
+                const dvs_expr_t *xs = dvs_reach_refs(er);
+                for (uint64_t i = 0; i < dvs_reach_n_refs(er); i++) CC_EDGE(xs[i]);
                 break;
             }
             case EXPR_COUNTONES:
@@ -2471,6 +2497,54 @@ static BB_NOINLINE dvs_bv_t bb_in_set(dvs_bbsolver_t *S, dvs_expr_t ref) {
     return acc;
 }
 
+/* A reach node as its expansion: every step k is some edge e,
+ *   layer[k] == states[from[e]] & label[k] == label[e] & layer[k+1] == states[to[e]].
+ * at[k*N+s] is the bit "layer k is state s"; values compare as int64. */
+static BB_NOINLINE dvs_bv_t bb_reach(dvs_bbsolver_t *S, dvs_expr_t ref) {
+    const ExprReach *er = (const ExprReach *)POOL_PTR(S->problem, ref);
+    const uint32_t L = er->n_layers, F = er->n_fields, N = er->n_states, E = er->n_edges;
+    const dvs_expr_t *refs = dvs_reach_refs(er);
+    const int64_t *st = dvs_reach_states(er), *lab = dvs_reach_labels(er);
+    const uint32_t *from = dvs_reach_from(er), *to = dvs_reach_to(er);
+    dvs_bv_t out = dvs_bb_value_u64(S->bb, 1, 1);
+    if ((uint64_t)L * N > (1u << 24)) return err_bv(S, "reach too large to bit-blast");
+    dvs_bv_t *at = (dvs_bv_t *)malloc((size_t)L * N * sizeof *at);
+    if (!at) return err_bv(S, "out of memory");
+    for (uint32_t k = 0; k < L && !S->had_error; k++) {
+        dvs_bv_t x[64];
+        uint32_t nf = F < 64 ? F : 64;
+        if (F > 64) { out = err_bv(S, "reach with more than 64 fields"); break; }
+        for (uint32_t f = 0; f < nf && !S->had_error; f++)
+            x[f] = ext_ref(S, bb_expr(S, refs[k * F + f], 0), refs[k * F + f], 64);
+        if (S->had_error) break;
+        for (uint32_t s = 0; s < N; s++) {
+            dvs_bv_t b = { NULL, 0 };
+            for (uint32_t f = 0; f < F; f++) {
+                dvs_bv_t c = dvs_bb_value_u64(S->bb, 64, (uint64_t)st[(uint64_t)s * F + f]);
+                dvs_bv_t eq = dvs_bb_eq(S->bb, x[f], c);
+                b = f ? dvs_bb_and(S->bb, b, eq) : eq;
+            }
+            at[(uint64_t)k * N + s] = b;
+        }
+    }
+    for (uint32_t k = 0; k + 1 < L && !S->had_error; k++) {
+        dvs_expr_t aref = refs[(uint64_t)L * F + k];
+        dvs_bv_t a = ext_ref(S, bb_expr(S, aref, 0), aref, 64);
+        if (S->had_error) break;
+        dvs_bv_t any = dvs_bb_value_u64(S->bb, 1, 0);
+        for (uint32_t e = 0; e < E; e++) {
+            dvs_bv_t t = dvs_bb_and(S->bb, at[(uint64_t)k * N + from[e]],
+                                    at[(uint64_t)(k + 1) * N + to[e]]);
+            t = dvs_bb_and(S->bb, t, dvs_bb_eq(S->bb, a,
+                                                dvs_bb_value_u64(S->bb, 64, (uint64_t)lab[e])));
+            any = dvs_bb_or(S->bb, any, t);
+        }
+        out = dvs_bb_and(S->bb, out, any);
+    }
+    free(at);
+    return out;
+}
+
 static BB_NOINLINE dvs_bv_t bb_in_ranges(dvs_bbsolver_t *S, dvs_expr_t ref) {
     /* OR over ranges of (value >= lo_i AND value <= hi_i). */
     ExprInRanges *node = (ExprInRanges *)POOL_PTR(S->problem, ref);
@@ -2705,6 +2779,7 @@ static dvs_bv_t bb_expr(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t hint_width) 
     case EXPR_EXTRACT:  out = bb_extract(S, (ExprExtract *)kp); break;
     case EXPR_CONCAT:   out = bb_concat(S, (ExprConcat *)kp); break;
     case EXPR_SUM:      out = bb_sum(S, (ExprSum *)kp); break;
+    case EXPR_REACH:    out = bb_reach(S, ref); break;
     case EXPR_COUNTONES: out = bb_countones(S, (ExprCountones *)kp); break;
     case EXPR_CLOG2:    out = bb_clog2(S, (ExprClog2 *)kp); break;
     case EXPR_ARRAY_SELECT: out = bb_array_select(S, (ExprArraySelect *)kp); break;

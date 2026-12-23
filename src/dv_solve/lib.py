@@ -452,6 +452,12 @@ def _wire_builder_argtypes(lib: ctypes.CDLL) -> None:
     lib.dvs_builder_expr_sum.argtypes = [c.c_void_p, c.c_uint32,
                                      c.c_uint32, c.c_void_p]
 
+    lib.dvs_builder_expr_reach.restype  = c.c_uint32
+    lib.dvs_builder_expr_reach.argtypes = [c.c_void_p, c.c_uint32, c.c_uint32,
+                                       c.c_void_p, c.c_void_p, c.c_uint32,
+                                       c.c_void_p, c.c_uint32, c.c_void_p,
+                                       c.c_void_p, c.c_void_p]
+
     lib.dvs_builder_expr_countones.restype  = c.c_uint32
     lib.dvs_builder_expr_countones.argtypes = [c.c_void_p, c.c_uint32, c.c_uint32]
 

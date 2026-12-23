@@ -121,7 +121,12 @@ AT(dvs_problem_t, n_array_exports, 108); AT(dvs_problem_t, array_exports_head, 1
 AT(dvs_problem_t, _p32, 116); AT(dvs_problem_t, pool, 120);
 
 /* The stored enumerations: the last value of each. */
-_Static_assert(EXPR_REDUCE == 21 && DVS_BIN_ASHR == 18 && DVS_BIN_LSHR == 32 && DVS_UN_INVERT == 2
+SIZE(ExprReach, 24); AT(ExprReach, kind, 0); AT(ExprReach, n_layers, 4);
+AT(ExprReach, n_fields, 8); AT(ExprReach, n_states, 12); AT(ExprReach, n_edges, 16);
+AT(ExprReach, _pad, 20);
+
+_Static_assert(EXPR_REACH == 22 && DVS_BIN_ASHR == 18 && DVS_BIN_LSHR == 32
+               && DVS_UN_INVERT == 2
                && DVS_VAR_IMPORT == 4, "stored enumeration values");
 
 /* The fixed part of each node kind, by ExprKind. */
@@ -131,9 +136,9 @@ static const uint8_t _node_fixed[] = {
     sizeof(ExprExtract), sizeof(ExprConcat), sizeof(ExprSum), sizeof(ExprCountones),
     sizeof(ExprClog2), sizeof(ExprArraySelect), sizeof(ExprInRanges), sizeof(ExprSvCast),
     sizeof(ExprCast), sizeof(ExprConstWide), sizeof(ExprArraySize), sizeof(ExprLoopIndex),
-    sizeof(ExprElem), sizeof(ExprReduce),
+    sizeof(ExprElem), sizeof(ExprReduce), sizeof(ExprReach),
 };
-_Static_assert(sizeof _node_fixed == EXPR_REDUCE + 1, "a size for every kind");
+_Static_assert(sizeof _node_fixed == EXPR_REACH + 1, "a size for every kind");
 
 int dvs_image_node(const void *node, uint64_t avail, image_node_t *out) {
     memset(out, 0, sizeof *out);
@@ -222,6 +227,22 @@ int dvs_image_node(const void *node, uint64_t avail, image_node_t *out) {
             return -1;
         k[0] = n->body; out->n_kids = 1;
         break;
+    }
+    case EXPR_REACH: {
+        /* Its refs are `more`; the states and edges after them are data. */
+        const ExprReach *n = node;
+        if (n->n_layers < 2 || !n->n_fields || !n->n_states || !n->n_edges
+                || n->n_layers > 0xFFFFFFu || n->n_fields > 0xFFFFu
+                || n->n_states > 0xFFFFFFu || n->n_edges > 0xFFFFFFu)
+            return -1;
+        out->more = dvs_reach_refs(n); out->n_more = dvs_reach_n_refs(n);
+        uint64_t size = dvs_reach_size(n);
+        if (size > avail) return -1;
+        const uint32_t *fr = dvs_reach_from(n), *to = dvs_reach_to(n);
+        for (uint32_t e = 0; e < n->n_edges; e++)
+            if (fr[e] >= n->n_states || to[e] >= n->n_states) return -1;
+        out->size = size;
+        return 0;
     }
     default: break;   /* EXPR_CONST, EXPR_VAR, EXPR_ARRAY_SIZE, EXPR_LOOP_INDEX: leaves */
     }
@@ -501,6 +522,10 @@ int dvs_problem_check_image(const void *img, size_t size, char *why, size_t whyl
                 break;
             }
             MARK(c);
+            if (!rc && w[0] == EXPR_REACH && *(const uint32_t *)(pool + c) != EXPR_VAR) {
+                rc = _fail(why, whylen, "reach node at offset %u refers to a non-variable", r);
+                break;
+            }
         }
     }
 #undef OFF_OK

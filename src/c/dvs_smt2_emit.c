@@ -118,6 +118,7 @@ static int _is_boolish(E *e, dvs_expr_t r) {
         return ((ExprUnary *)_P(e, r))->op == DVS_UN_NOT;
     case EXPR_IN_RANGE: case EXPR_IN_SET: case EXPR_IN_RANGES:
     case EXPR_SUM: case EXPR_COUNTONES: case EXPR_CLOG2: case EXPR_ARRAY_SELECT:
+    case EXPR_REACH:
         return 1;
     default:
         return 0;
@@ -421,6 +422,44 @@ static void _aggregate(E *e, dvs_expr_t ref, DvsOBuf *o) {
             dvs_ob_str(o, "))");
         }
         dvs_ob_add(o, ")", 1);
+        return;
+    }
+    case EXPR_REACH: {
+        /* The expansion (as bb_reach): every step k is some edge e,
+         *   layer[k] == states[from[e]] & label[k] == label[e]
+         *   & layer[k+1] == states[to[e]];
+         * values compare as int64 (each ref extended by its signedness). */
+        const ExprReach *er = (const ExprReach *)_P(e, ref);
+        const uint32_t L = er->n_layers, F = er->n_fields, E = er->n_edges;
+        const dvs_expr_t *refs = dvs_reach_refs(er);
+        const int64_t *st = dvs_reach_states(er), *lab = dvs_reach_labels(er);
+        const uint32_t *from = dvs_reach_from(er), *to = dvs_reach_to(er);
+        dvs_ob_str(o, "(and");
+        for (uint32_t k = 0; k + 1 < L; k++) {
+            dvs_expr_t aref = refs[(uint64_t)L * F + k];
+            dvs_ob_str(o, " (or");
+            for (uint32_t ed = 0; ed < E; ed++) {
+                dvs_ob_str(o, " (and");
+                for (uint32_t side = 0; side < 2; side++) {
+                    uint32_t layer = k + side, s = side ? to[ed] : from[ed];
+                    for (uint32_t f = 0; f < F; f++) {
+                        dvs_expr_t xr = refs[(uint64_t)layer * F + f];
+                        dvs_ob_str(o, " (= ");
+                        _val(e, xr, 64, _type(e, xr).s, o);
+                        dvs_ob_add(o, " ", 1);
+                        dvs_smt2_emit_value(o, st[(uint64_t)s * F + f], 64);
+                        dvs_ob_add(o, ")", 1);
+                    }
+                }
+                dvs_ob_str(o, " (= ");
+                _val(e, aref, 64, _type(e, aref).s, o);
+                dvs_ob_add(o, " ", 1);
+                dvs_smt2_emit_value(o, lab[ed], 64);
+                dvs_ob_str(o, "))");
+            }
+            dvs_ob_str(o, " false)");
+        }
+        dvs_ob_str(o, " true)");
         return;
     }
     default:

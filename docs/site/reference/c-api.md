@@ -776,6 +776,16 @@ return to {c:func}`dvs_builder_add_constraint`.
 The constraint `result == var_refs[0] + var_refs[1] + ...`.
 ```
 
+```{c:function} dvs_expr_t dvs_builder_expr_reach(dvs_builder_t *b, uint32_t n_layers, uint32_t n_fields, const dvs_expr_t *layer_refs, const dvs_expr_t *label_refs, uint32_t n_states, const int64_t *states, uint32_t n_edges, const uint32_t *from, const int64_t *labels, const uint32_t *to)
+The constraint that layers 0..n_layers-1 are a walk over a labelled graph.
+Each layer is `n_fields` variables (`layer_refs`, row-major); each step k
+has a label variable (`label_refs[k]`, n_layers-1 of them) and takes an
+edge e: layer k equals state `from[e]`, label k equals `labels[e]` and
+layer k+1 equals state `to[e]`. A state is n_fields values (`states`,
+row-major, n_states of them). Every ref is a variable. `EXPR_NULL` if the
+sizes are 0 (n_layers < 2) or the pool is full.
+```
+
 ```{c:function} dvs_expr_t dvs_builder_expr_countones(dvs_builder_t *b, dvs_expr_t result, dvs_expr_t operand)
 The constraint `result == $countones(operand)`.
 ```

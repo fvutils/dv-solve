@@ -97,14 +97,16 @@ static int _fits(const ReachView *v, uint32_t F, uint32_t k, uint32_t s) {
 }
 
 /* The layered sets under the bounds in v->xlo..v->ahi; the hulls of what
- * survives in v->oxlo..v->oahi. Returns 1 when nothing survives. */
-static int _compute(const ReachInfo *ri, ReachView *v) {
+ * survives in v->oxlo..v->oahi. Returns 1 when nothing survives. Adds the
+ * states and edges it looked at to *visits. */
+static int _compute(const ReachInfo *ri, ReachView *v, uint64_t *visits) {
     const uint32_t L = ri->L, F = ri->F, N = ri->N, W = ri->W;
     memset(v->fwd, 0, (size_t)L * W * sizeof(uint64_t));
     memset(v->bwd, 0, (size_t)L * W * sizeof(uint64_t));
 
     uint64_t *f0 = v->fwd;
     int any = 0;
+    *visits += (uint64_t)N + 2u * (uint64_t)L * W;
     for (uint32_t s = 0; s < N; s++)
         if (_fits(v, F, 0, s)) { f0[s >> 6] |= 1ull << (s & 63); any = 1; }
     if (!any) return 1;
@@ -117,6 +119,7 @@ static int _compute(const ReachInfo *ri, ReachView *v) {
         for (uint32_t w = 0; w < W; w++) {
             for (uint64_t m = prev[w]; m; m &= m - 1) {
                 uint32_t s = (w << 6) + (uint32_t)__builtin_ctzll(m);
+                *visits += v->ostart[s + 1] - v->ostart[s];
                 for (uint32_t e = v->ostart[s]; e < v->ostart[s + 1]; e++) {
                     if (v->olab[e] < llo || v->olab[e] > lhi) continue;
                     uint32_t t = v->oto[e];
@@ -143,6 +146,7 @@ static int _compute(const ReachInfo *ri, ReachView *v) {
         for (uint32_t w = 0; w < W; w++) {
             for (uint64_t m = fk[w]; m; m &= m - 1) {
                 uint32_t s = (w << 6) + (uint32_t)__builtin_ctzll(m);
+                *visits += v->ostart[s + 1] - v->ostart[s];
                 for (uint32_t e = v->ostart[s]; e < v->ostart[s + 1]; e++) {
                     int64_t l = v->olab[e];
                     if (l < llo || l > lhi) continue;
@@ -174,6 +178,17 @@ static int _compute(const ReachInfo *ri, ReachView *v) {
         }
     }
     return 0;
+}
+
+/* One firing here can cost as much as many thousand small ones: charge it to
+ * the work count, and have the next firing check the budget once 1024 units
+ * went by (dvs_solver_propagate looks every 1024th tick). */
+#define REACH_VISITS_PER_WORK 8u
+static void _charge(dvs_ctx_t *ctx, uint64_t visits) {
+    const uint64_t w = visits / REACH_VISITS_PER_WORK;
+    ctx->extra_work += w;
+    if ((ctx->prop_ticks & 0x3FFu) + w >= 0x3FFu) ctx->prop_ticks |= 0x3FFu;
+    else ctx->prop_ticks += (uint32_t)w;
 }
 
 /* Load the bounds: the current ones, or, where `cited` is given and says
@@ -215,7 +230,10 @@ static PropResult _fire_reach(Propagator *self, dvs_ctx_t *ctx) {
     ReachView v;
     _view(r, ri, &v);
     _load(ctx, ri, &v, NULL, NULL);
-    if (_compute(ri, &v)) return _wipe(ctx, ri, &v);
+    uint64_t visits = 0;
+    const int none = _compute(ri, &v, &visits);
+    _charge(ctx, visits);
+    if (none) return _wipe(ctx, ri, &v);
 
     uint32_t LF = ri->L * ri->F;
     for (uint32_t i = 0; i < LF; i++) {
@@ -305,7 +323,9 @@ static int _explain_reach(Propagator *self, dvs_ctx_t *ctx, uint32_t var_id, uin
         for (uint32_t k = 0; k + 1 < L; k++)
             ca[k] = (uint8_t)(rk >= R_ENDS_LABELS || v.av[k] == var_id);
         _load(ctx, ri, &v, cx, ca);
-        int empty = _compute(ri, &v);
+        uint64_t visits = 0;
+        int empty = _compute(ri, &v, &visits);
+        _charge(ctx, visits);
         if (!_implies(ri, &v, empty, var_id, is_lb, new_bound)) continue;
 
         out->n_lits = 0;
@@ -323,13 +343,17 @@ static int _explain_reach(Propagator *self, dvs_ctx_t *ctx, uint32_t var_id, uin
 
 PropResult dvs_reach_fire(Propagator *self, dvs_ctx_t *ctx) { return _fire_reach(self, ctx); }
 
-int dvs_solver_add_reach(dvs_ctx_t *ctx, uint32_t n_layers, uint32_t n_fields,
-                         const uint32_t *layer_vars, const uint32_t *label_vars,
-                         uint32_t n_states, const int64_t *states,
-                         uint32_t n_edges, const uint32_t *edge_from,
-                         const int64_t *edge_label, const uint32_t *edge_to) {
+/* Post the propagator. `compiling`: called by the problem compile (EXPR_REACH
+ * as a top-level hard constraint): no engine switch, no discard of the
+ * search, no propagation (the compile's own propagation follows). Returns
+ * 0, -1 (bad arguments / no memory) or -2 (conflict on propagation). */
+int dvs_reach_post(dvs_ctx_t *ctx, uint32_t n_layers, uint32_t n_fields,
+                   const uint32_t *layer_vars, const uint32_t *label_vars,
+                   uint32_t n_states, const int64_t *states,
+                   uint32_t n_edges, const uint32_t *edge_from,
+                   const int64_t *edge_label, const uint32_t *edge_to, int compiling) {
     if (!ctx || n_layers < 2 || n_fields == 0 || n_states == 0) return -1;
-    if (dvs_engine_need_cdcl(ctx) != 0) return -1;
+    if (!compiling && dvs_engine_need_cdcl(ctx) != 0) return -1;
     const uint32_t L = n_layers, F = n_fields, N = n_states, E = n_edges;
     const uint64_t LF64 = (uint64_t)L * F;
     if (LF64 > (1u << 20) || N > (1u << 24) || E > (1u << 26)) return -1;
@@ -363,9 +387,11 @@ int dvs_solver_add_reach(dvs_ctx_t *ctx, uint32_t n_layers, uint32_t n_fields,
         uniq[nu++] = ids[i];
     }
 
-    dvs_search_discard(ctx);
-    ctx->problem_fp = 0;
-    ctx->wmemo_epoch++;
+    if (!compiling) {
+        dvs_search_discard(ctx);
+        ctx->problem_fp = 0;
+        ctx->wmemo_epoch++;
+    }
 
     uint64_t o = sizeof(Reach_t) + 2ull * nu * sizeof(uint32_t);
     o = (o + 7u) & ~7ull;
@@ -442,6 +468,7 @@ int dvs_solver_add_reach(dvs_ctx_t *ctx, uint32_t n_layers, uint32_t n_fields,
 
     DVS_RELEASE(ctx->alloc, ids, tmp_sz);
     ids = NULL;
+    if (compiling) return 0;
     /* Not with soft constraints in the context (as _solver_add_constraint_body):
      * propagated now, the softs would be assumed active, and a conflict
      * read as a refutation (rc=-2) when relaxing a soft resolves it. The
@@ -454,4 +481,13 @@ int dvs_solver_add_reach(dvs_ctx_t *ctx, uint32_t n_layers, uint32_t n_fields,
 out:
     if (ids) DVS_RELEASE(ctx->alloc, ids, tmp_sz);
     return rc;
+}
+
+int dvs_solver_add_reach(dvs_ctx_t *ctx, uint32_t n_layers, uint32_t n_fields,
+                         const uint32_t *layer_vars, const uint32_t *label_vars,
+                         uint32_t n_states, const int64_t *states,
+                         uint32_t n_edges, const uint32_t *edge_from,
+                         const int64_t *edge_label, const uint32_t *edge_to) {
+    return dvs_reach_post(ctx, n_layers, n_fields, layer_vars, label_vars, n_states,
+                          states, n_edges, edge_from, edge_label, edge_to, 0);
 }

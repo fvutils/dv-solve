@@ -289,6 +289,11 @@ static uint32_t kids_of(const dvs_tmpl_t *t, dvs_expr_t r, dvs_expr_t *k, uint32
         for (uint32_t i = 0; i < s->n_vars; i++) KID(((const dvs_expr_t *)(s + 1))[i]);
         break;
     }
+    case EXPR_REACH: {
+        const ExprReach *s = n;
+        for (uint64_t i = 0; i < dvs_reach_n_refs(s); i++) KID(dvs_reach_refs(s)[i]);
+        break;
+    }
     case EXPR_EXTEND: KID(((const ExprExtend *)n)->operand); break;
     case EXPR_SV_CAST: KID(((const ExprSvCast *)n)->operand); break;
     case EXPR_CAST: KID(((const ExprCast *)n)->operand); break;
@@ -359,6 +364,7 @@ static int body_ok(const dvs_tmpl_t *t, dvs_expr_t r, void *arg) {
                    ? 0 : -1;
     }
     case EXPR_REDUCE:
+    case EXPR_REACH:
     case EXPR_ARRAY_SELECT:
     case EXPR_SUM:
     case EXPR_COUNTONES:
@@ -976,6 +982,20 @@ static dvs_expr_t xp_node(xp_t *x, dvs_expr_t r) {
     }
     case EXPR_ELEM: return xp_elem(x, n);
     case EXPR_REDUCE: return xp_reduce(x, n);
+    case EXPR_REACH: {
+        const ExprReach *e = n;
+        uint64_t m = dvs_reach_n_refs(e);
+        dvs_expr_t *out = malloc(m * sizeof *out), res = EXPR_NULL;
+        if (!out) { x->err = DVS_RANDOMIZE_ERROR; return EXPR_NULL; }
+        if (xp_list(x, dvs_reach_refs(e), (uint32_t)m, out) == 0)
+            res = dvs_builder_expr_reach(b, e->n_layers, e->n_fields, out,
+                                         out + (uint64_t)e->n_layers * e->n_fields,
+                                         e->n_states, dvs_reach_states(e), e->n_edges,
+                                         dvs_reach_from(e), dvs_reach_labels(e),
+                                         dvs_reach_to(e));
+        free(out);
+        return res;
+    }
     default:
         x->err = DVS_RANDOMIZE_ERROR;
         return EXPR_NULL;

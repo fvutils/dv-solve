@@ -412,6 +412,39 @@ class SolveProblemBuilder:
             ctypes.c_uint32(n), ctypes.cast(arr, ctypes.c_void_p),
         )
 
+    def expr_reach(self, layers: Sequence[Sequence[int]], labels: Sequence[int],
+                   states: Sequence[Sequence[int]],
+                   edges: Sequence[Tuple[int, int, int]]) -> int:
+        """Constraint: the layers are a walk over a labelled graph.
+
+        Each step ``k`` takes an edge ``(frm, label, to)``: layer ``k`` equals
+        ``states[frm]``, ``labels[k]`` equals ``label`` and layer ``k+1``
+        equals ``states[to]``. Pass the result to :meth:`add_constraint`.
+
+        Args:
+            layers: L >= 2 layers, each a list of F variable references.
+            labels: L-1 variable references, one per step.
+            states: the states, each a list of F integers.
+            edges: ``(from_state, label, to_state)`` triples.
+        """
+        L = len(layers)
+        F = len(layers[0]) if L else 0
+        if any(len(l) != F for l in layers) or any(len(s) != F for s in states):
+            raise ValueError("every layer and state needs the same number of fields")
+        if len(labels) != max(L - 1, 0):
+            raise ValueError("expr_reach needs one label per step (len(layers) - 1)")
+        refs = (ctypes.c_uint32 * (L * F))(*[r for l in layers for r in l])
+        labs = (ctypes.c_uint32 * len(labels))(*labels)
+        st = (ctypes.c_int64 * (len(states) * F))(*[v for s in states for v in s])
+        E = len(edges)
+        fr = (ctypes.c_uint32 * E)(*[e[0] for e in edges])
+        lb = (ctypes.c_int64 * E)(*[e[1] for e in edges])
+        to = (ctypes.c_uint32 * E)(*[e[2] for e in edges])
+        vp = lambda a: ctypes.cast(a, ctypes.c_void_p)
+        return self._lib.dvs_builder_expr_reach(
+            self._b, L, F, vp(refs), vp(labs), len(states), vp(st), E,
+            vp(fr), vp(lb), vp(to))
+
     def expr_countones(self, result: int, operand: int) -> int:
         """Constraint: ``result`` equals the number of 1 bits in ``operand``.
 

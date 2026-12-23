@@ -40,6 +40,7 @@ typedef enum {
     EXPR_LOOP_INDEX = 19, /* the index of an enclosing foreach: int */
     EXPR_ELEM     = 20, /* array[index]: an element, 0 out of range */
     EXPR_REDUCE   = 21, /* body(item 0) op body(item 1) op ...     */
+    EXPR_REACH    = 22, /* a walk over a labelled graph (ExprReach) */
 } ExprKind;
 
 
@@ -264,6 +265,54 @@ typedef struct {
     uint32_t n_vars;     /* number of summand variables */
     /* dvs_expr_t refs[n_vars] follow in pool (each an EXPR_VAR) */
 } ExprSum;
+
+/** Reachability over a labelled graph (EXPR_REACH): boolean, true when
+ *  layers 0..L-1 are a walk of L states, step k taking edge e with
+ *  layer[k] == states[from[e]], label[k] == label[e] and
+ *  layer[k+1] == states[to[e]]. A state is F field values. Solved natively as a
+ *  hard top-level constraint, else as its expansion. The fixed part is followed in the pool by
+ *    dvs_expr_t refs[L*F + L-1]   layers row-major (layer k field f at
+ *                                 k*F+f), then the L-1 labels; each EXPR_VAR
+ *    (pad to 8)
+ *    int64_t  states[N*F]         state s field f at s*F+f
+ *    int64_t  labels[E]
+ *    uint32_t from[E], to[E]      state indices, < N
+ *  dvs_reach_*() below give the offsets. */
+typedef struct {
+    uint32_t kind;       /* EXPR_REACH */
+    uint32_t n_layers;   /* L >= 2     */
+    uint32_t n_fields;   /* F >= 1     */
+    uint32_t n_states;   /* N >= 1     */
+    uint32_t n_edges;    /* E >= 1     */
+    uint32_t _pad;
+} ExprReach;
+
+static inline uint64_t dvs_reach_n_refs(const ExprReach *n) {
+    return (uint64_t)n->n_layers * n->n_fields + (n->n_layers ? n->n_layers - 1 : 0);
+}
+/* Byte offset of the states, from the node's start. */
+static inline uint64_t dvs_reach_states_at(const ExprReach *n) {
+    return (sizeof(ExprReach) + dvs_reach_n_refs(n) * 4u + 7u) & ~(uint64_t)7u;
+}
+static inline uint64_t dvs_reach_size(const ExprReach *n) {
+    return dvs_reach_states_at(n) + (uint64_t)n->n_states * n->n_fields * 8u
+           + (uint64_t)n->n_edges * 16u;
+}
+static inline const dvs_expr_t *dvs_reach_refs(const ExprReach *n) {
+    return (const dvs_expr_t *)(n + 1);
+}
+static inline const int64_t *dvs_reach_states(const ExprReach *n) {
+    return (const int64_t *)((const char *)n + dvs_reach_states_at(n));
+}
+static inline const int64_t *dvs_reach_labels(const ExprReach *n) {
+    return dvs_reach_states(n) + (uint64_t)n->n_states * n->n_fields;
+}
+static inline const uint32_t *dvs_reach_from(const ExprReach *n) {
+    return (const uint32_t *)(dvs_reach_labels(n) + n->n_edges);
+}
+static inline const uint32_t *dvs_reach_to(const ExprReach *n) {
+    return dvs_reach_from(n) + n->n_edges;
+}
 
 /** Popcount: result == number of 1-bits in operand. */
 typedef struct {

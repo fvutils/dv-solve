@@ -72,6 +72,7 @@ EXPR_SUM = 10
 EXPR_COUNTONES = 11
 EXPR_CLOG2 = 12
 EXPR_ARRAY_SELECT = 13
+EXPR_REACH = 22
 
 # Initial buffer size for a SolveProblem; it grows as needed.
 _SP_BUF_SIZE = 4096

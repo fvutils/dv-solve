@@ -1467,6 +1467,46 @@ out:
     return unsat;
 }
 
+/* EXPR_REACH -> the reach propagator (dvs_reach.c). `guard_id` != EXPR_NULL
+ * gates it (soft or implied reach): the propagator fires only while the guard
+ * is 1, and a conflict then refutes the guard, so relaxing the soft (guard 0)
+ * entails it. Posting at compile time tightens nothing, so nothing escapes
+ * the gate. Returns 1 (posted), 0 (declined) or -1 (conflict). */
+static int _compile_reach(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t root,
+                          uint32_t guard_id) {
+    const ExprReach *er = (const ExprReach *)dvs_pool_ptr(&sp->pool, root);
+    uint64_t nr = dvs_reach_n_refs(er);
+    if (nr == 0 || nr > (1u << 21)) return 0;
+    if (guard_id != EXPR_NULL && !ctx->prop_guard_vars) return 0;
+    const dvs_expr_t *refs = dvs_reach_refs(er);
+    uint32_t *ids = (uint32_t *)DVS_ALLOC(ctx->alloc, (size_t)nr * sizeof *ids);
+    if (!ids) return 0;
+    uint64_t i = 0;
+    for (; i < nr; i++) {
+        if (!_is_var(sp, refs[i], &ids[i])) break;
+        ids[i] = _resolve(ctx, ids[i]);
+    }
+    int rc = 0;
+    if (i == nr) {
+        uint32_t LF = er->n_layers * er->n_fields;
+        uint32_t before = ctx->n_props;
+        rc = dvs_reach_post(ctx, er->n_layers, er->n_fields, ids, ids + LF,
+                            er->n_states, dvs_reach_states(er), er->n_edges,
+                            dvs_reach_from(er), dvs_reach_labels(er),
+                            dvs_reach_to(er), 1);
+        rc = rc == 0 ? 1 : rc == -2 ? -1 : 0;
+        if (rc == 1 && guard_id != EXPR_NULL) {
+            /* room_prop in the post made the side tables cover the new id */
+            for (uint32_t pi = before; pi < ctx->n_props; pi++) {
+                ctx->prop_guard_vars[pi] = guard_id;
+                if (pi < ctx->guard_ix_nprops) ctx->guard_ix_dirty = 1;
+            }
+        }
+    }
+    DVS_RELEASE(ctx->alloc, ids, (size_t)nr * sizeof *ids);
+    return rc;
+}
+
 /* Helper: compile a constraint body in a guard-gated context.
  * Unlike _compile_constraint, this avoids compile-time bound tightening for
  * var-const patterns (which is irreversible and can't be gated). Instead,
@@ -1476,6 +1516,8 @@ static int _compile_gated_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp,
     if (root == EXPR_NULL) return 1;
 
     ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, root);
+    if (k == EXPR_REACH)
+        return _compile_reach(ctx, sp, root, guard_id);
     if (k == EXPR_BINARY) {
         ExprBinary *e = (ExprBinary *)dvs_pool_ptr(&sp->pool, root);
         uint32_t vid; int64_t cv;
@@ -5727,6 +5769,11 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
         return 1;
     }
 
+    /* ---- EXPR_REACH: a walk over a labelled graph, natively (dvs_reach.c).
+     * Gated (soft, ite branch) in _compile_gated_constraint. */
+    if (k == EXPR_REACH)
+        return _compile_reach(ctx, sp, root, EXPR_NULL);
+
     /* ---- EXPR_SUM: result == sum of var_ids[] ---- */
     if (k == EXPR_SUM) {
         ExprSum *es = (ExprSum *)dvs_pool_ptr(&sp->pool, root);
@@ -8265,6 +8312,12 @@ static void _kw_visit(KnownWalk *w, dvs_expr_t r) {
         _kw_push(w, e->result);
         const dvs_expr_t *refs = (const dvs_expr_t *)(e + 1);   /* summand exprs */
         for (uint32_t i = 0; i < e->n_vars; i++) _kw_push(w, refs[i]);
+        break;
+    }
+    case EXPR_REACH: {
+        const ExprReach *e = (const ExprReach *)n;
+        const dvs_expr_t *refs = dvs_reach_refs(e);
+        for (uint64_t i = 0; i < dvs_reach_n_refs(e); i++) _kw_push(w, refs[i]);
         break;
     }
     case EXPR_COUNTONES: _kw_push(w, ((const ExprCountones *)n)->result);

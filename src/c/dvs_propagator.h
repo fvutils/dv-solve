@@ -303,6 +303,13 @@ PropResult dvs_solver_propagate(dvs_ctx_t *ctx);
 
 /* dvs_reach.c: the reach propagator's fire (for prop_fire_name). */
 PropResult dvs_reach_fire(Propagator *self, dvs_ctx_t *ctx);
+/* dvs_reach.c: post a reach propagator; `compiling` from the problem compile
+ * (no engine switch, discard or propagation). 0, -1 bad/no memory, -2 conflict. */
+int dvs_reach_post(dvs_ctx_t *ctx, uint32_t n_layers, uint32_t n_fields,
+                   const uint32_t *layer_vars, const uint32_t *label_vars,
+                   uint32_t n_states, const int64_t *states,
+                   uint32_t n_edges, const uint32_t *edge_from,
+                   const int64_t *edge_label, const uint32_t *edge_to, int compiling);
 
 /**
  * Run propagation only (no search).  Returns PROP_OK or PROP_CONFLICT.

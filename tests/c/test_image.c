@@ -81,7 +81,7 @@ static void check_layout(void) {
     CHECK(memcmp(p, "DVSP", 4) == 0, "magic is the bytes DVSP at offset 0");
     uint32_t ver;
     memcpy(&ver, (uint8_t *)p + 4, 4);
-    CHECK(ver == DVS_PROBLEM_FORMAT_VERSION && ver == 8, "format version 8 at offset 4");
+    CHECK(ver == DVS_PROBLEM_FORMAT_VERSION && ver == 9, "format version 9 at offset 4");
     CHECK(dvs_problem_check_image(p, sz, NULL, 0) == 0, "every node kind passes the check");
     int aligned = p->dists_head % 8 == 0
         && (uintptr_t)dist_spec_entries(p, p->dists_head) % 8 == 0;
