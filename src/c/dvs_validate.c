@@ -165,6 +165,7 @@ static const DvsWideSplit *_split_of(const dvs_ctx_t *ctx, uint32_t id) {
 static VTy _vtype(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
                   int *skip) {
     VTy t = { 1, 0 };
+    ((dvs_ctx_t *)ctx)->ev_steps++;
     if (ref == EXPR_NULL || _deep(ctx)) { *skip = 1; return t; }
     ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, ref);
     switch (k) {
@@ -361,6 +362,24 @@ static int _vtype_var_signed(const dvs_ctx_t *ctx, uint32_t vid) {
 /* A var's model value in its own type (exact), as get-value reads it. */
 static VI _var_own(const dvs_ctx_t *ctx, uint32_t vid, int *skip) {
     if (vid >= ctx->n_vars) { *skip = 1; return 0; }
+    if (ctx->ev_vids) {
+        /* An override (dvs_expr_truth_at): the given values, in the var's
+         * own type; a var without one is not judged. */
+        uint32_t i0 = 0, i1 = ctx->ev_n;
+        if (ctx->ev_map) {
+            if (!ctx->ev_map[vid]) { *skip = 1; return 0; }
+            i0 = ctx->ev_map[vid] - 1; i1 = i0 + 1;
+        }
+        for (uint32_t i = i0; i < i1 && i < ctx->ev_n; i++) {
+            if (ctx->ev_vids[i] != vid) continue;
+            const DvsWideSplit *ows = _split_of(ctx, vid);
+            uint32_t w = ows ? ows->width : ctx->vars[vid].width;
+            if (w > 64) { *skip = 1; return 0; }
+            uint8_t s = ows ? 0 : ((ctx->vars[vid].flags & VAR_SIGNED) ? 1 : 0);
+            return _wrap((VU)(uint64_t)ctx->ev_vals[i], w, s);
+        }
+        *skip = 1; return 0;
+    }
     const DvsWideSplit *ws = _split_of(ctx, vid);
     if (ws) {
         /* Unsigned; read from the limbs, as get-value does. */
@@ -388,6 +407,7 @@ static VI _var_own(const dvs_ctx_t *ctx, uint32_t vid, int *skip) {
 static VI _ev(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
               uint32_t W, uint8_t S, int *skip) {
     if (*skip) return 0;
+    ((dvs_ctx_t *)ctx)->ev_steps++;
     if (ref == EXPR_NULL || W > V_MAXW || _deep(ctx)) { *skip = 1; return 0; }
     VU M = _mask_for(W);
     ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, ref);
@@ -676,6 +696,104 @@ int dvs_expr_truth(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref
     int skip = 0;
     *v = _truth(ctx, sp, ref, &skip);
     return skip ? -1 : 0;
+}
+
+int dvs_expr_truth_at(dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+                      const uint32_t *vids, const int64_t *vals, uint32_t n) {
+    const uint32_t *ov = ctx->ev_vids;
+    const int64_t  *oa = ctx->ev_vals;
+    uint32_t        on = ctx->ev_n;
+    static const uint32_t none = 0;
+    ctx->ev_vids = vids ? vids : &none;     /* n == 0: every var skips */
+    ctx->ev_vals = vals;
+    ctx->ev_n    = vids ? n : 0;
+    int skip = 0;
+    int t = _truth(ctx, sp, ref, &skip);
+    ctx->ev_vids = ov; ctx->ev_vals = oa; ctx->ev_n = on;
+    return skip ? -1 : t;
+}
+
+/* Kleene truth under a partial assignment: 0, 1, or 2 (unknown: it reads a
+ * var without a value, or a node the evaluator skips). Connectives and a
+ * boolean ITE decide when the known parts do; anything else is _truth. */
+static int _t3(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+               dvs_expr_t *res) {
+    /* *res: when 2, the smallest sub-tree with the same value under any
+     * extension of the assignment (a decided ITE's branch, the undecided
+     * side of a connective whose other side does not decide it) */
+    *res = ref;
+    ((dvs_ctx_t *)ctx)->ev_steps++;
+    if (ref == EXPR_NULL || _deep(ctx)) return 2;
+    ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, ref);
+    if (k == EXPR_BINARY) {
+        const ExprBinary *eb = (const ExprBinary *)dvs_pool_ptr(&sp->pool, ref);
+        if (eb->op == DVS_BIN_AND || eb->op == DVS_BIN_OR) {
+            int dec = eb->op == DVS_BIN_OR;          /* the value that decides */
+            dvs_expr_t ra, rb;
+            int a = _t3(ctx, sp, eb->lhs, &ra);
+            if (a == dec) return dec;
+            int b = _t3(ctx, sp, eb->rhs, &rb);
+            if (b == dec) return dec;
+            if (a == 2 && b != 2) *res = ra;
+            else if (b == 2 && a != 2) *res = rb;
+            return (a == 2 || b == 2) ? 2 : !dec;
+        }
+    } else if (k == EXPR_UNARY) {
+        const ExprUnary *eu = (const ExprUnary *)dvs_pool_ptr(&sp->pool, ref);
+        if (eu->op == DVS_UN_NOT) {
+            dvs_expr_t ra;
+            int a = _t3(ctx, sp, eu->operand, &ra);
+            return a == 2 ? 2 : !a;
+        }
+    } else if (k == EXPR_ITE) {
+        const ExprITE *ei = (const ExprITE *)dvs_pool_ptr(&sp->pool, ref);
+        dvs_expr_t rc, ra;
+        int c = _t3(ctx, sp, ei->cond, &rc);
+        if (c != 2) return _t3(ctx, sp, c ? ei->then_e : ei->else_e, res);
+        int a = _t3(ctx, sp, ei->then_e, &ra);
+        if (a == 2) return 2;
+        return _t3(ctx, sp, ei->else_e, &ra) == a ? a : 2;
+    }
+    int skip = 0;
+    int t = _truth(ctx, sp, ref, &skip);
+    return skip ? 2 : t;
+}
+
+int dvs_expr_truth3_at(dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+                       const uint32_t *vids, const int64_t *vals, uint32_t n) {
+    return dvs_expr_truth3r_at(ctx, sp, ref, vids, vals, n, NULL);
+}
+
+int dvs_expr_truth3r_at(dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+                        const uint32_t *vids, const int64_t *vals, uint32_t n,
+                        dvs_expr_t *res) {
+    const uint32_t *ov = ctx->ev_vids;
+    const int64_t  *oa = ctx->ev_vals;
+    uint32_t        on = ctx->ev_n;
+    static const uint32_t none = 0;
+    ctx->ev_vids = vids ? vids : &none;
+    ctx->ev_vals = vals;
+    ctx->ev_n    = vids ? n : 0;
+    dvs_expr_t r;
+    int t = _t3(ctx, sp, ref, &r);
+    if (res) *res = t == 2 ? r : ref;
+    ctx->ev_vids = ov; ctx->ev_vals = oa; ctx->ev_n = on;
+    return t;
+}
+
+int dvs_expr_value_at(dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+                      const uint32_t *vids, const int64_t *vals, uint32_t n,
+                      int64_t *v) {
+    const uint32_t *ov = ctx->ev_vids;
+    const int64_t  *oa = ctx->ev_vals;
+    uint32_t        on = ctx->ev_n;
+    static const uint32_t none = 0;
+    ctx->ev_vids = vids ? vids : &none;
+    ctx->ev_vals = vals;
+    ctx->ev_n    = vids ? n : 0;
+    int rc = dvs_expr_value(ctx, sp, ref, v);
+    ctx->ev_vids = ov; ctx->ev_vals = oa; ctx->ev_n = on;
+    return rc;
 }
 
 /* Compact expression-tree dumper for diagnostics: a single-line

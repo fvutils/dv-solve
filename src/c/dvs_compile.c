@@ -4287,6 +4287,1343 @@ out:
 }
 
 /* Find every chain and post its reach. Returns the number posted. */
+/* ---- Small table-like factors (bench/seqgen/PLAN.md, item 2c.1) ----
+ * A "weak" hard top-level constraint (one with ||, !, ITE, IN_SET or a
+ * lookup through a constant-table select, and more than comparisons in
+ * boolean wrappers: `_fc_plain`) whose free vars are 2 or 3 is a
+ * factor over them: pinned vars read as constants, the result of a select
+ * over pinned elements as table[index] (its index var is in the scope).
+ * Constraints over the same scope are one factor; a pair inside a triple's
+ * scope joins the triple. Each factor is tabulated with the model evaluator
+ * (dvs_expr_truth3_at prunes on the first var; `y == f(...)` is functional),
+ * one relation per class (structural hash with vars by scope position, and
+ * the domains). Not posted yet: DV_LOG prints one line per factor. */
+#define _FC_NODE_CAP (1u << 18)
+#define _FC_DOM_CAP  (1 << 16)
+#define _FC_EVAL_CAP (1ull << 25)
+#define _FC_POST_CAP (1u << 18)  /* tuples a posted chain relation may have */
+/* stop enumerating just past the post cap: such a factor is declined */
+#define _FC_TUP_CAP  (_FC_POST_CAP + 1)
+#define _FC_EST_CAP  1e8      /* estimated evaluator nodes (`_fc_est`) */
+/* evaluator steps one tabulation may take (~3 ns each: ~0.25 s); a step
+ * count, not a clock, so what is posted does not depend on the host load */
+#define _FC_STEP_CAP 80000000ull
+/* A table is worth building when the problem already carries one: some
+ * _FC_SIZE_MUL-th of an entry (formula node or select element) per value of
+ * the widest scope var. A formula far smaller than its domains is a few
+ * comparisons (`a <= 50 || b < 30`) that propagate well as they are, while
+ * its table costs milliseconds; it is tabulated only when that is cheap. */
+#define _FC_SIZE_MUL  4
+/* A box larger than _FC_SAMP_BOX is sampled before it is enumerated: a
+ * relation that would pass the post cap is declined anyway, and one that
+ * allows over half the box prunes too little to repay its tabulation. */
+#define _FC_SAMP_BOX (1u << 16)
+#define _FC_SAMP_N   512
+#define _FC_CHEAP_CAP 4096
+
+typedef struct { uint32_t raw; uint8_t kind, pos; uint32_t base, n; } _FEnt;
+/* kind 0: pinned (value fixed), 1: scope var at pos, 2: select result
+ * base[0..n)[scope var at pos] */
+
+typedef struct {
+    dvs_ctx_t *ctx; dvs_problem_t *sp;
+    uint32_t nv;
+    _TLook *sel;                 /* by resolved result var */
+    uint8_t *sel_ok;             /* 0 unknown, 1 all elems pinned, 2 not */
+    uint32_t *mark, stamp;       /* collection dedupe */
+    uint32_t *map;               /* raw -> entry + 1 (ctx->ev_map) */
+    uint32_t sc[4]; uint8_t ns;  /* free scope (resolved), walk order */
+    uint32_t nodes; int bad, weak;
+    /* factor state */
+    _FEnt *ent; uint32_t *vids; int64_t *vals; uint32_t ne, ecap;
+    uint32_t fsc[3]; uint8_t fns;
+    uint64_t size;               /* formula nodes + select elements */
+} _FWalk;
+
+static inline uint64_t _fc_mix(uint64_t h, uint64_t x) {
+    h ^= x + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+    h *= 0xBF58476D1CE4E5B9ull;
+    return h ^ (h >> 31);
+}
+
+/* Classify raw var `v`: 0 pinned (*val), 1 free (*r resolved), 2 select
+ * result (*r = its index var, resolved; *s = the select), -1 decline. */
+static int _fc_class(_FWalk *w, uint32_t v, int64_t *val, uint32_t *r,
+                     const _TLook **s) {
+    if (v >= w->nv) return -1;
+    if (_pinned_value(w->ctx, v, val)) return 0;
+    uint32_t x = _resolve(w->ctx, v);
+    if (x >= w->nv) return -1;
+    const Variable *xv = &w->ctx->vars[x];
+    if (w->sel[x].n) {
+        if (!w->sel_ok[x]) {
+            int ok = 1; int64_t t;
+            for (uint32_t i = 0; i < w->sel[x].n && ok; i++)
+                ok = _pinned_value(w->ctx, w->sel[x].base + i, &t);
+            w->sel_ok[x] = ok ? 1 : 2;
+        }
+        if (w->sel_ok[x] == 1) {
+            uint32_t h = w->sel[x].h;
+            if (h >= w->nv || _pinned_value(w->ctx, h, val)) return -1;
+            *r = h; *s = &w->sel[x];
+            return 2;
+        }
+    }
+    if (xv->width == 0 || xv->width > 63 || VAR_IS_TIER2(xv->flags)) return -1;
+    *r = x;
+    return 1;
+}
+
+static int _fc_scope_add(_FWalk *w, uint32_t r) {
+    for (uint8_t i = 0; i < w->ns; i++) if (w->sc[i] == r) return i;
+    if (w->ns >= 3) { w->bad = 1; return -1; }
+    w->sc[w->ns] = r;
+    return w->ns++;
+}
+
+/* Position of resolved var r in the factor scope, or -1. */
+static int _fc_fpos(_FWalk *w, uint32_t r) {
+    for (uint8_t i = 0; i < w->fns; i++) if (w->fsc[i] == r) return i;
+    return -1;
+}
+
+/* Factor mode: the entry for raw var v (added on first sight). -1: decline. */
+static int _fc_entry(_FWalk *w, uint32_t v) {
+    if (v >= w->nv) return -1;
+    if (w->map[v]) return (int)w->map[v] - 1;
+    int64_t val = 0; uint32_t r = 0; const _TLook *s = NULL;
+    int k = _fc_class(w, v, &val, &r, &s);
+    if (k < 0) return -1;
+    int pos = 0;
+    if (k > 0 && (pos = _fc_fpos(w, r)) < 0) return -1;
+    if (w->ne == w->ecap) {
+        uint32_t nc = w->ecap ? 2 * w->ecap : 64;
+        _FEnt *e = (_FEnt *)realloc(w->ent, nc * sizeof(_FEnt));
+        if (e) w->ent = e;
+        uint32_t *vi = (uint32_t *)realloc(w->vids, nc * sizeof(uint32_t));
+        if (vi) w->vids = vi;
+        int64_t *va = (int64_t *)realloc(w->vals, nc * sizeof(int64_t));
+        if (va) w->vals = va;
+        if (!e || !vi || !va) return -1;
+        w->ecap = nc;
+    }
+    _FEnt *e = &w->ent[w->ne];
+    e->raw = v; e->kind = (uint8_t)k; e->pos = (uint8_t)pos;
+    e->base = s ? s->base : 0; e->n = s ? s->n : 0;
+    w->vids[w->ne] = v; w->vals[w->ne] = val;
+    w->map[v] = ++w->ne;
+    return (int)w->ne - 1;
+}
+
+/* Walk `e`. mode 0: collect the free scope (w->sc) and weakness; mode 1:
+ * build the factor entries and return a structural hash; mode 2: return 1
+ * when `e` reads scope position `y`. */
+static uint64_t _fc_walk(_FWalk *w, dvs_expr_t e, int mode, int y) {
+    if (w->bad) return 0;
+    if (e == EXPR_NULL || ++w->nodes > _FC_NODE_CAP ||
+        dvs_stack_low(&w->ctx->stack_guard)) { w->bad = 1; return 0; }
+    const void *p = dvs_pool_ptr(&w->sp->pool, e);
+    ExprKind k = *(const ExprKind *)p;
+    uint64_t h = _fc_mix(0x51ED270B27FE8B5Dull, (uint64_t)k);
+#define _FCW(x) do { uint64_t _r = _fc_walk(w, (x), mode, y); \
+                     if (mode == 2) { if (_r) return 1; } else h = _fc_mix(h, _r); } while (0)
+    switch (k) {
+    case EXPR_CONST: {
+        const ExprConst *c = (const ExprConst *)p;
+        h = _fc_mix(h, (uint64_t)c->value);
+        h = _fc_mix(h, ((uint64_t)c->width << 8) | c->is_signed);
+        return mode == 2 ? 0 : h;
+    }
+    case EXPR_VAR: {
+        uint32_t v = ((const ExprVar *)p)->var_id;
+        if (mode == 0) {
+            if (v >= w->nv) { w->bad = 1; return 0; }
+            if (w->mark[v] == w->stamp) return 0;
+            w->mark[v] = w->stamp;
+            int64_t val; uint32_t r; const _TLook *s = NULL;
+            int c = _fc_class(w, v, &val, &r, &s);
+            if (c < 0) { w->bad = 1; return 0; }
+            if (c == 2) w->weak = 1;
+            if (c > 0) _fc_scope_add(w, r);
+            return 0;
+        }
+        int i = _fc_entry(w, v);
+        if (i < 0) { w->bad = 1; return 0; }
+        const _FEnt *en = &w->ent[i];
+        if (mode == 2) return en->kind != 0 && en->pos == y;
+        const Variable *xv = &w->ctx->vars[v];
+        h = _fc_mix(h, ((uint64_t)xv->width << 8) | ((xv->flags & VAR_SIGNED) ? 1 : 0));
+        h = _fc_mix(h, en->kind);
+        if (en->kind == 0) h = _fc_mix(h, (uint64_t)w->vals[i]);
+        else h = _fc_mix(h, en->pos);
+        if (en->kind == 2) h = _fc_mix(_fc_mix(h, en->base), en->n);
+        return h;
+    }
+    case EXPR_BINARY: {
+        const ExprBinary *b = (const ExprBinary *)p;
+        if (b->op == DVS_BIN_OR) w->weak = 1;
+        h = _fc_mix(h, b->op);
+        _FCW(b->lhs); _FCW(b->rhs);
+        break;
+    }
+    case EXPR_UNARY: {
+        const ExprUnary *u = (const ExprUnary *)p;
+        if (u->op == DVS_UN_NOT) w->weak = 1;
+        h = _fc_mix(h, u->op);
+        _FCW(u->operand);
+        break;
+    }
+    case EXPR_ITE: {
+        const ExprITE *t = (const ExprITE *)p;
+        w->weak = 1;
+        _FCW(t->cond); _FCW(t->then_e); _FCW(t->else_e);
+        break;
+    }
+    case EXPR_IN_SET: {
+        const ExprInSet *s = (const ExprInSet *)p;
+        w->weak = 1;
+        uint32_t n = s->n_elems;
+        h = _fc_mix(h, n);
+        _FCW(s->value);
+        const dvs_expr_t *el = expr_in_set_elems(w->sp, e);
+        for (uint32_t i = 0; i < n; i++) _FCW(el[i]);
+        break;
+    }
+    case EXPR_IN_RANGE: {
+        const ExprInRange *r = (const ExprInRange *)p;
+        _FCW(r->value); _FCW(r->lo); _FCW(r->hi);
+        break;
+    }
+    case EXPR_EXTEND: case EXPR_SV_CAST: {
+        const ExprExtend *x = (const ExprExtend *)p;   /* same layout */
+        const ExprSvCast *c = (const ExprSvCast *)p;
+        h = _fc_mix(h, ((uint64_t)x->from_bits << 32) | x->to_bits);
+        h = _fc_mix(h, ((uint64_t)x->sign_extend << 8) | c->dst_signed);
+        _FCW(x->operand);
+        break;
+    }
+    case EXPR_EXTRACT: {
+        const ExprExtract *x = (const ExprExtract *)p;
+        h = _fc_mix(h, ((uint64_t)x->hi_bit << 32) | x->lo_bit);
+        _FCW(x->operand);
+        break;
+    }
+    case EXPR_CONCAT: {
+        const ExprConcat *x = (const ExprConcat *)p;
+        h = _fc_mix(h, x->lo_width);
+        _FCW(x->hi); _FCW(x->lo);
+        break;
+    }
+    default:
+        w->bad = 1;
+        return 0;
+    }
+#undef _FCW
+    return mode == 2 ? 0 : h;
+}
+
+typedef struct { uint32_t sc[3]; uint8_t ns; dvs_expr_t root; uint32_t grp, nodes; } _FCon;
+
+/* `e` is ITE(c, 1, 0) or ITE(c, 0, 1): its value when c is true, else -1. */
+static int _fc_bool_ite(dvs_problem_t *sp, dvs_expr_t e) {
+    if (e == EXPR_NULL) return -1;
+    const ExprITE *t = (const ExprITE *)dvs_pool_ptr(&sp->pool, e);
+    int64_t a, b;
+    if (t->kind != EXPR_ITE || !_is_const(sp, t->then_e, &a) || !_is_const(sp, t->else_e, &b)) return -1;
+    return a == 1 && b == 0 ? 1 : a == 0 && b == 1 ? 0 : -1;
+}
+
+/* `e` is a constant, or a pinned var (as a shared literal becomes one). */
+static int _fc_known(_FWalk *w, dvs_expr_t e, int64_t *c) {
+    uint32_t v, r; const _TLook *s = NULL;
+    if (e == EXPR_NULL) return 0;
+    if (_is_const(w->sp, e, c)) return 1;
+    return _is_var(w->sp, e, &v) && v < w->nv && _fc_class(w, v, c, &r, &s) == 0;
+}
+
+/* The truth of `e`, a constant or `c == d` / `c != d` over known values
+ * (what `ite(c, 1, 0) == 1` leaves of its else arm), else -1. */
+static int _fc_truth(_FWalk *w, dvs_expr_t e) {
+    int64_t a, c;
+    if (e == EXPR_NULL) return -1;
+    if (_is_const(w->sp, e, &a)) return a != 0;
+    const ExprBinary *b = (const ExprBinary *)dvs_pool_ptr(&w->sp->pool, e);
+    if (b->kind != EXPR_BINARY || (b->op != DVS_BIN_EQ && b->op != DVS_BIN_NEQ)) return -1;
+    if (!_fc_known(w, b->lhs, &a) || !_fc_known(w, b->rhs, &c)) return -1;
+    return (a == c) == (b->op == DVS_BIN_EQ);
+}
+
+/* 1 when `root` only looks weak: boolean wrappers (`!`, `ite(c,1,0) == 1`,
+ * as Verilator writes every constraint) around a conjunction of plain
+ * comparisons. Their own propagators are as strong as a table, so `a < b`
+ * is no factor, whichever way it is spelled. Clobbers the walk state. */
+static int _fc_plain(_FWalk *w, dvs_expr_t root) {
+    dvs_problem_t *sp = w->sp;
+    dvs_expr_t stk[16]; uint8_t neg[16];
+    int n = 1;
+    stk[0] = root; neg[0] = 0;
+    while (n) {
+        dvs_expr_t e = stk[--n];
+        int ng = neg[n], v;
+        if (e == EXPR_NULL) return 0;
+        const void *p = dvs_pool_ptr(&sp->pool, e);
+        ExprKind k = *(const ExprKind *)p;
+        if (k == EXPR_UNARY && ((const ExprUnary *)p)->op == DVS_UN_NOT) {
+            stk[n] = ((const ExprUnary *)p)->operand; neg[n++] = (uint8_t)!ng;
+            continue;
+        }
+        if ((v = _fc_bool_ite(sp, e)) >= 0) {
+            stk[n] = ((const ExprITE *)p)->cond; neg[n++] = (uint8_t)(ng ^ !v);
+            continue;
+        }
+        if (k != EXPR_BINARY) return 0;
+        const ExprBinary *b = (const ExprBinary *)p;
+        if (b->op == (ng ? DVS_BIN_OR : DVS_BIN_AND)) {
+            if (n + 2 > 16) return 0;
+            stk[n] = b->lhs; neg[n++] = (uint8_t)ng;
+            stk[n] = b->rhs; neg[n++] = (uint8_t)ng;
+            continue;
+        }
+        if (b->op == DVS_BIN_OR || b->op == DVS_BIN_AND) {
+            /* a disjunction: plain only when one arm is constant false */
+            int id = b->op == DVS_BIN_AND;
+            dvs_expr_t x = _fc_truth(w, b->rhs) == id ? b->lhs
+                         : _fc_truth(w, b->lhs) == id ? b->rhs : EXPR_NULL;
+            if (x == EXPR_NULL) return 0;
+            stk[n] = x; neg[n++] = (uint8_t)ng;
+            continue;
+        }
+        switch (b->op) {
+        case DVS_BIN_EQ: case DVS_BIN_NEQ: {
+            int64_t c;
+            dvs_expr_t x = EXPR_NULL;
+            if (_fc_known(w, b->rhs, &c)) x = b->lhs;
+            else if (_fc_known(w, b->lhs, &c)) x = b->rhs;
+            if (x != EXPR_NULL && (c == 0 || c == 1) && _fc_bool_ite(sp, x) >= 0) {
+                stk[n] = x; neg[n++] = (uint8_t)(ng ^ (c == 0) ^ (b->op == DVS_BIN_NEQ));
+                continue;
+            }
+            break;
+        }
+        case DVS_BIN_LT: case DVS_BIN_LTE: case DVS_BIN_GT: case DVS_BIN_GTE:
+        case DVS_BIN_ULT: case DVS_BIN_ULE: case DVS_BIN_UGT: case DVS_BIN_UGE:
+        case DVS_BIN_SLT: case DVS_BIN_SLE: case DVS_BIN_SGT: case DVS_BIN_SGE:
+            break;
+        default: return 0;
+        }
+        w->stamp++; w->ns = 0; w->nodes = 0; w->bad = 0; w->weak = 0;
+        _fc_walk(w, e, 0, 0);
+        if (w->bad || w->weak) return 0;
+    }
+    return 1;
+}
+
+static int _fc_con_cmp(const void *a, const void *b) {
+    const _FCon *x = (const _FCon *)a, *y = (const _FCon *)b;
+    if (x->ns != y->ns) return (x->ns > y->ns) - (x->ns < y->ns);
+    for (int i = 0; i < 3; i++)
+        if (x->sc[i] != y->sc[i]) return (x->sc[i] > y->sc[i]) - (x->sc[i] < y->sc[i]);
+    return 0;
+}
+static int _fc_grp_cmp(const void *a, const void *b) {
+    const _FCon *x = (const _FCon *)a, *y = (const _FCon *)b;
+    return (x->grp > y->grp) - (x->grp < y->grp);
+}
+
+/* A tabulated class: its relation (n-tuples, flat). */
+typedef struct {
+    uint64_t h; uint8_t n; int64_t lo[3], hi[3];
+    int64_t *tup; uint32_t nt; int ok;
+    uint64_t sz; uint32_t nc; int again;   /* formula nodes, constraints; met twice */
+} _FRel;
+
+/* Set the entries for a (partial) tuple: positions with bit i in `known`
+ * have value t[i]. 0 when a known select index is out of its table (the
+ * select is hard: no solution has it). */
+static int _fc_set(_FWalk *w, unsigned known, const int64_t *t) {
+    for (uint32_t i = 0; i < w->ne; i++) {
+        const _FEnt *e = &w->ent[i];
+        if (e->kind == 0) continue;
+        if (!(known & (1u << e->pos))) { w->map[e->raw] = 0; continue; }
+        w->map[e->raw] = i + 1;
+        if (e->kind == 1) { w->vals[i] = t[e->pos]; continue; }
+        int64_t x = t[e->pos];
+        if (x < 0 || (uint64_t)x >= e->n) return 0;
+        if (!_pinned_value(w->ctx, e->base + (uint32_t)x, &w->vals[i])) return 0;
+    }
+    return 1;
+}
+
+static int _fc_push(_FRel *R, const int64_t *t) {
+    if (R->nt >= _FC_TUP_CAP) return 0;
+    if ((R->nt & (R->nt - 1)) == 0 || R->nt == 0) {
+        uint32_t cap = R->nt ? 2 * R->nt : 16;
+        int64_t *p = (int64_t *)realloc(R->tup, (size_t)cap * R->n * sizeof(int64_t));
+        if (!p) return 0;
+        R->tup = p;
+    }
+    memcpy(R->tup + (size_t)R->nt * R->n, t, R->n * sizeof(int64_t));
+    R->nt++;
+    return 1;
+}
+
+/* Knuth estimate of the enumeration cost (evaluator nodes) of the order
+ * `ord` from level `lvl`, the residuals from[0..m) (NULL: every constraint)
+ * still open: up to 4 values spread over the level's domain are tried and
+ * their subtrees scaled up. buf: 3 * nc residual slots. */
+static double _fc_est(_FWalk *w, const _FCon *cons, uint32_t nc, const _FRel *R,
+                      const int *ord, int lvl, const dvs_expr_t *from, uint32_t m,
+                      int64_t *t, dvs_expr_t *buf) {
+    dvs_ctx_t *ctx = w->ctx;
+    uint64_t d = (uint64_t)(R->hi[ord[lvl]] - R->lo[ord[lvl]] + 1);
+    /* 16 probes of the outer var: with most of its values dead, 4 can all
+     * miss the live ones and make a deep-ITE order look cheap */
+    unsigned K0 = lvl ? 4 : 16, K = d < K0 ? (unsigned)d : K0, km = 0;
+    for (int l = 0; l <= lvl; l++) km |= 1u << ord[l];
+    dvs_expr_t *to = buf + (size_t)lvl * nc, rs;
+    double sum = 0;
+    for (unsigned i = 0; i < K; i++) {
+        t[ord[lvl]] = R->lo[ord[lvl]] + (K > 1 ? (int64_t)((d - 1) * i / (K - 1)) : 0);
+        uint64_t s0 = ctx->ev_steps;
+        uint32_t c = 0; int dead = 0;
+        if (!_fc_set(w, km, t)) dead = 1;
+        else for (uint32_t j = 0; j < m; j++) {
+            int r3 = dvs_expr_truth3r_at(ctx, w->sp, from ? from[j] : cons[j].root,
+                                         w->vids, w->vals, w->ne, &rs);
+            if (r3 == 0) { dead = 1; break; }
+            if (r3 == 2) to[c++] = rs;
+        }
+        sum += (double)(ctx->ev_steps - s0) + 1;
+        if (!dead && lvl + 1 < (int)R->n)
+            sum += _fc_est(w, cons, nc, R, ord, lvl + 1, to, c, t, buf);
+    }
+    return sum * (double)d / K;
+}
+
+/* `e` has a known value *c that no width or sign conversion changes: two
+ * such values are equal in any context only when the numbers are. */
+static int _fc_num(_FWalk *w, dvs_expr_t e, int64_t *c) {
+    if (!_fc_known(w, e, c) || *c < 0) return 0;
+    const ExprConst *k = (const ExprConst *)dvs_pool_ptr(&w->sp->pool, e);
+    if (k->kind != EXPR_CONST) return 1;         /* a pinned var fits its width */
+    unsigned bits = k->width - (k->is_signed ? 1u : 0u);
+    return bits >= 63 || (*c >> bits) == 0;
+}
+
+/* Append to out[0..n) the values of scope position `pos` at which `e` (its
+ * negation when `neg`) may hold: at any other value of it `e` is false,
+ * whatever the other positions are. The new count, or -1 when that is not a
+ * short list read off the formula (`x == c`, `x in {..}`, their
+ * conjunctions and disjunctions). May repeat values. */
+static int _fc_vals(_FWalk *w, const _FRel *R, dvs_expr_t e, int neg, int pos,
+                    int64_t *out, int n, int cap, int depth) {
+    dvs_problem_t *sp = w->sp;
+    if (e == EXPR_NULL || depth > 64) return -1;
+    const void *p = dvs_pool_ptr(&sp->pool, e);
+    ExprKind k = *(const ExprKind *)p;
+    int v;
+    int64_t c;
+    if (k == EXPR_CONST) return ((((const ExprConst *)p)->value != 0) ^ neg) ? -1 : n;
+    if (k == EXPR_UNARY && ((const ExprUnary *)p)->op == DVS_UN_NOT)
+        return _fc_vals(w, R, ((const ExprUnary *)p)->operand, !neg, pos, out, n, cap, depth + 1);
+    if ((v = _fc_bool_ite(sp, e)) >= 0)
+        return _fc_vals(w, R, ((const ExprITE *)p)->cond, neg ^ !v, pos, out, n, cap, depth + 1);
+    dvs_expr_t x = EXPR_NULL;                    /* the var tested */
+    const dvs_expr_t *el = NULL;                 /* against these */
+    uint32_t ne = 0;
+    if (k == EXPR_BINARY) {
+        const ExprBinary *b = (const ExprBinary *)p;
+        if (b->op == DVS_BIN_AND || b->op == DVS_BIN_OR) {
+            int a = _fc_vals(w, R, b->lhs, neg, pos, out, n, cap, depth + 1);
+            if ((b->op == DVS_BIN_OR) == !neg)   /* either side may hold */
+                return a < 0 ? -1 : _fc_vals(w, R, b->rhs, neg, pos, out, a, cap, depth + 1);
+            return a >= 0 ? a : _fc_vals(w, R, b->rhs, neg, pos, out, n, cap, depth + 1);
+        }
+        if (b->op != DVS_BIN_EQ && b->op != DVS_BIN_NEQ) return -1;
+        if (_fc_known(w, b->rhs, &c)) { x = b->lhs; el = &b->rhs; }
+        else if (_fc_known(w, b->lhs, &c)) { x = b->rhs; el = &b->lhs; }
+        else return -1;
+        int ng = neg ^ (b->op == DVS_BIN_NEQ);
+        int64_t a;
+        if (_fc_num(w, b->lhs, &a) && _fc_num(w, b->rhs, &c))
+            return ((a == c) ^ ng) ? -1 : n;
+        if ((c == 0 || c == 1) && _fc_bool_ite(sp, x) >= 0)
+            return _fc_vals(w, R, x, ng ^ (c == 0), pos, out, n, cap, depth + 1);
+        if (ng) return -1;
+        ne = 1;
+    } else if (k == EXPR_IN_SET && !neg) {
+        x = ((const ExprInSet *)p)->value;
+        ne = ((const ExprInSet *)p)->n_elems;
+        el = expr_in_set_elems(sp, e);
+    } else return -1;
+    uint32_t r, rr;
+    const _TLook *sl = NULL;
+    /* by class: w->map has no entry for a position not set yet */
+    if (!_is_var(sp, x, &r) || r >= w->nv || _fc_class(w, r, &c, &rr, &sl) != 1 ||
+        rr != w->fsc[pos]) return -1;
+    /* values that no width or sign conversion changes: equal only when the
+     * numbers are */
+    const Variable *xv = &w->ctx->vars[r];
+    unsigned bits = xv->width - ((xv->flags & VAR_SIGNED) ? 1u : 0u);
+    if (R->lo[pos] < 0 || (bits < 63 && (R->hi[pos] >> bits) != 0)) return -1;
+    for (uint32_t i = 0; i < ne; i++) {
+        if (n >= cap || !_fc_num(w, el[i], &c)) return -1;
+        if (c >= R->lo[pos] && c <= R->hi[pos]) out[n++] = c;
+    }
+    return n;
+}
+
+static int _fc_i64_cmp(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* The most values `_fc_vals` lists for one level of the enumeration. */
+#define _FC_VALS_CAP 256
+
+/* The values worth trying at position `pos` given the open residuals
+ * e[0..m): the shortest list one of them gives, ascending and distinct, in
+ * out (2 * _FC_VALS_CAP slots). -1: every value. */
+static int _fc_try(_FWalk *w, const _FRel *R, const _FCon *cons, const dvs_expr_t *from,
+                   uint32_t m, int pos, int64_t *out) {
+    int best = -1;
+    int64_t *tmp = out + _FC_VALS_CAP;
+    for (uint32_t j = 0; j < m && best != 0; j++) {
+        int k = _fc_vals(w, R, from ? from[j] : cons[j].root, 0, pos, tmp, 0,
+                         _FC_VALS_CAP, 0);
+        if (k < 0 || (best >= 0 && k >= best)) continue;
+        best = k;
+        memcpy(out, tmp, (size_t)k * sizeof(int64_t));
+    }
+    if (best < 2) return best;
+    qsort(out, (size_t)best, sizeof(int64_t), _fc_i64_cmp);
+    int u = 1;
+    for (int i = 1; i < best; i++) if (out[i] != out[u - 1]) out[u++] = out[i];
+    return u;
+}
+
+/* Index the constraints by the outer position's values: idx[at[x]..at[x+1])
+ * are those not already true at its value lo + x (`x == A -> ...` matters at
+ * A only), idx[0..at[0]) those to evaluate at every value. 0: no memory. */
+static int _fc_index(_FWalk *w, const _FRel *R, const _FCon *cons, uint32_t nc, int pos,
+                     uint32_t **at, uint32_t **idx) {
+    uint32_t d = (uint32_t)(R->hi[pos] - R->lo[pos] + 1);
+    int64_t buf[8];
+    uint32_t *a = (uint32_t *)calloc((size_t)d + 3, sizeof(uint32_t)), *x = NULL;
+    if (!a) return 0;
+    /* pass 0 counts value v in a[v + 2]; pass 1 fills from a[v + 1], which
+     * ends as the end of v's list, i.e. the start of v + 1's */
+    uint32_t every = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass) {
+            uint32_t sum = every;
+            for (uint32_t v = 0; v < d + 3; v++) { sum += a[v]; a[v] = sum; }
+            x = (uint32_t *)malloc(((size_t)sum + 1) * sizeof(uint32_t));
+            if (!x) { free(a); return 0; }
+            every = 0;
+        }
+        for (uint32_t j = 0; j < nc; j++) {
+            int k = _fc_vals(w, R, cons[j].root, 1, pos, buf, 0, 8, 0);
+            if (k < 0) { if (pass) x[every] = j; every++; continue; }
+            for (int i = 0; i < k; i++) {
+                int dup = 0;
+                for (int q = 0; q < i; q++) dup |= buf[q] == buf[i];
+                uint32_t v = (uint32_t)(buf[i] - R->lo[pos]);
+                if (dup) continue;
+                if (pass) x[a[v + 1]++] = j;
+                else a[v + 2]++;
+            }
+        }
+    }
+    *at = a; *idx = x;
+    return 1;
+}
+
+/* Tabulate the factor's constraints cons[0..nc) into R (scope w->fsc,
+ * entries built). 1 done, 0 declined. *fn: whether functional. */
+static int _fc_tab(_FWalk *w, const _FCon *cons, uint32_t nc, _FRel *R, int *fn) {
+    dvs_ctx_t *ctx = w->ctx; dvs_problem_t *sp = w->sp;
+    unsigned n = R->n, all = (1u << n) - 1;
+    uint64_t evals = 0;
+    int64_t t[3];
+    /* und[l*nc ..]: what is still undecided of each constraint after level l
+     * (its residual sub-tree: a deep ITE over the first var is walked once) */
+    dvs_expr_t *und = (dvs_expr_t *)malloc(3 * (size_t)(nc ? nc : 1) * sizeof(dvs_expr_t));
+    if (!und) return 0;
+    ctx->ev_map = w->map;
+    int ok = 1;
+    *fn = 0;
+    uint64_t full = 1, widest = 0;
+    for (unsigned i = 0; i < n; i++) {
+        uint64_t d = (uint64_t)(R->hi[i] - R->lo[i] + 1);
+        full = full > _FC_EVAL_CAP ? full : full * d;    /* d <= _FC_DOM_CAP */
+        if (d > widest) widest = d;
+    }
+    int small = w->size * _FC_SIZE_MUL < widest;
+    uint64_t pcap = small ? _FC_CHEAP_CAP : _FC_EVAL_CAP;
+    /* functional: y == f(the others) */
+    for (uint32_t c = 0; c < nc && !*fn; c++) {
+        const ExprBinary *b = (const ExprBinary *)dvs_pool_ptr(&sp->pool, cons[c].root);
+        if (b->kind != EXPR_BINARY || b->op != DVS_BIN_EQ) continue;
+        for (int side = 0; side < 2 && !*fn; side++) {
+            uint32_t v;
+            dvs_expr_t ve = side ? b->rhs : b->lhs, fe = side ? b->lhs : b->rhs;
+            if (!_is_var(sp, ve, &v) || v >= w->nv || (!w->map[v] && _fc_entry(w, v) < 0)) continue;
+            const _FEnt *en = &w->ent[w->map[v] - 1];
+            if (en->kind != 1) continue;
+            int y = en->pos;
+            w->nodes = 0;
+            if (_fc_walk(w, fe, 2, y) || w->bad) { w->bad = 0; continue; }
+            /* enumerate the other positions */
+            unsigned in = all & ~(1u << y);
+            int ix[2], ni = 0;
+            uint64_t prod = 1;
+            for (unsigned i = 0; i < n; i++)
+                if (in & (1u << i)) { ix[ni++] = (int)i; prod *= (uint64_t)(R->hi[i] - R->lo[i] + 1); }
+            if (prod * (nc + 1) > pcap) continue;
+            int good = 1;
+            R->nt = 0;
+            for (uint64_t q = 0; q < prod && good; q++) {
+                uint64_t r = q;
+                for (int j = ni - 1; j >= 0; j--) {
+                    uint64_t d = (uint64_t)(R->hi[ix[j]] - R->lo[ix[j]] + 1);
+                    t[ix[j]] = R->lo[ix[j]] + (int64_t)(r % d); r /= d;
+                }
+                if (!_fc_set(w, in, t)) continue;
+                int64_t yv;
+                if (dvs_expr_value_at(ctx, sp, fe, w->vids, w->vals, w->ne, &yv) != 0) { good = 0; break; }
+                /* y's own reading of yv: the full check below decides */
+                if (yv < R->lo[y] || yv > R->hi[y]) {
+                    t[y] = yv;   /* outside y's bounds: no tuple, if the EQ agrees */
+                    _fc_set(w, all, t);
+                    if (dvs_expr_truth3_at(ctx, sp, cons[c].root, w->vids, w->vals, w->ne) != 1) good = 0;
+                    continue;
+                }
+                t[y] = yv;
+                if (!_fc_set(w, all, t)) continue;
+                int keep = 1;
+                for (uint32_t k = 0; k < nc && keep; k++) {
+                    int r3 = dvs_expr_truth3_at(ctx, sp, cons[k].root, w->vids, w->vals, w->ne);
+                    evals++;
+                    if (r3 == 2) { good = 0; break; }
+                    if (k == c && r3 != 1) good = 0;     /* wraps: not functional */
+                    keep = r3 == 1;
+                }
+                if (good && keep && !_fc_push(R, t)) good = 0;
+            }
+            if (good) *fn = 1;
+        }
+    }
+    if (*fn) goto done;
+    /* constant side: k == f(all positions) (a pinned end state): one
+     * value_at per full tuple, keep those equal to k */
+    for (uint32_t c = 0; c < nc && !*fn; c++) {
+        const ExprBinary *b = (const ExprBinary *)dvs_pool_ptr(&sp->pool, cons[c].root);
+        if (b->kind != EXPR_BINARY || b->op != DVS_BIN_EQ) continue;
+        for (int side = 0; side < 2 && !*fn; side++) {
+            dvs_expr_t ke = side ? b->rhs : b->lhs, fe = side ? b->lhs : b->rhs;
+            int reads = 0;
+            for (unsigned i = 0; i < n && !reads; i++) {
+                w->nodes = 0;
+                reads = _fc_walk(w, ke, 2, (int)i) || w->bad;
+                w->bad = 0;
+            }
+            if (reads) continue;
+            uint64_t prod = 1;
+            for (unsigned i = 0; i < n; i++) prod *= (uint64_t)(R->hi[i] - R->lo[i] + 1);
+            if (prod * (nc + 1) > pcap) continue;
+            int64_t kv;
+            if (!_fc_set(w, 0, t) ||
+                dvs_expr_value_at(ctx, sp, ke, w->vids, w->vals, w->ne, &kv) != 0) continue;
+            /* outer position: the widest; with it known, the ITEs it
+             * decides are resolved once (a deep ITE over the state) */
+            int o = 0;
+            for (unsigned i = 1; i < n; i++)
+                if (R->hi[i] - R->lo[i] > R->hi[o] - R->lo[o]) o = (int)i;
+            uint64_t din = prod / (uint64_t)(R->hi[o] - R->lo[o] + 1);
+            dvs_expr_t rf = fe;
+            int good = 1;
+            uint64_t s1 = ctx->ev_steps;
+            R->nt = 0;
+            for (uint64_t q = 0; q < prod && good; q++) {
+                if ((q & 1023) == 1023 && ctx->ev_steps - s1 > _FC_STEP_CAP) { good = 0; break; }
+                uint64_t r = q % din;
+                for (int j = (int)n - 1; j >= 0; j--) {
+                    if (j == o) continue;
+                    uint64_t d = (uint64_t)(R->hi[j] - R->lo[j] + 1);
+                    t[j] = R->lo[j] + (int64_t)(r % d); r /= d;
+                }
+                t[o] = R->lo[o] + (int64_t)(q / din);
+                if (q % din == 0) {
+                    rf = fe;
+                    if (_fc_set(w, 1u << o, t)) {
+                        for (int g = 0; g < 4096; g++) {
+                            const ExprITE *it = (const ExprITE *)dvs_pool_ptr(&sp->pool, rf);
+                            if (it->kind != EXPR_ITE) break;
+                            int r3 = dvs_expr_truth3_at(ctx, sp, it->cond, w->vids, w->vals, w->ne);
+                            if (r3 == 2) break;
+                            rf = r3 ? it->then_e : it->else_e;
+                        }
+                    }
+                }
+                if (!_fc_set(w, all, t)) continue;
+                int64_t fv;
+                if (dvs_expr_value_at(ctx, sp, rf, w->vids, w->vals, w->ne, &fv) != 0) { good = 0; break; }
+                /* equal int64 values are equal under the EQ; distinct
+                 * non-negative ones differ (both are within their widths);
+                 * otherwise the EQ decides */
+                if (fv != kv) {
+                    if (fv >= 0 && kv >= 0) continue;
+                    int r3 = dvs_expr_truth3_at(ctx, sp, cons[c].root, w->vids, w->vals, w->ne);
+                    if (r3 == 0) continue;
+                    if (r3 == 2) { good = 0; break; }
+                }
+                int keep = 1;
+                for (uint32_t k = 0; k < nc && keep; k++) {
+                    if (k == c) continue;
+                    int r3 = dvs_expr_truth3_at(ctx, sp, cons[k].root, w->vids, w->vals, w->ne);
+                    evals++;
+                    if (r3 == 2) { good = 0; break; }
+                    keep = r3 == 1;
+                }
+                if (good && keep && !_fc_push(R, t)) good = 0;
+            }
+            if (good) *fn = 1;
+        }
+    }
+    if (*fn) goto done;
+    if (small && full > _FC_CHEAP_CAP) { ok = 0; goto done; }
+    /* general: enumerate in the order that leaves the fewest constraints
+     * undecided (probed at the low values), pruning with truth3 */
+    {
+        /* the order with the least estimated evaluator work (a deep ITE
+         * over one var wants that var first) */
+        static const int perm[6][3] = { {0,1,2}, {1,0,2}, {0,2,1}, {2,0,1}, {1,2,0}, {2,1,0} };
+        int ord[3] = { 0, 1, 2 };
+        double best = -1;
+        for (unsigned pi = 0; pi < (n == 3 ? 6u : n == 2 ? 2u : 1u); pi++) {
+            const int *pp = perm[pi];
+            double e = _fc_est(w, cons, nc, R, pp, 0, NULL, nc, t, und);
+            if (best < 0 || e < best) { best = e; memcpy(ord, pp, sizeof ord); }
+        }
+        if (getenv("DVS_FC_EST")) fprintf(stderr, "[dvs] fc-est %.3g ord %d%d%d\n", best, ord[0], ord[1], ord[2]);
+        /* ~3 ns a node: past ~0.3 s the enumeration would hit the cap anyway
+         * (a dense relation such as desc's 1000 x 1000 step) */
+        if (best > _FC_EST_CAP) { ok = 0; goto done; }
+        R->nt = 0;
+        uint64_t d[3];
+        for (unsigned s = 0; s < n; s++) d[s] = (uint64_t)(R->hi[ord[s]] - R->lo[ord[s]] + 1);
+        uint32_t cnt[3] = { 0, 0, 0 };
+        uint64_t ix[3] = { 0, 0, 0 };
+        int lvl = 0;
+        /* the values to try at each level (tn < 0: all) */
+        int64_t *tv = (int64_t *)malloc(3 * 2 * _FC_VALS_CAP * sizeof(int64_t));
+        uint32_t *at = NULL, *idx = NULL;
+        int tn[3] = { -1, -1, -1 };
+        if (!tv) { ok = 0; goto done; }
+        if (nc > 1 && !_fc_index(w, R, cons, nc, ord[0], &at, &idx)) {
+            free(tv); ok = 0; goto done;
+        }
+        if (full > _FC_SAMP_BOX && n > 1) {
+            uint32_t hit = 0;
+            for (uint32_t i = 0; i < _FC_SAMP_N; i++) {
+                uint64_t r = _fc_mix(0x51ED270B27FE8B5Dull, i) % full;
+                for (unsigned q = 0; q < n; q++) {
+                    uint64_t dq = (uint64_t)(R->hi[q] - R->lo[q] + 1);
+                    t[q] = R->lo[q] + (int64_t)(r % dq); r /= dq;
+                }
+                if (!_fc_set(w, all, t)) continue;
+                uint32_t x0 = (uint32_t)(t[ord[0]] - R->lo[ord[0]]), m = nc, every = nc, j = 0;
+                if (at) { every = at[0]; m = every + (at[x0 + 1] - at[x0]); }
+                for (; j < m; j++) {
+                    uint32_t c = !at ? j : j < every ? idx[j] : idx[at[x0] + (j - every)];
+                    evals++;
+                    if (dvs_expr_truth3_at(ctx, sp, cons[c].root, w->vids, w->vals, w->ne) == 0) break;
+                }
+                hit += j == m;
+            }
+            if (2 * hit > _FC_SAMP_N ||
+                (double)hit / _FC_SAMP_N * (double)full > 1.2 * _FC_POST_CAP) {
+                free(tv); free(at); free(idx); ok = 0; goto done;
+            }
+        }
+        if (n == 1) tn[0] = _fc_try(w, R, cons, NULL, nc, ord[0], tv);
+        unsigned km[3] = { 1u << ord[0], (1u << ord[0]) | (1u << ord[1]), all };
+        uint64_t s0 = ctx->ev_steps, tick = 0;
+        while (lvl >= 0 && ok) {
+            if ((++tick & 1023) == 0 && (evals > _FC_EVAL_CAP ||
+                ctx->ev_steps - s0 > _FC_STEP_CAP)) { ok = 0; break; }
+            if (ix[lvl] >= (tn[lvl] < 0 ? d[lvl] : (uint64_t)tn[lvl])) { ix[lvl] = 0; lvl--; if (lvl >= 0) ix[lvl]++; continue; }
+            t[ord[lvl]] = tn[lvl] < 0 ? R->lo[ord[lvl]] + (int64_t)ix[lvl]
+                                      : tv[(size_t)lvl * 2 * _FC_VALS_CAP + ix[lvl]];
+            int adv = 0;
+            if (!_fc_set(w, km[lvl], t)) adv = 1;
+            else {
+                /* only the constraints undecided one level up */
+                uint32_t m = lvl ? cnt[lvl - 1] : nc;
+                const dvs_expr_t *from = lvl ? und + (size_t)(lvl - 1) * nc : NULL;
+                dvs_expr_t *to = und + (size_t)lvl * nc, rs;
+                cnt[lvl] = 0;
+                const uint32_t *own = NULL;
+                uint32_t every = m;
+                if (at && lvl == 0) {
+                    uint32_t x0 = (uint32_t)(t[ord[0]] - R->lo[ord[0]]);
+                    every = at[0]; own = idx + at[x0];
+                    m = every + (at[x0 + 1] - at[x0]);
+                }
+                for (uint32_t j = 0; j < m; j++) {
+                    dvs_expr_t e = from ? from[j]
+                                 : cons[!own ? j : j < every ? idx[j] : own[j - every]].root;
+                    int r3 = dvs_expr_truth3r_at(ctx, sp, e, w->vids, w->vals, w->ne, &rs);
+                    evals++;
+                    if (r3 == 0) { adv = 1; break; }
+                    if (r3 == 2 && lvl == (int)n - 1) { ok = 0; break; }
+                    if (r3 == 2) to[cnt[lvl]++] = rs;
+                }
+            }
+            if (!ok) break;
+            if (!adv && lvl == (int)n - 1) { if (!_fc_push(R, t)) ok = 0; adv = 1; }
+            if (adv) { ix[lvl]++; continue; }
+            lvl++;
+            tn[lvl] = d[lvl] <= 8 ? -1
+                    : _fc_try(w, R, cons, und + (size_t)(lvl - 1) * nc, cnt[lvl - 1], ord[lvl],
+                              tv + (size_t)lvl * 2 * _FC_VALS_CAP);
+        }
+        free(tv); free(at); free(idx);
+        if (evals > _FC_EVAL_CAP || ctx->ev_steps - s0 > _FC_STEP_CAP) ok = 0;
+    }
+done:
+    ctx->ev_map = NULL;
+    free(und);
+    return ok;
+}
+
+/* ---- 2c.2: chains of factor tables get a redundant reach ----
+ * A factor is a step x_k -> x_k+1 (binary) or x_k -c_k-> x_k+1 (ternary,
+ * the label c_k is a var in no other factor). Steps linked through their
+ * shared x vars into a path, with the same relation and the same roles, get
+ * one reach: layers x_0..x_L (F=1), label c_k or a fixed aux 0. */
+typedef struct { uint32_t sc[3]; uint8_t ns; uint32_t ri; } _FFac;
+
+static int _fc_post(dvs_ctx_t *ctx, const _FRel *R, const _FFac *fa, const uint32_t *wf,
+                    const int8_t *wfrom, const int8_t *lab, uint32_t L, uint32_t *zero,
+                    const _FRel *rel, const uint32_t *un, uint32_t gp, uint32_t gn) {
+    const _FFac *f0 = &fa[wf[0]];
+    int pf = wfrom[0], pt = -1, pl = lab[wf[0]];
+    for (int q = 0; q < f0->ns; q++) if (q != pf && q != pl) pt = q;
+    if (pt < 0) return 0;
+    int64_t lo = R->lo[pf] < R->lo[pt] ? R->lo[pf] : R->lo[pt];
+    int64_t hi = R->hi[pf] > R->hi[pt] ? R->hi[pf] : R->hi[pt];
+    if (hi - lo >= _FC_DOM_CAP || lo < 0 || hi > ((int64_t)1 << 40)) return 0;
+    /* one-var factors on the end vars (e.g. the step from a pinned start)
+     * become end steps from/to a sentinel state SEN = hi + 1 */
+    uint32_t xf = fa[wf[0]].sc[pf], xl = fa[wf[L - 1]].sc[pt];
+    /* allowed end values: the var's one-var factor and the projection of
+     * the walk's neighbour step (gp before, gn after; UINT32_MAX: none) */
+    uint32_t D = (uint32_t)(hi - lo + 1);
+    uint8_t *A = (uint8_t *)malloc(2u * (size_t)D), *B = (uint8_t *)malloc(D);
+    if (!A || !B) { free(A); free(B); return 0; }
+    int U0 = 0, U1 = 0;
+    for (int e = 0; e < 2; e++) {
+        uint32_t x = e ? xl : xf, g = e ? gn : gp;
+        uint8_t *a = A + (size_t)e * D;
+        int on = 0;
+        memset(a, 1, D);
+        const _FFac *gu[2] = { un[x] ? &fa[un[x] - 1] : NULL, g != UINT32_MAX ? &fa[g] : NULL };
+        for (int j = 0; j < 2; j++) {
+            if (!gu[j]) continue;
+            const _FRel *Q = &rel[gu[j]->ri];
+            int pq = -1;
+            for (int q = 0; q < gu[j]->ns; q++) if (gu[j]->sc[q] == x) pq = q;
+            if (!Q->ok || pq < 0) continue;
+            memset(B, 0, D);
+            for (uint32_t t = 0; t < Q->nt; t++) {
+                int64_t v = Q->tup[(size_t)t * Q->n + pq];
+                if (v >= lo && v <= hi) B[v - lo] = 1;
+            }
+            for (uint32_t i = 0; i < D; i++) a[i] &= B[i];
+            on = 1;
+        }
+        if (e) U1 = on; else U0 = on;
+    }
+    free(B);
+    uint32_t h0 = U0 ? 1 : 0, LL = L + h0 + (U1 ? 1 : 0);
+    int64_t SEN = hi + 1;
+    uint32_t N = D + ((U0 || U1) ? 1 : 0);
+    uint32_t E = R->nt + (U0 ? D : 0) + (U1 ? D : 0);
+    uint32_t *lay = (uint32_t *)malloc((2u * LL + 1) * sizeof(uint32_t));
+    int64_t *st = (int64_t *)malloc((size_t)N * sizeof(int64_t));
+    uint32_t *ef = (uint32_t *)malloc(2u * (size_t)E * sizeof(uint32_t) + 4);
+    int64_t *el = (int64_t *)malloc((size_t)E * sizeof(int64_t) + 8);
+    int rc = 0;
+    if (!lay || !st || !ef || !el) goto out;
+    uint32_t *lb = lay + LL + 1, *et = ef + E;
+    if ((pl < 0 || U0 || U1) && *zero == UINT32_MAX) {
+        if (!dvs_ctx_room(ctx, 1)) goto out;
+        uint32_t z = ctx->n_vars;
+        if (_init_aux_tiered(ctx, &ctx->vars[z], 1, VAR_AUX, 0, 0) != 0) goto out;
+        ctx->n_vars = z + 1;
+        if (ctx->watcher_heads) ctx->watcher_heads[z] = EXPR_NULL;
+        *zero = z;
+    }
+    for (uint32_t k = 0; k < L; k++) {
+        const _FFac *f = &fa[wf[k]];
+        lay[h0 + k] = f->sc[pf];
+        lb[h0 + k] = pl < 0 ? *zero : f->sc[pl];
+        if (k + 1 == L) lay[h0 + L] = f->sc[pt];
+    }
+    for (uint32_t k = 0; k < L + 1; k++) {
+        const Variable *x = &ctx->vars[lay[h0 + k]];
+        if (x->width == 0 || x->width > 63 || VAR_IS_TIER2(x->flags)) goto out;
+    }
+    if (U0 || U1) {
+        uint32_t ws = 1;
+        while (ws < 62 && ((int64_t)1 << ws) <= SEN) ws++;
+        uint32_t ne = (U0 ? 1u : 0u) + (U1 ? 1u : 0u);
+        if (!dvs_ctx_room(ctx, ne)) goto out;
+        for (uint32_t j = 0; j < ne; j++) {
+            uint32_t z = ctx->n_vars;
+            if (_init_aux_tiered(ctx, &ctx->vars[z], ws, VAR_AUX, SEN, SEN) != 0) goto out;
+            ctx->n_vars = z + 1;
+            if (ctx->watcher_heads) ctx->watcher_heads[z] = EXPR_NULL;
+            if (j == 0 && U0) { lay[0] = z; lb[0] = *zero; }
+            else { lay[LL] = z; lb[LL - 1] = *zero; }
+        }
+    }
+    for (uint32_t i = 0; i < N; i++) st[i] = lo + (int64_t)i;   /* SEN last */
+    /* tuples no step can use: the from (to) value is outside every from
+     * (to) var's one-var factor (a var without one allows all). The reach
+     * stays redundant; a loose step relation (fsm impl: 157k tuples, 70% of
+     * the box) otherwise slows search */
+    uint8_t *KF = (uint8_t *)calloc(2u * (size_t)D, 1), *KT = KF ? KF + D : NULL;
+    if (!KF) goto out;
+    for (int e = 0; e < 2; e++) {
+        uint8_t *K = e ? KT : KF;
+        for (uint32_t k = 0; k < L; k++) {
+            uint32_t x = fa[wf[k]].sc[e ? pt : pf];
+            const _FRel *Q = un[x] ? &rel[fa[un[x] - 1].ri] : NULL;
+            if (!Q || !Q->ok) { memset(K, 1, D); break; }
+            for (uint32_t t = 0; t < Q->nt; t++) {
+                int64_t v = Q->tup[t];
+                if (v >= lo && v <= hi) K[v - lo] = 1;
+            }
+        }
+    }
+    uint32_t E0 = 0;
+    for (uint32_t e = 0; e < R->nt; e++) {
+        const int64_t *t = R->tup + (size_t)e * R->n;
+        if (!KF[t[pf] - lo] || !KT[t[pt] - lo]) continue;
+        ef[E0] = (uint32_t)(t[pf] - lo); et[E0] = (uint32_t)(t[pt] - lo);
+        el[E0] = pl < 0 ? 0 : t[pl];
+        E0++;
+    }
+    free(KF);
+    for (uint32_t i = 0; U0 && i < D; i++)
+        if (A[i]) { ef[E0] = N - 1; et[E0] = i; el[E0] = 0; E0++; }
+    for (uint32_t i = 0; U1 && i < D; i++)
+        if (A[D + i]) { ef[E0] = i; et[E0] = N - 1; el[E0] = 0; E0++; }
+    rc = dvs_reach_post(ctx, LL + 1, 1, lay, lb, N, st, E0, ef, el, et, 1) == 0;
+out:
+    free(lay); free(st); free(ef); free(el); free(A);
+    return rc;
+}
+
+/* Find the chains among the factors fa[0..nf-1] and post them. Returns the
+ * number posted; *nsteps the steps they cover, *ndec chains declined. */
+static uint32_t _fc_chains(dvs_ctx_t *ctx, const _FFac *fa, uint32_t nf, const _FRel *rel,
+                           uint32_t nrel, uint32_t nv, uint32_t *nsteps, uint32_t *ndec) {
+    uint32_t npost = 0;
+    *nsteps = 0; *ndec = 0;
+    uint32_t *occ = (uint32_t *)calloc(nv, sizeof(uint32_t));
+    uint32_t *deg = (uint32_t *)calloc(nv, sizeof(uint32_t));
+    uint32_t *inc = (uint32_t *)malloc(2u * (size_t)nv * sizeof(uint32_t));
+    int8_t *lab = (int8_t *)malloc(nf + 1), *lp = (int8_t *)malloc(nrel + 1);
+    int8_t *wfrom = (int8_t *)malloc(nf + 1);
+    uint8_t *ok = (uint8_t *)calloc(nf + 1, 1), *vis = (uint8_t *)calloc(nf + 1, 1);
+    uint32_t *wf = (uint32_t *)malloc((nf + 1) * sizeof(uint32_t));
+    uint32_t zero = UINT32_MAX;
+    uint32_t *un = (uint32_t *)calloc(nv, sizeof(uint32_t));
+    if (!occ || !deg || !inc || !lab || !lp || !wfrom || !ok || !vis || !wf || !un) goto out;
+    for (uint32_t i = 0; i < nf; i++) if (fa[i].ns == 1) un[fa[i].sc[0]] = i + 1;
+    for (uint32_t r = 0; r < nrel; r++) lp[r] = -1;
+    for (uint32_t i = 0; i < nf; i++) {
+        const _FRel *R = &rel[fa[i].ri];
+        ok[i] = fa[i].ns >= 2 && R->ok && R->nt > 0 && R->nt <= _FC_POST_CAP;
+        if (R->ok && R->nt > _FC_POST_CAP) ++*ndec;
+        if (!ok[i]) continue;
+        for (int q = 0; q < fa[i].ns; q++) occ[fa[i].sc[q]]++;
+    }
+    /* labels: interior ternary steps have one private var; ends take the
+     * position their relation's interior steps use */
+    for (uint32_t i = 0; i < nf; i++) {
+        lab[i] = -1;
+        if (!ok[i] || fa[i].ns != 3) continue;
+        int c1 = 0, p = -1;
+        for (int q = 0; q < 3; q++) if (occ[fa[i].sc[q]] == 1) { c1++; p = q; }
+        if (c1 == 1) {
+            lab[i] = (int8_t)p;
+            int8_t *x = &lp[fa[i].ri];
+            *x = *x == -1 ? (int8_t)p : (*x == p ? *x : -2);
+        }
+    }
+    for (uint32_t i = 0; i < nf; i++) {
+        if (!ok[i] || fa[i].ns != 3 || lab[i] >= 0) continue;
+        int8_t p = lp[fa[i].ri];
+        if (p >= 0 && occ[fa[i].sc[p]] == 1) lab[i] = p; else ok[i] = 0;
+    }
+    for (uint32_t i = 0; i < nf; i++) {
+        if (!ok[i]) continue;
+        for (int q = 0; q < fa[i].ns; q++) {
+            if (q == lab[i]) continue;
+            uint32_t v = fa[i].sc[q];
+            if (deg[v] < 2) inc[2u * v + deg[v]] = i;
+            deg[v]++;
+        }
+    }
+    for (uint32_t s = 0; s < nf; s++) {
+        if (!ok[s] || vis[s]) continue;
+        int ps = -1;
+        for (int q = 0; q < fa[s].ns; q++)
+            if (q != lab[s] && deg[fa[s].sc[q]] != 2) { ps = q; break; }
+        if (ps < 0) continue;                   /* inside a chain or a cycle */
+        uint32_t L = 0, f = s;
+        int pf = ps;
+        for (;;) {
+            vis[f] = 1; wf[L] = f; wfrom[L] = (int8_t)pf; L++;
+            int pt = -1;
+            for (int q = 0; q < fa[f].ns; q++) if (q != pf && q != lab[f]) pt = q;
+            uint32_t u = fa[f].sc[pt];
+            if (deg[u] != 2) break;
+            uint32_t g = inc[2u * u] == f ? inc[2u * u + 1] : inc[2u * u];
+            if (!ok[g] || vis[g]) break;
+            pf = -1;
+            for (int q = 0; q < fa[g].ns; q++) if (q != lab[g] && fa[g].sc[q] == u) pf = q;
+            if (pf < 0) break;
+            f = g;
+        }
+        /* split into runs with the same relation and roles */
+        /* a run may mix classes of the same constraints over nested domain
+         * boxes: the widest box's relation, cut to each step's domains (the
+         * layer/label vars' own), is that step's relation */
+        for (uint32_t a = 0; a < L; ) {
+            uint32_t b = a + 1, best = fa[wf[a]].ri;
+            while (b < L && wfrom[b] == wfrom[a] && lab[wf[b]] == lab[wf[a]]) {
+                const _FRel *x = &rel[fa[wf[b]].ri], *y = &rel[best];
+                if (x->h != y->h || x->n != y->n) break;
+                int xin = 1, yin = 1;
+                for (int q = 0; q < x->n; q++) {
+                    if (x->lo[q] < y->lo[q] || x->hi[q] > y->hi[q]) xin = 0;
+                    if (y->lo[q] < x->lo[q] || y->hi[q] > x->hi[q]) yin = 0;
+                }
+                if (!xin && !yin) break;
+                if (!xin) best = fa[wf[b]].ri;
+                b++;
+            }
+            if (b - a >= 2) {
+                if (_fc_post(ctx, &rel[best], fa, wf + a, wfrom + a, lab, b - a, &zero, rel, un,
+                            a ? wf[a - 1] : UINT32_MAX, b < L ? wf[b] : UINT32_MAX)) {
+                    npost++; *nsteps += b - a;
+                    if (getenv("DV_LOG"))
+                        fprintf(stderr, "[dvs] factor chain: %u steps, %u tuples, %s\n", b - a,
+                                rel[best].nt, lab[wf[a]] < 0 ? "binary" : "labelled");
+                } else ++*ndec;
+            }
+            a = b;
+        }
+    }
+out:
+    free(occ); free(deg); free(inc); free(lab); free(lp); free(wfrom);
+    free(ok); free(vis); free(wf); free(un);
+    return npost;
+}
+
+/* cov: vars `_table_chains` already chained (their factors are skipped) */
+static int _factor_chains(dvs_ctx_t *ctx, dvs_problem_t *sp, const uint8_t *cov) {
+    if (!_table_reach_on() || !ctx->pin_has || getenv("DVS_FC_OFF")) return 0;
+    uint32_t nv = ctx->pin_n < ctx->n_vars ? ctx->pin_n : ctx->n_vars;
+    if (nv == 0) return 0;
+    uint64_t t0 = ctx->ev_steps;
+    _FWalk w; memset(&w, 0, sizeof w);
+    w.ctx = ctx; w.sp = sp; w.nv = nv;
+    w.sel = (_TLook *)calloc(nv, sizeof(_TLook));
+    w.sel_ok = (uint8_t *)calloc(nv, 1);
+    w.mark = (uint32_t *)calloc(nv, sizeof(uint32_t));
+    w.map = (uint32_t *)calloc(nv, sizeof(uint32_t));
+    _FCon *con = NULL; uint32_t ncon = 0, ccap = 0;
+    _FRel *rel = NULL; uint32_t nrel = 0, rcap = 0;
+    uint32_t nfac = 0, ndecl = 0, nhit = 0, npost = 0, nstep = 0, npdec = 0;
+    _FFac *fa = NULL; uint32_t nfa = 0;
+    uint8_t *cand = NULL;
+    uint8_t *tabbed = NULL;
+    if (!w.sel || !w.sel_ok || !w.mark || !w.map) goto out;
+    {
+        _TChain tc = { ctx, sp, nv, NULL };
+        for (dvs_expr_t c = sp->constraints_head; c != EXPR_NULL; ) {
+            const ConstraintSpec *cs = (const ConstraintSpec *)dvs_pool_ptr(&sp->pool, c);
+            c = cs->next;
+            const ExprArraySelect *as = (const ExprArraySelect *)_tc_node(&tc, cs->root, EXPR_ARRAY_SELECT);
+            uint32_t r, h;
+            if (as && as->n_elems && _is_var(sp, as->result, &r) && _is_var(sp, as->index, &h)) {
+                r = _resolve(ctx, r);
+                if (r < nv && w.sel[r].n == 0) {
+                    w.sel[r].base = as->base_var_id; w.sel[r].n = as->n_elems;
+                    w.sel[r].h = _resolve(ctx, h);
+                }
+            }
+        }
+    }
+    /* collect weak constraints over 2-3 free vars */
+    for (dvs_expr_t c = sp->constraints_head; c != EXPR_NULL; ) {
+        const ConstraintSpec *cs = (const ConstraintSpec *)dvs_pool_ptr(&sp->pool, c);
+        c = cs->next;
+        w.stamp++; w.ns = 0; w.nodes = 0; w.bad = 0; w.weak = 0;
+        _fc_walk(&w, cs->root, 0, 0);
+        if (w.bad || !w.weak || w.ns < 1) continue;
+        if (ncon == ccap) {
+            ccap = ccap ? 2 * ccap : 256;
+            _FCon *p = (_FCon *)realloc(con, ccap * sizeof(_FCon));
+            if (!p) goto out;
+            con = p;
+        }
+        _FCon *f = &con[ncon++];
+        f->ns = w.ns; f->root = cs->root; f->grp = 0; f->nodes = w.nodes;
+        f->sc[0] = f->sc[1] = f->sc[2] = UINT32_MAX;
+        for (int i = 0; i < w.ns; i++) f->sc[i] = w.sc[i];
+        for (int i = 1; i < w.ns; i++)             /* sort the scope */
+            for (int j = i; j > 0 && f->sc[j - 1] > f->sc[j]; j--) {
+                uint32_t x = f->sc[j]; f->sc[j] = f->sc[j - 1]; f->sc[j - 1] = x;
+            }
+        /* a one-var factor is only ever read beside a chain's steps */
+        if (f->ns > 1 && _fc_plain(&w, cs->root)) ncon--;
+    }
+    if (ncon == 0) goto out;
+    qsort(con, ncon, sizeof(_FCon), _fc_con_cmp);
+    /* group ids: the first index of the group; a pair inside a triple joins it */
+    {
+        uint32_t first2 = ncon;
+        for (uint32_t i = 0; i < ncon; i++) {
+            con[i].grp = (i && !_fc_con_cmp(&con[i], &con[i - 1])) ? con[i - 1].grp : i;
+            if (con[i].ns == 3 && first2 == ncon) first2 = i;
+        }
+        uint32_t *join = (uint32_t *)malloc((size_t)ncon * sizeof(uint32_t));
+        if (!join) goto out;
+        for (uint32_t i = 0; i < ncon; i++) join[i] = UINT32_MAX;
+        static const int pr[3][2] = { {0, 1}, {0, 2}, {1, 2} };
+        for (uint32_t i = first2; i < ncon; i++) {
+            if (con[i].grp != i) continue;
+            for (int q = 0; q < 3; q++) {
+                _FCon key; memset(&key, 0, sizeof key);
+                key.ns = 2; key.sc[0] = con[i].sc[pr[q][0]]; key.sc[1] = con[i].sc[pr[q][1]];
+                key.sc[2] = UINT32_MAX;
+                _FCon *m = (_FCon *)bsearch(&key, con, first2, sizeof(_FCon), _fc_con_cmp);
+                if (m && join[m->grp] == UINT32_MAX) join[m->grp] = i;
+            }
+        }
+        for (uint32_t i = 0; i < first2; i++) {
+            uint32_t g = join[con[i].grp];
+            if (g == UINT32_MAX) continue;
+            con[i].grp = g; con[i].ns = 3;
+            memcpy(con[i].sc, con[g].sc, sizeof con[i].sc);
+        }
+        free(join);
+    }
+    qsort(con, ncon, sizeof(_FCon), _fc_grp_cmp);
+    /* shape pre-pass (scopes only, before any tabulation): a factor can be
+     * a chain step only if one of its link vars (not a ternary's private
+     * label) is shared with exactly one other factor; a one-var factor is
+     * kept only on a var of such a step. Saves tabulating a mesh's many
+     * dense hop factors that never form a chain. (A var shared by 3
+     * factors of which one would be declined is missed: not chained.)
+     * And a run posts only from 2 steps of one relation (`_fc_chains`), so
+     * keep a factor only if it, or a factor it shares a var with, meets
+     * one of the same arity, constraint count and formula size at such a
+     * link var (equal class hashes imply all three), which is the `to` of
+     * one and the `from` of the other, so not at one scope position in
+     * both. Small problems with a few unlike conditions (randc enum) then
+     * tabulate nothing. */
+    cand = (uint8_t *)calloc(ncon, 1);
+    {
+        /* occ, deg, link[2] per var; constraints and nodes per group */
+        uint32_t *occ = (uint32_t *)calloc(4u * (size_t)nv + 2u * (size_t)ncon, sizeof(uint32_t));
+        uint8_t *onc = (uint8_t *)calloc(nv, 1);
+        if (!cand || !occ || !onc) { free(occ); free(onc); goto out; }
+        uint32_t *deg = occ + nv, *link = deg + nv, *gnc = link + 2u * (size_t)nv, *gsz = gnc + ncon;
+        for (int pass = 0; pass < 4; pass++)
+            for (uint32_t i = 0; i < ncon; ) {
+                uint32_t j = i;
+                while (j < ncon && con[j].grp == con[i].grp) j++;
+                const _FCon *cs = con + i;
+                uint32_t g = i;
+                i = j;
+                if (pass == 3) {
+                    int on = 0;
+                    for (int q = 0; q < cs->ns; q++) on |= onc[cs->sc[q]];
+                    if (cs->ns < 2 || !on) cand[g] = (uint8_t)on;
+                    continue;
+                }
+                if (cs->ns < 2) continue;
+                if (pass == 0) {
+                    gnc[g] = j - g;
+                    for (uint32_t k = g; k < j; k++) gsz[g] += con[k].nodes;
+                }
+                int lb = -1, like = 0;
+                if (pass > 0 && cs->ns == 3) {
+                    int c1 = 0;
+                    for (int q = 0; q < 3; q++) if (occ[cs->sc[q]] == 1) { c1++; lb = q; }
+                    if (c1 != 1) lb = -1;
+                }
+                for (int q = 0; q < cs->ns; q++) {
+                    uint32_t v = cs->sc[q];
+                    if (pass == 0) occ[v]++;
+                    else if (q == lb) continue;
+                    else if (pass == 1) {
+                        if (deg[v] < 2) link[2u * (size_t)v + deg[v]] = g;
+                        deg[v]++;
+                    } else if (deg[v] == 2) {
+                        uint32_t o = link[2u * (size_t)v] == g ? link[2u * (size_t)v + 1]
+                                                               : link[2u * (size_t)v];
+                        cand[g] = 1;
+                        if (con[o].ns == cs->ns && con[o].sc[q] != v && gnc[o] == gnc[g] &&
+                            gsz[o] == gsz[g]) like = 1;
+                    }
+                }
+                if (pass == 2 && cov)
+                    for (int q = 0; q < cs->ns; q++) if (cov[cs->sc[q]]) cand[g] = 0;
+                if (pass == 2 && cand[g] && like)
+                    for (int q = 0; q < cs->ns; q++) onc[cs->sc[q]] = 1;
+            }
+        free(occ); free(onc);
+    }
+    fa = (_FFac *)malloc((size_t)ncon * sizeof(_FFac));
+    if (!fa) goto out;
+    /* one-var factors last, and only on a var of a factor that has a table:
+     * nothing else reads them */
+    tabbed = (uint8_t *)calloc(nv, 1);
+    if (!tabbed) goto out;
+    for (int one = 0; one < 2; one++)
+    for (uint32_t i = 0; i < ncon; ) {
+        uint32_t j = i;
+        while (j < ncon && con[j].grp == con[i].grp) j++;
+        uint32_t nc = j - i;
+        const _FCon *cs = con + i;
+        int skip = !cand[i] || (cs->ns == 1) != one || (one && !tabbed[cs->sc[0]]);
+        i = j;
+        if (skip) continue;
+        nfac++;
+        uint64_t f0 = ctx->ev_steps;
+        /* the factor's scope and domains */
+        w.fns = cs->ns;
+        _FRel R; memset(&R, 0, sizeof R);
+        R.n = cs->ns;
+        int ok = 1;
+        for (int q = 0; q < R.n; q++) {
+            w.fsc[q] = cs->sc[q];
+            const Variable *xv = &ctx->vars[cs->sc[q]];
+            R.lo[q] = var_lo64(ctx, xv); R.hi[q] = var_hi64(ctx, xv);
+            if (R.hi[q] < R.lo[q] || R.hi[q] - R.lo[q] >= _FC_DOM_CAP) ok = 0;
+        }
+        /* entries + class hash */
+        w.ne = 0; w.bad = 0; w.size = 0;
+        uint64_t hs = 0, sz = 0;
+        _FRel *got = NULL;
+        /* a declined class already met twice: take another factor of its size
+         * and domains for one more, without walking its formulas again (desc
+         * has a step formula of 40k nodes per layer) */
+        for (uint32_t k = 0; k < nc; k++) sz += cs[k].nodes;
+        for (uint32_t r = 0; r < nrel && ok && !got; r++) {
+            _FRel *x = &rel[r];
+            if (!x->ok && x->again && x->sz == sz && x->nc == nc && x->n == R.n &&
+                !memcmp(x->lo, R.lo, sizeof R.lo) && !memcmp(x->hi, R.hi, sizeof R.hi)) got = x;
+        }
+        for (uint32_t k = 0; k < nc && ok && !got; k++) {
+            w.nodes = 0;
+            uint64_t hk = _fc_walk(&w, cs[k].root, 1, 0);
+            w.size += w.nodes;
+            hs += hk * 0x9E3779B97F4A7C15ull + (hk >> 29);   /* order-free */
+        }
+        if (w.bad) ok = 0;
+        for (uint32_t q = 0; q < w.ne; q++)
+            if (w.ent[q].kind == 2) w.size += w.ent[q].n;
+        R.h = _fc_mix(hs, nc); R.sz = sz; R.nc = nc;
+        int hit = got != NULL, fn = 0;
+        if (ok && !got) {
+            for (uint32_t r = 0; r < nrel && !got; r++) {
+                _FRel *x = &rel[r];
+                if (x->h == R.h && x->n == R.n && !memcmp(x->lo, R.lo, sizeof R.lo) &&
+                    !memcmp(x->hi, R.hi, sizeof R.hi)) got = x;
+            }
+            if (got) hit = got->again = 1;
+            else {
+                R.ok = _fc_tab(&w, cs, nc, &R, &fn);
+                if (R.ok && getenv("DVS_FC_CHECK")) {
+                    /* debug: brute force over the whole product */
+                    uint64_t d[3] = { 1, 1, 1 }, P = 1, cnt = 0;
+                    for (int q = 0; q < R.n; q++) { d[q] = (uint64_t)(R.hi[q] - R.lo[q] + 1); P *= d[q]; }
+                    ctx->ev_map = w.map;
+                    for (uint64_t q = 0; q < P; q++) {
+                        int64_t t[3]; uint64_t r = q;
+                        for (int z = R.n - 1; z >= 0; z--) { t[z] = R.lo[z] + (int64_t)(r % d[z]); r /= d[z]; }
+                        if (!_fc_set(&w, (1u << R.n) - 1, t)) continue;
+                        int all1 = 1;
+                        for (uint32_t k = 0; k < nc && all1; k++)
+                            all1 = dvs_expr_truth_at(ctx, sp, cs[k].root, w.vids, w.vals, w.ne) == 1;
+                        cnt += all1;
+                    }
+                    ctx->ev_map = NULL;
+                    fprintf(stderr, "[dvs] factor-check: %s %llu vs %u\n",
+                            cnt == R.nt ? "ok" : "MISMATCH", (unsigned long long)cnt, R.nt);
+                }
+                if (nrel == rcap) {
+                    rcap = rcap ? 2 * rcap : 16;
+                    _FRel *p = (_FRel *)realloc(rel, rcap * sizeof(_FRel));
+                    if (!p) { free(R.tup); for (uint32_t q = 0; q < w.ne; q++) w.map[w.vids[q]] = 0; goto out; }
+                    rel = p;
+                }
+                rel[nrel] = R;
+                got = &rel[nrel++];
+            }
+        }
+        for (uint32_t q = 0; q < w.ne; q++) w.map[w.vids[q]] = 0;
+        if (!got || !got->ok) ndecl++;
+        else {
+            _FFac *x = &fa[nfa++];
+            memcpy(x->sc, cs->sc, sizeof x->sc); x->ns = cs->ns; x->ri = (uint32_t)(got - rel);
+            for (int q = 0; q < cs->ns; q++) tabbed[cs->sc[q]] = 1;
+        }
+        nhit += hit;
+        if (getenv("DV_LOG")) {
+            char sc[64], dm[96];
+            if (cs->ns == 3) {
+                snprintf(sc, sizeof sc, "%u,%u,%u", cs->sc[0], cs->sc[1], cs->sc[2]);
+                snprintf(dm, sizeof dm, "%lld x %lld x %lld", (long long)(R.hi[0] - R.lo[0] + 1),
+                         (long long)(R.hi[1] - R.lo[1] + 1), (long long)(R.hi[2] - R.lo[2] + 1));
+            } else if (cs->ns == 1) {
+                snprintf(sc, sizeof sc, "%u", cs->sc[0]);
+                snprintf(dm, sizeof dm, "%lld", (long long)(R.hi[0] - R.lo[0] + 1));
+            } else {
+                snprintf(sc, sizeof sc, "%u,%u", cs->sc[0], cs->sc[1]);
+                snprintf(dm, sizeof dm, "%lld x %lld", (long long)(R.hi[0] - R.lo[0] + 1),
+                         (long long)(R.hi[1] - R.lo[1] + 1));
+            }
+            fprintf(stderr, "[dvs] factor: scope %s dom %s cons %u tuples %d%s%s %llu evals\n",
+                    sc, dm, nc, got && got->ok ? (int)got->nt : -1, hit ? " cached" : "",
+                    fn ? " functional" : "", (unsigned long long)(ctx->ev_steps - f0));
+        }
+    }
+    if (nfa) npost = _fc_chains(ctx, fa, nfa, rel, nrel, nv, &nstep, &npdec);
+out:
+    if (nfac && getenv("DV_LOG"))
+        fprintf(stderr, "[dvs] factors: %u (%u classes, %u cached, %u declined) chains %u "
+                "(%u steps, %u declined) %llu evals\n", nfac, nrel, nhit, ndecl, npost, nstep, npdec,
+                (unsigned long long)(ctx->ev_steps - t0));
+    for (uint32_t r = 0; r < nrel; r++) free(rel[r].tup);
+    free(rel); free(con); free(fa); free(cand); free(tabbed);
+    free(w.sel); free(w.sel_ok); free(w.mark); free(w.map);
+    free(w.ent); free(w.vids); free(w.vals);
+    ctx->ev_map = NULL;
+    return 0;
+}
+
 /* cov (pin_n entries, may be NULL): marks the hop vars of posted chains */
 static int _table_chains(dvs_ctx_t *ctx, dvs_problem_t *sp, uint8_t *cov) {
     if (!_table_reach_on() || !ctx->pin_has || getenv("DVS_TC_OFF")) return 0;
@@ -7878,9 +9215,13 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
     }
     free(defer);
     {
-        int nch = _table_chains(ctx, sp, NULL);
+        /* the mesh-hop pass first; the general factor pass skips its vars */
+        uint8_t *cov = ctx->pin_has ? (uint8_t *)calloc((size_t)ctx->pin_n + 1, 1) : NULL;
+        int nch = _table_chains(ctx, sp, cov);
         if (nch && getenv("DV_LOG"))
             fprintf(stderr, "[dvs] table-chain reach: %d posted\n", nch);
+        _factor_chains(ctx, sp, cov);
+        free(cov);
     }
     dvs_pin_facts_free(ctx);
     if (ctx->n_wide_split && _split_bound_fixpoint(ctx, sp) < 0) return -2;

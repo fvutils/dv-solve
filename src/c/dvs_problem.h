@@ -772,6 +772,29 @@ int dvs_expr_value(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref
 int dvs_expr_truth(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
                    int *v);
 
+/* Whether `ref` holds when var vids[i] has value vals[i] (in the var's own
+ * type; a wide var's low 64 bits) for i < n, regardless of the model: 1 or
+ * 0, or -1 if it reads any other var or cannot be evaluated. For a compile
+ * pass that tabulates a small constraint. Defined in dvs_validate.c. */
+int dvs_expr_truth_at(dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+                      const uint32_t *vids, const int64_t *vals, uint32_t n);
+/* The same over a partial assignment, in Kleene logic: 1 or 0 when the given
+ * values decide `ref` (`x != 3 || y < 2` is 1 at x = 4 alone), else 2. */
+int dvs_expr_truth3_at(dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+                       const uint32_t *vids, const int64_t *vals, uint32_t n);
+/* dvs_expr_truth3_at(); when it gives 2 and res is not NULL, *res is a
+ * sub-tree of `ref` with the same value under every extension of the given
+ * values (a decided ITE's branch, the open side of a connective whose other
+ * side does not decide it), else `ref`. */
+int dvs_expr_truth3r_at(dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+                        const uint32_t *vids, const int64_t *vals, uint32_t n,
+                        dvs_expr_t *res);
+/* dvs_expr_value() at the given values: 0, or -1 if it cannot be evaluated
+ * there. */
+int dvs_expr_value_at(dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+                      const uint32_t *vids, const int64_t *vals, uint32_t n,
+                      int64_t *v);
+
 /* ------------------------------------------------------------------ */
 /* Expression builders — return EXPR_NULL on pool overflow             */
 /* ------------------------------------------------------------------ */

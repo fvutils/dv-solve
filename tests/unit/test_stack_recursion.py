@@ -119,6 +119,9 @@ BOUNDED = {
     ("dvs_compile", "_cse_collect"): "depth cap CSE_MAX_DEPTH (32)",
     ("dvs_compile", "_classify_or_leaf"): "depth cap 64",
     ("dvs_compile", "_flatten_or"): "depth cap MAX_OR_CLAUSES",
+    ("dvs_compile", "_fc_walk"): "dvs_stack_low + _FC_NODE_CAP",
+    ("dvs_compile", "_fc_est"): "depth = layer var count (<= 3, _FRel.lo[3])",
+    ("dvs_compile", "_fc_vals"): "depth cap 64",
     ("dvs_compile", "_flatten_or_reify"): "depth cap MAX_OR_CLAUSES",
     ("dvs_compile", "_expr_width"): "depth cap 32",
     ("dvs_compile", "_expr_has_signed"): "depth cap 32",
@@ -159,6 +162,7 @@ BOUNDED = {
     # Model validator and the oracle's SMT-LIB2 emitter
     ("dvs_validate", "_ev"): "dvs_stack_low (skip)",
     ("dvs_validate", "_vtype"): "dvs_stack_low (skip)",
+    ("dvs_validate", "_t3"): "dvs_stack_low via _deep",
     ("dvs_validate", "_dump_expr"): "depth cap 16",
     ("dvs_smt2_emit", "_type"): "dvs_stack_low",
     ("dvs_smt2_emit", "_val"): "dvs_stack_low",

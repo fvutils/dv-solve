@@ -610,6 +610,19 @@ typedef struct dvs_ctx_s {
     uint32_t           rel_watched;   /* n_rels at the last dvs_relate_watch  */
     uint32_t           relprop_ref;   /* the propagator in force, EXPR_NULL
                                        * when there is none                   */
+    /* While dvs_expr_truth_at() runs: the vars it gives values (ev_vids[i]
+     * = ev_vals[i]); any other var makes the evaluation skip. NULL when no
+     * override is active (dvs_validate.c _var_own). */
+    const uint32_t    *ev_vids;
+    const int64_t     *ev_vals;
+    uint32_t           ev_n;
+    /* Optional, with an override: ev_map[vid] = i + 1 when ev_vids[i] ==
+     * vid, 0 when vid has no value (a compile pass with many vars sets it
+     * so a lookup is not a scan; n_vars entries). */
+    const uint32_t    *ev_map;
+    /* Nodes the override evaluator visited (a deterministic cost; dvs_compile.c
+     * `_fc_est` reads it). */
+    uint64_t           ev_steps;
 } dvs_ctx_t;
 
 /* Search work so far, in units of one propagator firing: firings plus

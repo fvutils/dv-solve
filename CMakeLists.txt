@@ -630,6 +630,11 @@ target_link_libraries(test_concat_learn PRIVATE dv_solve)
 target_include_directories(test_concat_learn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
 add_test(NAME test_concat_learn COMMAND test_concat_learn)
 
+add_executable(test_truth_at tests/c/test_truth_at.c)
+target_link_libraries(test_truth_at PRIVATE dv_solve)
+target_include_directories(test_truth_at PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
+add_test(NAME test_truth_at COMMAND test_truth_at)
+
 add_executable(test_deep_sum tests/c/test_deep_sum.c)
 target_link_libraries(test_deep_sum PRIVATE dv_solve)
 target_include_directories(test_deep_sum PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
