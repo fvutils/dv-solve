@@ -119,6 +119,74 @@ static void _rel_note_eq(dvs_ctx_t *ctx, uint32_t g, int neg, uint32_t x, uint32
 static void _rel_note_arm(dvs_ctx_t *ctx, uint32_t disj, uint32_t arm, uint32_t op,
                           uint32_t x, uint32_t y);
 
+/* ---- Shared operands ----
+ * An expression is a graph: a front end may use one node many times, and the
+ * lowering of a typed division names its operands several times
+ * (_typed_node, dvs_sv.c). Compiled once per use, nested sharing took time
+ * and variables exponential in the depth. So a node compiles once per
+ * compile: its value per requested width, its truth, and its width and
+ * signedness per depth (those walks are capped by depth).
+ * Reuse is sound anywhere in the same compile, under a condition or a soft
+ * constraint too: a node's variable is defined by propagators that always
+ * hold (r == a op b, g <-> cond), and only the implication or select that
+ * reads it is conditional. A gate put on a whole constraint reifies it first
+ * (_compile_gated_constraint). Nothing is kept from one compile to the next,
+ * where a restore may have removed the variables. Best effort: without
+ * memory a node just compiles again. Failures are not kept. */
+typedef struct DvsNodeMemo { uint64_t key; uint32_t val; } DvsNodeMemo;
+enum { NODE_VALUE = 1, NODE_BOOL, NODE_WIDTH, NODE_SIGNED };
+#define NODE_ARG_MAX 0x0fffffffu
+
+static uint64_t _node_key(dvs_expr_t ref, int what, uint32_t arg) {
+    return ((uint64_t)ref << 32) | ((uint32_t)what << 28) | arg;
+}
+
+static uint32_t _node_slot(const DvsNodeMemo *t, uint32_t cap, uint64_t key) {
+    uint32_t i = (uint32_t)((key * 0x9E3779B97F4A7C15ULL) >> 32) & (cap - 1);
+    while (t[i].key && t[i].key != key) i = (i + 1) & (cap - 1);
+    return i;
+}
+
+static int _node_get(const dvs_ctx_t *ctx, uint64_t key, uint32_t *val) {
+    if (!ctx->node_memo) return 0;
+    const DvsNodeMemo *m = &ctx->node_memo[_node_slot(ctx->node_memo, ctx->node_memo_cap, key)];
+    if (m->key != key) return 0;
+    *val = m->val;
+    return 1;
+}
+
+static void _node_put(dvs_ctx_t *ctx, uint64_t key, uint32_t val) {
+    if (2 * (ctx->n_node_memo + 1) > ctx->node_memo_cap) {
+        uint32_t cap = ctx->node_memo_cap ? 2 * ctx->node_memo_cap : 64;
+        if (!cap) return;
+        DvsNodeMemo *t = (DvsNodeMemo *)calloc(cap, sizeof *t);
+        if (!t) return;
+        for (uint32_t i = 0; i < ctx->node_memo_cap; i++)
+            if (ctx->node_memo[i].key)
+                t[_node_slot(t, cap, ctx->node_memo[i].key)] = ctx->node_memo[i];
+        free(ctx->node_memo);
+        ctx->node_memo = t;
+        ctx->node_memo_cap = cap;
+    }
+    DvsNodeMemo *m = &ctx->node_memo[_node_slot(ctx->node_memo, ctx->node_memo_cap, key)];
+    if (!m->key) ctx->n_node_memo++;
+    m->key = key;
+    m->val = val;
+}
+
+static void _node_forget(dvs_ctx_t *ctx) {
+    if (!ctx) return;
+    free(ctx->node_memo);
+    ctx->node_memo = NULL;
+    ctx->node_memo_cap = ctx->n_node_memo = 0;
+}
+
+/* A variable or constant: cheaper to compile than to look up. */
+static int _node_is_leaf(dvs_problem_t *sp, dvs_expr_t ref) {
+    ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, ref);
+    return k == EXPR_VAR || k == EXPR_CONST || k == EXPR_CONST_WIDE;
+}
+
 static int _is_var(dvs_problem_t *sp, dvs_expr_t r, uint32_t *out_id) {
     if (r == EXPR_NULL) return 0;
     ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, r);
@@ -2059,6 +2127,8 @@ static int _is_bool_op(dvs_binop_t op) {
  * whatever it is combined with rather than forcing everything to 32.
  */
 static uint32_t _expr_width(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
+                            int depth);
+static uint32_t _expr_width_x(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
                             int depth) {
     /* The width is the widest of the operands: walk a chain's left operands
      * in the loop, so only nesting on the right counts against the depth
@@ -2132,6 +2202,37 @@ static uint32_t _expr_width(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
     }
 }
 
+static uint32_t _expr_width(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
+                            int depth) {
+    uint32_t r;
+    if (ref == EXPR_NULL || depth > 32) return 0;
+    if (_node_is_leaf(sp, ref)) return _expr_width_x(ctx, sp, ref, depth);
+    if (_node_get(ctx, _node_key(ref, NODE_WIDTH, (uint32_t)depth), &r)) return r;
+    r = (uint32_t)_expr_width_x(ctx, sp, ref, depth);
+    _node_put(ctx, _node_key(ref, NODE_WIDTH, (uint32_t)depth), r);
+    return r;
+}
+
+/* The width at which `r == e` evaluates e: the wider of the two (SystemVerilog's
+ * context width). Computing e at r's own width is right only when this is r's
+ * width: with 2-bit r, `r == (b + 1) % b` over 3 bits is not 0 at b = 3. */
+static DVS_NOINLINE uint32_t _def_width(dvs_ctx_t *ctx, dvs_problem_t *sp,
+                                        uint32_t r, dvs_expr_t e) {
+    uint32_t w = _expr_width(ctx, sp, e, 0), rw = ctx->vars[r].width;
+    return w > rw ? w : rw;
+}
+
+/** The bits an unsigned value can use: its width without zero extension. */
+static uint32_t _zext_width(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref) {
+    while (*(ExprKind *)dvs_pool_ptr(&sp->pool, ref) == EXPR_EXTEND) {
+        ExprExtend *ex = (ExprExtend *)dvs_pool_ptr(&sp->pool, ref);
+        if (ex->sign_extend || ex->operand == EXPR_NULL) break;
+        if (ex->from_bits <= _expr_width(ctx, sp, ex->operand, 0)) return ex->from_bits;
+        ref = ex->operand;
+    }
+    return _expr_width(ctx, sp, ref, 0);
+}
+
 /** Does a value expression reference a SIGNED variable (or sign-extend)?
  *
  * Used to give a compile-time pin var for `binop == const` the same order as
@@ -2140,6 +2241,8 @@ static uint32_t _expr_width(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
  * unsigned value at width 64, and `(x % -3) == 0` over a signed 64-bit x
  * came back unsat. */
 static int _expr_has_signed(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
+                            int depth);
+static int _expr_has_signed_x(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
                             int depth) {
     /* Left operands in the loop, as in _expr_width. */
     for (;;) {
@@ -2187,6 +2290,17 @@ static int _expr_has_signed(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
             return 0;
         }
     }
+}
+
+static int _expr_has_signed(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
+                            int depth) {
+    uint32_t r;
+    if (ref == EXPR_NULL || depth > 32) return 0;
+    if (_node_is_leaf(sp, ref)) return _expr_has_signed_x(ctx, sp, ref, depth);
+    if (_node_get(ctx, _node_key(ref, NODE_SIGNED, (uint32_t)depth), &r)) return (int)r;
+    r = (uint32_t)_expr_has_signed_x(ctx, sp, ref, depth);
+    _node_put(ctx, _node_key(ref, NODE_SIGNED, (uint32_t)depth), r);
+    return (int)r;
 }
 
 /** Emit the propagator for `r = a op b` over three already-materialised vars.
@@ -2521,8 +2635,15 @@ static void _note_root_eq_set(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t r, u
 }
 
 static uint32_t _bool_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref) {
-    uint32_t g = _bool_to_var_x(ctx, sp, ref);
-    if (g != EXPR_NULL) _rel_note(ctx, sp, ref, g);
+    if (ref == EXPR_NULL) return EXPR_NULL;
+    int leaf = _node_is_leaf(sp, ref);
+    uint32_t g;
+    if (!leaf && _node_get(ctx, _node_key(ref, NODE_BOOL, 0), &g)) return g;
+    g = _bool_to_var_x(ctx, sp, ref);
+    if (g != EXPR_NULL) {
+        _rel_note(ctx, sp, ref, g);
+        if (!leaf) _node_put(ctx, _node_key(ref, NODE_BOOL, 0), g);
+    }
     return g;
 }
 
@@ -3644,8 +3765,21 @@ static uint32_t _slice_var(dvs_ctx_t *ctx, uint32_t src, uint32_t hi,
     return r;
 }
 
-static uint32_t _value_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp,
-                               dvs_expr_t ref, uint32_t width) {
+/* A part of a concat as an unsigned variable. A signed part is its bits: read
+ * it as the unsigned value congruent to it mod 2^w (the zero-addend bv add, as
+ * a value-changing cast). */
+static uint32_t _part_bits(dvs_ctx_t *ctx, uint32_t id) {
+    if (!(ctx->vars[id].flags & VAR_SIGNED)) return id;
+    uint32_t w = ctx->vars[id].width;
+    uint32_t u = _new_bits_var(ctx, w);
+    uint32_t z = _const_guard(ctx, 0);
+    if (u == EXPR_NULL || z == EXPR_NULL) return EXPR_NULL;
+    prop_add_bvadd_64(ctx, u, id, z, w, 0);
+    return u;
+}
+
+static uint32_t _value_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp,
+                                dvs_expr_t ref, uint32_t width) {
     if (ref == EXPR_NULL || dvs_stack_low(&ctx->stack_guard)) return EXPR_NULL;
     ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, ref);
 
@@ -3878,18 +4012,8 @@ static uint32_t _value_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp,
         if (hi_id == EXPR_NULL || lo_id == EXPR_NULL) return EXPR_NULL;
         if (ctx->vars[hi_id].width != hi_w || ctx->vars[lo_id].width != lo_w)
             return EXPR_NULL;
-        /* A signed part is its bits: read it as the unsigned value congruent
-         * to it mod 2^w (the zero-addend bv add, as a value-changing cast). */
-        uint32_t *part[2] = { &hi_id, &lo_id };
-        for (int i = 0; i < 2; i++) {
-            if (!(ctx->vars[*part[i]].flags & VAR_SIGNED)) continue;
-            uint32_t pw = ctx->vars[*part[i]].width;
-            uint32_t u = _new_bits_var(ctx, pw);
-            uint32_t z = _const_guard(ctx, 0);
-            if (u == EXPR_NULL || z == EXPR_NULL) return EXPR_NULL;
-            prop_add_bvadd_64(ctx, u, *part[i], z, pw, 0);
-            *part[i] = u;
-        }
+        if ((hi_id = _part_bits(ctx, hi_id)) == EXPR_NULL
+                || (lo_id = _part_bits(ctx, lo_id)) == EXPR_NULL) return EXPR_NULL;
         if (!dvs_ctx_room(ctx, 1)) return EXPR_NULL;
         uint32_t r_id = ctx->n_vars;
         uint32_t out_w = (uint32_t)(hi_w + lo_w);
@@ -4122,6 +4246,17 @@ static uint32_t _value_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp,
         return r_id;
     }
     return EXPR_NULL;
+}
+
+static uint32_t _value_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp,
+                               dvs_expr_t ref, uint32_t width) {
+    if (ref == EXPR_NULL) return EXPR_NULL;
+    uint32_t r;
+    if (width > NODE_ARG_MAX || _node_is_leaf(sp, ref)) return _value_to_var_x(ctx, sp, ref, width);
+    if (_node_get(ctx, _node_key(ref, NODE_VALUE, width), &r)) return r;
+    r = _value_to_var_x(ctx, sp, ref, width);
+    if (r != EXPR_NULL) _node_put(ctx, _node_key(ref, NODE_VALUE, width), r);
+    return r;
 }
 
 /** Materialise the constant `ref` as a singleton var to sit beside `peer`.
@@ -4893,8 +5028,11 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
                     vid3 = _resolve(ctx, vid3);
                     if (dvs_ctx_room(ctx, 1)) {
                         uint32_t cv_id = ctx->n_vars;
-                        Variable *cvv = &ctx->vars[cv_id];
-                        _init_tier0(cvv, 32, 0, cv3, cv3);
+                        /* At its own value, as in _compile_var_const_cmp. */
+                        if (_init_const_singleton(ctx, &ctx->vars[cv_id], cv3,
+                                ctx->vars[vid3].flags & VAR_SIGNED,
+                                ctx->vars[vid3].width) != 0)
+                            return 0;
                         ctx->n_vars = cv_id + 1;
                         if (ctx->watcher_heads) ctx->watcher_heads[cv_id] = EXPR_NULL;
                         prop_add_bounds_ne_32(ctx, vid3, cv_id, 0);
@@ -5007,7 +5145,8 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
                     ExprUnary *eu = (ExprUnary *)dvs_pool_ptr(&sp->pool, e->rhs);
                     uint32_t r2 = _resolve(ctx, ev2->var_id);
                     uint32_t a2;
-                    if (_is_var(sp, eu->operand, &a2)) {
+                    if (_is_var(sp, eu->operand, &a2)
+                            && _def_width(ctx, sp, r2, eu->operand) == ctx->vars[r2].width) {
                         a2 = _resolve(ctx, a2);
                         switch (eu->op) {
                         case DVS_UN_NEG:
@@ -5022,7 +5161,8 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
                     ExprVar *ev2 = (ExprVar *)dvs_pool_ptr(&sp->pool, e->rhs);
                     uint32_t r2 = _resolve(ctx, ev2->var_id);
                     uint32_t a2;
-                    if (_is_var(sp, eu->operand, &a2)) {
+                    if (_is_var(sp, eu->operand, &a2)
+                            && _def_width(ctx, sp, r2, eu->operand) == ctx->vars[r2].width) {
                         a2 = _resolve(ctx, a2);
                         switch (eu->op) {
                         case DVS_UN_NEG:
@@ -5383,9 +5523,42 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
                  * `c != 0`: wrong `unsat`). Anything else at 64 bits stays
                  * uncompiled (return 0): the model-validation net re-checks
                  * it and CDCL degrades to `unknown`. */
-                if (r_w > 64 || hi_w == 0) return 0;
-                uint32_t hi_id = _value_to_var(ctx, sp, cat->hi, hi_w);
-                uint32_t lo_id = _value_to_var(ctx, sp, cat->lo, lo_w);
+                if (r_w > 64) return 0;
+                /* The propagator takes hi as the rest of r and both parts as
+                 * unsigned: a narrower r would cut hi, a signed part would
+                 * enter with its sign. The generic path does those. */
+                uint32_t cat_w = _def_width(ctx, sp, r_id, cat_cat_side);
+                int whole = cat_w == r_w && hi_w != 0
+                    && (r_w == 64 || (!_expr_has_signed(ctx, sp, cat->hi, 0)
+                                      && !_expr_has_signed(ctx, sp, cat->lo, 0)));
+                uint32_t hi_id = whole ? _value_to_var(ctx, sp, cat->hi, hi_w) : EXPR_NULL;
+                uint32_t lo_id = whole ? _value_to_var(ctx, sp, cat->lo, lo_w) : EXPR_NULL;
+                /* The generic path has no variable for a concat over 64 bits.
+                 * A hi of up to 64 bits, computed at its own width, keeps
+                 * every bit: the propagator then holds hi to what r can take.
+                 * At a 64-bit r it needs hi in exactly hi_w bits. */
+                if (!whole && cat_w > 64 && hi_w != 0
+                        && _zext_width(ctx, sp, cat->hi) <= 64) {
+                    uint32_t own = _expr_width(ctx, sp, cat->hi, 0);
+                    hi_id = _value_to_var(ctx, sp, cat->hi, own);
+                    lo_id = _value_to_var(ctx, sp, cat->lo, lo_w);
+                    if (hi_id == EXPR_NULL || lo_id == EXPR_NULL
+                            || ctx->vars[hi_id].width > 64
+                            || ((ctx->vars[hi_id].flags & VAR_SIGNED)
+                                && ctx->vars[hi_id].width != own)
+                            || ((ctx->vars[lo_id].flags & VAR_SIGNED)
+                                && ctx->vars[lo_id].width != lo_w))
+                        return 0;
+                    if ((hi_id = _part_bits(ctx, hi_id)) == EXPR_NULL
+                            || (lo_id = _part_bits(ctx, lo_id)) == EXPR_NULL)
+                        return 0;
+                    if (r_w == 64 && ctx->vars[hi_id].width != hi_w) {
+                        uint32_t part = _new_bits_var(ctx, hi_w);
+                        if (part == EXPR_NULL) return 0;
+                        prop_add_bounds_eq_64(ctx, part, hi_id, 0);
+                        hi_id = part;
+                    }
+                }
                 if (r_w == 64 && hi_id != EXPR_NULL && lo_id != EXPR_NULL
                         && ((ctx->vars[r_id].flags | ctx->vars[hi_id].flags
                              | ctx->vars[lo_id].flags) & VAR_SIGNED
@@ -5430,8 +5603,11 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
                 if (then_ok) a_id    = _resolve(ctx, a_id);
                 if (else_ok) b_id    = _resolve(ctx, b_id);
 
-                /* Promote const then/else branches to const-vars */
+                /* Promote const then/else branches to const-vars. These are
+                 * int32 slots: a negative or larger constant (whose value also
+                 * depends on the context width) is left to the fallback. */
                 if (cond_ok && !then_ok && _is_const(sp, ite->then_e, &then_cv) &&
+                    then_cv >= 0 && then_cv <= INT32_MAX &&
                     dvs_ctx_room(ctx, 1)) {
                     a_id = ctx->n_vars;
                     _init_tier0(&ctx->vars[a_id], 32, 0, then_cv, then_cv);
@@ -5440,6 +5616,7 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
                     then_ok = 1;
                 }
                 if (cond_ok && !else_ok && _is_const(sp, ite->else_e, &else_cv) &&
+                    else_cv >= 0 && else_cv <= INT32_MAX &&
                     dvs_ctx_room(ctx, 1)) {
                     b_id = ctx->n_vars;
                     _init_tier0(&ctx->vars[b_id], 32, 0, else_cv, else_cv);
@@ -5458,9 +5635,9 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
                 /* Fallback: handle ITE with comparison cond or nested ITE
                  * branches by recursively materialising the ITE chain. */
                 {
-                    uint32_t val_w = (uint8_t)(r_id < ctx->n_vars_capacity
-                                              ? ctx->vars[r_id].width : 32);
-                    uint32_t ite_var = _value_to_var(ctx, sp, ite_side, val_w);
+                    uint32_t val_w = _def_width(ctx, sp, r_id, ite_side);
+                    uint32_t ite_var = val_w > 64 ? EXPR_NULL
+                                     : _value_to_var(ctx, sp, ite_side, val_w);
                     if (ite_var != EXPR_NULL) {
                         int wide = _var_needs_wide(ctx, r_id) ||
                                    _var_needs_wide(ctx, ite_var);
@@ -5831,11 +6008,15 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
                             ite_s = inner->rhs;
                         if (ite_s != EXPR_NULL) {
                             v_id = _resolve(ctx, v_id);
-                            uint32_t val_w = (uint8_t)(v_id < ctx->n_vars_capacity
-                                                      ? ctx->vars[v_id].width : 32);
-                            uint32_t ite_var = _value_to_var(ctx, sp, ite_s, val_w);
+                            uint32_t val_w = _def_width(ctx, sp, v_id, ite_s);
+                            uint32_t ite_var = val_w > 64 ? EXPR_NULL
+                                             : _value_to_var(ctx, sp, ite_s, val_w);
                             if (ite_var != EXPR_NULL) {
-                                prop_add_bounds_ne_32(ctx, v_id, ite_var, 0);
+                                if (val_w > 32 || _var_needs_wide(ctx, v_id)
+                                        || _var_needs_wide(ctx, ite_var))
+                                    prop_add_bounds_ne_64(ctx, v_id, ite_var, 0);
+                                else
+                                    prop_add_bounds_ne_32(ctx, v_id, ite_var, 0);
                                 return 1;
                             }
                         }
@@ -6003,10 +6184,53 @@ static uint64_t _cse_mix(uint64_t h, uint64_t x) {
     return h;
 }
 
+/* What the two walks below found for nodes with several operands: a hash per
+ * node, or the pairs of nodes that are the same. Operands are shared, and
+ * following every path takes time exponential in the depth. A failure is not
+ * kept: it ends the walk. Small expressions never use the table: nodes above
+ * CSE_MEMO_DEPTH are walked again. Without memory everything is. */
+#define CSE_MEMO_DEPTH 4
+typedef struct { uint64_t key, val; } CseEntry;
+typedef struct { CseEntry *t; uint32_t n, cap; } CseMemo;
+
+static uint32_t _cse_slot(const CseEntry *t, uint32_t cap, uint64_t key) {
+    uint32_t i = (uint32_t)((key * 0x9E3779B97F4A7C15ULL) >> 32) & (cap - 1);
+    while (t[i].key && t[i].key != key) i = (i + 1) & (cap - 1);
+    return i;
+}
+
+static int _cse_known(const CseMemo *m, uint64_t key, int depth, uint64_t *val) {
+    if (depth < CSE_MEMO_DEPTH || !m->cap) return 0;
+    const CseEntry *e = &m->t[_cse_slot(m->t, m->cap, key)];
+    if (!e->key) return 0;
+    *val = e->val;
+    return 1;
+}
+
+/* Returns val. */
+static uint64_t _cse_keep(CseMemo *m, uint64_t key, int depth, uint64_t val) {
+    if (depth < CSE_MEMO_DEPTH) return val;
+    if (2 * (m->n + 1) > m->cap) {
+        uint32_t cap = m->cap ? 2 * m->cap : 64;
+        CseEntry *t = cap ? (CseEntry *)calloc(cap, sizeof *t) : NULL;
+        if (!t) return val;
+        for (uint32_t i = 0; i < m->cap; i++)
+            if (m->t[i].key) t[_cse_slot(t, cap, m->t[i].key)] = m->t[i];
+        free(m->t);
+        m->t = t;
+        m->cap = cap;
+    }
+    CseEntry *e = &m->t[_cse_slot(m->t, m->cap, key)];
+    if (!e->key) m->n++;
+    e->key = key;
+    e->val = val;
+    return val;
+}
+
 /* A structural hash of r, its variables resolved; 0 when r holds a node the
  * pass does not compare. */
 static uint64_t _cse_hash(dvs_problem_t *sp, uint32_t *alias, uint32_t nv,
-                          dvs_expr_t r, int depth) {
+                          CseMemo *m, dvs_expr_t r, int depth) {
     if (r == EXPR_NULL || depth > CSE_MAX_DEPTH) return 0;
     ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, r);
     uint64_t h = _cse_mix(0x5ca1ab1eULL, (uint64_t)k), a, b, c;
@@ -6023,45 +6247,48 @@ static uint64_t _cse_hash(dvs_problem_t *sp, uint32_t *alias, uint32_t nv,
     }
     case EXPR_BINARY: {
         ExprBinary e = *(ExprBinary *)dvs_pool_ptr(&sp->pool, r);
-        if (!(a = _cse_hash(sp, alias, nv, e.lhs, depth + 1))) return 0;
-        if (!(b = _cse_hash(sp, alias, nv, e.rhs, depth + 1))) return 0;
-        return _cse_mix(_cse_mix(_cse_mix(h, (uint64_t)e.op), a), b) | 1;
+        if (_cse_known(m, r, depth, &h)) return h;
+        if (!(a = _cse_hash(sp, alias, nv, m, e.lhs, depth + 1))) return 0;
+        if (!(b = _cse_hash(sp, alias, nv, m, e.rhs, depth + 1))) return 0;
+        return _cse_keep(m, r, depth, _cse_mix(_cse_mix(_cse_mix(h, (uint64_t)e.op), a), b) | 1);
     }
     case EXPR_UNARY: {
         ExprUnary e = *(ExprUnary *)dvs_pool_ptr(&sp->pool, r);
-        if (!(a = _cse_hash(sp, alias, nv, e.operand, depth + 1))) return 0;
+        if (!(a = _cse_hash(sp, alias, nv, m, e.operand, depth + 1))) return 0;
         return _cse_mix(_cse_mix(h, (uint64_t)e.op), a) | 1;
     }
     case EXPR_ITE: {
         ExprITE e = *(ExprITE *)dvs_pool_ptr(&sp->pool, r);
-        if (!(a = _cse_hash(sp, alias, nv, e.cond, depth + 1))) return 0;
-        if (!(b = _cse_hash(sp, alias, nv, e.then_e, depth + 1))) return 0;
-        if (!(c = _cse_hash(sp, alias, nv, e.else_e, depth + 1))) return 0;
-        return _cse_mix(_cse_mix(_cse_mix(h, a), b), c) | 1;
+        if (_cse_known(m, r, depth, &h)) return h;
+        if (!(a = _cse_hash(sp, alias, nv, m, e.cond, depth + 1))) return 0;
+        if (!(b = _cse_hash(sp, alias, nv, m, e.then_e, depth + 1))) return 0;
+        if (!(c = _cse_hash(sp, alias, nv, m, e.else_e, depth + 1))) return 0;
+        return _cse_keep(m, r, depth, _cse_mix(_cse_mix(_cse_mix(h, a), b), c) | 1);
     }
     case EXPR_EXTEND: {
         ExprExtend e = *(ExprExtend *)dvs_pool_ptr(&sp->pool, r);
-        if (!(a = _cse_hash(sp, alias, nv, e.operand, depth + 1))) return 0;
+        if (!(a = _cse_hash(sp, alias, nv, m, e.operand, depth + 1))) return 0;
         h = _cse_mix(h, ((uint64_t)e.from_bits << 24) | ((uint64_t)e.to_bits << 8) | e.sign_extend);
         return _cse_mix(h, a) | 1;
     }
     case EXPR_SV_CAST: {
         ExprSvCast e = *(ExprSvCast *)dvs_pool_ptr(&sp->pool, r);
-        if (!(a = _cse_hash(sp, alias, nv, e.operand, depth + 1))) return 0;
+        if (!(a = _cse_hash(sp, alias, nv, m, e.operand, depth + 1))) return 0;
         h = _cse_mix(h, ((uint64_t)e.from_bits << 24) | ((uint64_t)e.to_bits << 8)
                         | ((uint64_t)e.dst_signed << 1) | e.sign_extend);
         return _cse_mix(h, a) | 1;
     }
     case EXPR_EXTRACT: {
         ExprExtract e = *(ExprExtract *)dvs_pool_ptr(&sp->pool, r);
-        if (!(a = _cse_hash(sp, alias, nv, e.operand, depth + 1))) return 0;
+        if (!(a = _cse_hash(sp, alias, nv, m, e.operand, depth + 1))) return 0;
         return _cse_mix(_cse_mix(h, ((uint64_t)e.hi_bit << 16) | e.lo_bit), a) | 1;
     }
     case EXPR_CONCAT: {
         ExprConcat e = *(ExprConcat *)dvs_pool_ptr(&sp->pool, r);
-        if (!(a = _cse_hash(sp, alias, nv, e.hi, depth + 1))) return 0;
-        if (!(b = _cse_hash(sp, alias, nv, e.lo, depth + 1))) return 0;
-        return _cse_mix(_cse_mix(_cse_mix(h, e.lo_width), a), b) | 1;
+        if (_cse_known(m, r, depth, &h)) return h;
+        if (!(a = _cse_hash(sp, alias, nv, m, e.hi, depth + 1))) return 0;
+        if (!(b = _cse_hash(sp, alias, nv, m, e.lo, depth + 1))) return 0;
+        return _cse_keep(m, r, depth, _cse_mix(_cse_mix(_cse_mix(h, e.lo_width), a), b) | 1);
     }
     default:
         return 0;
@@ -6070,12 +6297,14 @@ static uint64_t _cse_hash(dvs_problem_t *sp, uint32_t *alias, uint32_t nv,
 
 /* Whether a and b are the same expression, their variables resolved. */
 static int _cse_same(dvs_problem_t *sp, uint32_t *alias, uint32_t nv,
-                     dvs_expr_t a, dvs_expr_t b, int depth) {
+                     CseMemo *m, dvs_expr_t a, dvs_expr_t b, int depth) {
     if (a == b) return 1;
     if (a == EXPR_NULL || b == EXPR_NULL || depth > CSE_MAX_DEPTH) return 0;
     ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, a);
     if (k != *(ExprKind *)dvs_pool_ptr(&sp->pool, b)) return 0;
-#define SAME(x, y) _cse_same(sp, alias, nv, (x), (y), depth + 1)
+    const uint64_t pair = ((uint64_t)a << 32) | b;
+    uint64_t one;
+#define SAME(x, y) _cse_same(sp, alias, nv, m, (x), (y), depth + 1)
     switch (k) {
     case EXPR_CONST: {
         ExprConst x = *(ExprConst *)dvs_pool_ptr(&sp->pool, a);
@@ -6090,7 +6319,9 @@ static int _cse_same(dvs_problem_t *sp, uint32_t *alias, uint32_t nv,
     case EXPR_BINARY: {
         ExprBinary x = *(ExprBinary *)dvs_pool_ptr(&sp->pool, a);
         ExprBinary y = *(ExprBinary *)dvs_pool_ptr(&sp->pool, b);
-        return x.op == y.op && SAME(x.lhs, y.lhs) && SAME(x.rhs, y.rhs);
+        if (x.op != y.op) return 0;
+        if (_cse_known(m, pair, depth, &one)) return 1;
+        return SAME(x.lhs, y.lhs) && SAME(x.rhs, y.rhs) && _cse_keep(m, pair, depth, 1);
     }
     case EXPR_UNARY: {
         ExprUnary x = *(ExprUnary *)dvs_pool_ptr(&sp->pool, a);
@@ -6100,7 +6331,9 @@ static int _cse_same(dvs_problem_t *sp, uint32_t *alias, uint32_t nv,
     case EXPR_ITE: {
         ExprITE x = *(ExprITE *)dvs_pool_ptr(&sp->pool, a);
         ExprITE y = *(ExprITE *)dvs_pool_ptr(&sp->pool, b);
-        return SAME(x.cond, y.cond) && SAME(x.then_e, y.then_e) && SAME(x.else_e, y.else_e);
+        if (_cse_known(m, pair, depth, &one)) return 1;
+        return SAME(x.cond, y.cond) && SAME(x.then_e, y.then_e) && SAME(x.else_e, y.else_e)
+            && _cse_keep(m, pair, depth, 1);
     }
     case EXPR_EXTEND: {
         ExprExtend x = *(ExprExtend *)dvs_pool_ptr(&sp->pool, a);
@@ -6123,7 +6356,9 @@ static int _cse_same(dvs_problem_t *sp, uint32_t *alias, uint32_t nv,
     case EXPR_CONCAT: {
         ExprConcat x = *(ExprConcat *)dvs_pool_ptr(&sp->pool, a);
         ExprConcat y = *(ExprConcat *)dvs_pool_ptr(&sp->pool, b);
-        return x.lo_width == y.lo_width && SAME(x.hi, y.hi) && SAME(x.lo, y.lo);
+        if (x.lo_width != y.lo_width) return 0;
+        if (_cse_known(m, pair, depth, &one)) return 1;
+        return SAME(x.hi, y.hi) && SAME(x.lo, y.lo) && _cse_keep(m, pair, depth, 1);
     }
     default:
         return 0;
@@ -6180,9 +6415,12 @@ static void _cse_definitions(dvs_ctx_t *ctx, dvs_problem_t *sp) {
         c = cs->next;
     }
     uint32_t *alias = ctx->var_alias;
+    CseMemo same = { NULL, 0, 0 };      /* stays true: variables only merge */
     for (int pass = 0; pass < CSE_MAX_PASSES && n > 1; pass++) {
+        CseMemo hash = { NULL, 0, 0 };  /* of this pass's merges */
         for (uint32_t i = 0; i < n; i++)
-            defs[i].h = _cse_hash(sp, alias, ctx->n_vars, defs[i].e, 0);
+            defs[i].h = _cse_hash(sp, alias, ctx->n_vars, &hash, defs[i].e, 0);
+        free(hash.t);
         qsort(defs, n, sizeof(CseDef), _cse_cmp);
         int merged = 0;
         for (uint32_t i = 0; i < n; ) {
@@ -6198,7 +6436,7 @@ static void _cse_definitions(dvs_ctx_t *ctx, dvs_problem_t *sp) {
                             || VAR_IS_TIER2(x->flags)    /* 64-bit domain merge */
                             || _wide_split_of(ctx, va) || _wide_split_of(ctx, vb))
                         continue;
-                    if (!_cse_same(sp, alias, ctx->n_vars, defs[a].e, defs[b].e, 0))
+                    if (!_cse_same(sp, alias, ctx->n_vars, &same, defs[a].e, defs[b].e, 0))
                         continue;
                     _alias_union(alias, va, vb);
                     merged = 1;
@@ -6208,6 +6446,7 @@ static void _cse_definitions(dvs_ctx_t *ctx, dvs_problem_t *sp) {
         }
         if (!merged) break;
     }
+    free(same.t);
     free(defs);
 }
 
@@ -6289,7 +6528,9 @@ static int _solver_compile(dvs_ctx_t *ctx, dvs_problem_t *sp) {
     if (!err && esp == sp) esp = dvs_sv_lower_typed(sp, NULL, NULL, &err);
     if (err) return _elab_error_code(err);
     dvs_problem_t *msp = dvs_sv_rewrite_masks(esp, NULL, NULL);
+    _node_forget(ctx);
     int rc = _nomem_check(ctx, _solver_compile_body(ctx, msp));
+    _node_forget(ctx);
     /* What compile allocated is permanent: a restore never frees it. */
     ctx->pool_floor = dvs_spool_mark(&ctx->pool);
     dvs_sv_release(esp, msp);
@@ -7081,6 +7322,7 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
 
     /* ---- Walk SoftSpec list -> create assumption-gated propagators ---- */
     ctx->n_assumptions = 0;
+    ctx->soft_kept_n = 0;
     ctx->assumption_var_ids = NULL;
     ctx->assumption_priorities = NULL;
     ctx->assumption_active = NULL;
@@ -7643,7 +7885,9 @@ static int _solver_add_constraint(dvs_ctx_t *ctx, dvs_problem_t *aux_sp,
     if (!err && esp == aux_sp) esp = dvs_sv_lower_typed(aux_sp, _ctx_var_type, ctx, &err);
     if (err) return _elab_error_code(err);
     dvs_problem_t *msp = dvs_sv_rewrite_masks(esp, _ctx_var_type, ctx);
+    _node_forget(ctx);
     int rc = _nomem_check(ctx, _solver_add_constraint_body(ctx, msp, guard));
+    _node_forget(ctx);
     dvs_sv_release(esp, msp);
     dvs_sv_release(aux_sp, esp);
     return rc;

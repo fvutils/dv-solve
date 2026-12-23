@@ -189,6 +189,9 @@ static dvs_ctx_t *_ctx_init(dvs_ctx_t *ctx, void *pool_buf, size_t pool_size,
     ctx->mul_links       = NULL;
     ctx->n_mul_links     = 0;
     ctx->mul_links_cap   = 0;
+    ctx->node_memo       = NULL;
+    ctx->node_memo_cap   = 0;
+    ctx->n_node_memo     = 0;
     ctx->ext_memo        = NULL;
     ctx->n_ext_memo      = 0;
     ctx->ext_memo_cap    = 0;
@@ -529,6 +532,10 @@ void dvs_solver_destroy(dvs_ctx_t *ctx) {
     ctx->value_fails = NULL; ctx->value_fails_cap = 0;
     dvs_ctx_free(ctx, ctx->root_pins, (size_t)ctx->root_pins_cap * sizeof(DvsRootPin));
     ctx->root_pins = NULL; ctx->n_root_pins = ctx->root_pins_cap = 0;
+    dvs_ctx_free(ctx, ctx->soft_kept, (size_t)ctx->soft_kept_cap * sizeof(uint64_t));
+    ctx->soft_kept = NULL; ctx->soft_kept_n = ctx->soft_kept_cap = 0;
+    dvs_ctx_free(ctx, ctx->soft_kept_pins, (size_t)ctx->soft_kept_pins_cap * sizeof(DvsRootPin));
+    ctx->soft_kept_pins = NULL; ctx->soft_kept_np = ctx->soft_kept_pins_cap = 0;
     dvs_ctx_free(ctx, ctx->mod_links, (size_t)ctx->mod_links_cap * sizeof(DvsModLink));
     ctx->mod_links = NULL; ctx->n_mod_links = ctx->mod_links_cap = 0;
     dvs_ctx_free(ctx, ctx->mul_links, (size_t)ctx->mul_links_cap * sizeof(DvsMulLink));

@@ -189,18 +189,18 @@ uint32_t clause_db_add(ClauseDB *db, uint32_t n_lits, const Literal *lits,
 /** clause_db_add for a clause learnt under the current bounds: first moves
  *  the literals to watch to lits[0] and lits[1] (two that are not false,
  *  else the one made false last). */
-uint32_t clause_db_add_watched(ClauseDB *db, const dvs_ctx_t *ctx, uint32_t n_lits,
+uint32_t clause_db_add_watched(ClauseDB *db, dvs_ctx_t *ctx, uint32_t n_lits,
                                Literal *lits, uint32_t lbd);
 
 /** Watch `lit` for clause `ci`: sorted into its list with a context, else
  *  appended for the next check to sort in. Returns -1 out of memory. */
-int clause_db_watch(ClauseDB *db, const dvs_ctx_t *ctx, Literal lit, uint32_t ci);
+int clause_db_watch(ClauseDB *db, dvs_ctx_t *ctx, Literal lit, uint32_t ci);
 
 /** Choose every clause's watched literals again under the current bounds:
  *  clauses kept from an earlier solve (lcg_retain_used, a handle restore)
  *  were watched under other bounds. Returns how many clauses have fewer
  *  than two non-false literals (unit or false now: clause_propagate them). */
-int clause_db_rewatch(ClauseDB *db, const dvs_ctx_t *ctx);
+int clause_db_rewatch(ClauseDB *db, dvs_ctx_t *ctx);
 
 /** Remove clauses with LBD > threshold (garbage collection). */
 void clause_db_gc(ClauseDB *db, uint32_t lbd_threshold);

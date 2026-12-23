@@ -152,7 +152,7 @@ void dvs_search_reset_same_pins(dvs_ctx_t *ctx);
 /**
  * What a context carries from one seeded solve to the next besides its
  * learnt clauses: the box tier's probe verdict, the enumeration tier's state
- * and list, the multiply-count maximum. Each is settled by the first solves
+ * and list, the multiply-count maximum, the softs kept. Each is settled by the first solves
  * (at their roots), so a context compiled afresh decides them otherwise; a
  * handle's eviction sidecar carries them (dvs_handle_export_state).
  * Writes nothing unless `cap` holds it all; returns the number of words.

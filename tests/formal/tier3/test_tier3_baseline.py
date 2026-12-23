@@ -9,11 +9,6 @@ Expected results
 All benchmarks are UNSAT (property holds) except ``dma_engine_small_bmc_d2``
 which is SAT (a counterexample demonstrating stale-value read exists).
 
-Known dv-solve-smt2 gaps
-------------------------
-``dma_engine_small_bmc_d2`` requires finding a SAT witness; dv-solve's
-propagation-based solver cannot construct one and returns ``unsat``.
-
 Usage:
     pytest tests/formal/tier3/test_tier3_baseline.py -v
 """
@@ -39,26 +34,13 @@ _EXPECTED_SAT: set[str] = {
     "dma_engine_small_bmc_d2",  # SAT: stale-value counterexample at depth 2
 }
 
-# dv-solve-smt2 known gaps: solver returns wrong result or crashes.
-# These are xfailed so the suite stays green while we track them.
-_KNOWN_ISSUES_DV_SOLVE: set[str] = {
-    # Soundness gaps — solver returns 'sat' on UNSAT problems involving array
-    # equality with stored arrays. Tracked in phase6_implementation_plan.md
-    # under Task 6.3 follow-up work.
+# bitwuzla answers 'unknown' here ("Equality over constant arrays not fully
+# supported yet", 0.9.1). Only 'unknown' is excused: a wrong verdict fails.
+_BITWUZLA_UNKNOWN: set[str] = {
     "cache_direct_1way_bmc_d1",
     "cache_direct_1way_bmc_d2",
     "cache_direct_1way_bmc_d4",
     "cache_direct_1way_bmc_d8",
-    "regfile_addr_alias_bmc_d1",
-    "regfile_addr_alias_bmc_d2",
-    "regfile_addr_alias_bmc_d4",
-    "regfile_addr_alias_bmc_d8",
-    # Slow / timeout on hard array BMC depths
-    "regfile_simple_bmc_d2",
-    "regfile_simple_bmc_d4",
-    "regfile_simple_bmc_d8",
-    "dma_engine_small_bmc_d4",
-    "dma_engine_small_bmc_d8",
 }
 
 
@@ -111,13 +93,9 @@ def test_tier3(smt2_file, solver, tier3_collector):
     bench = smt2_file.stem
     expected = "sat" if bench in _EXPECTED_SAT else "unsat"
 
-    if solver.name == "dv-solve-smt2" and bench in _KNOWN_ISSUES_DV_SOLVE:
-        if result.result != expected:
-            pytest.xfail(
-                f"dv-solve-smt2 known gap on {bench}: "
-                f"expected {expected!r}, got {result.result!r}"
-            )
-        return
+    if (solver.name == "bitwuzla" and bench in _BITWUZLA_UNKNOWN
+            and result.result == "unknown"):
+        pytest.xfail(f"bitwuzla does not support constant-array equality ({bench})")
 
     assert result.result == expected, (
         f"{solver.name} returned {result.result!r} on {bench} "

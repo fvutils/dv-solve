@@ -3949,18 +3949,39 @@ static dvs_result_t _canon_search(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts,
     return res;
 }
 
+/* Room for a record of kept softs (_soft_kept_store): 0, or -1. */
+static int _soft_kept_reserve(dvs_ctx_t *ctx, uint32_t nw, uint32_t np) {
+    if (nw > ctx->soft_kept_cap) {
+        uint64_t *n = (uint64_t *)dvs_ctx_resize(ctx, ctx->soft_kept,
+            (size_t)ctx->soft_kept_cap * sizeof *n, (size_t)nw * sizeof *n);
+        if (!n) return -1;
+        ctx->soft_kept = n;
+        ctx->soft_kept_cap = nw;
+    }
+    if (np > ctx->soft_kept_pins_cap) {
+        DvsRootPin *n = (DvsRootPin *)dvs_ctx_resize(ctx, ctx->soft_kept_pins,
+            (size_t)ctx->soft_kept_pins_cap * sizeof *n, (size_t)np * sizeof *n);
+        if (!n) return -1;
+        ctx->soft_kept_pins = n;
+        ctx->soft_kept_pins_cap = np;
+    }
+    return 0;
+}
+
 /* Words ahead of the enumeration list in dvs_search_export_tiers. */
-#define TIERS_HEAD 13
+#define TIERS_HEAD 15
 
 size_t dvs_search_export_tiers(const dvs_ctx_t *ctx, int64_t *buf, size_t cap) {
     const int on = ctx->enum_state == ENUM_ON;
     const uint32_t nv = on ? ctx->enum_nv : 0, ns = on ? ctx->enum_nsol : 0;
     const uint32_t nr = on && ctx->enum_restore_gen == ctx->restore_gen ? ctx->enum_root_n : 0;
+    const uint32_t nk = ctx->soft_kept_n, nkw = DVS_SOFT_WORDS(nk);
+    const uint32_t nkp = nk ? ctx->soft_kept_np : 0;
     const int64_t head[TIERS_HEAD] = {
         ctx->box_state, ctx->box_probe_acc, ctx->box_probe_n, (int64_t)ctx->mul_count_max,
         ctx->mul_count_probed, ctx->enum_state, ctx->enum_redo, (int64_t)ctx->enum_key,
-        nv, ns, nr, ctx->enum_n_props, ctx->enum_n_decl };
-    size_t n = TIERS_HEAD + nv + (size_t)ns * nv + 2u * (size_t)nr;
+        nv, ns, nr, ctx->enum_n_props, ctx->enum_n_decl, nk, nkp };
+    size_t n = TIERS_HEAD + nv + (size_t)ns * nv + 2u * (size_t)nr + nkw + 2u * (size_t)nkp;
     if (n > cap) return n;
     memcpy(buf, head, sizeof head);
     int64_t *w = buf + TIERS_HEAD;
@@ -3968,15 +3989,25 @@ size_t dvs_search_export_tiers(const dvs_ctx_t *ctx, int64_t *buf, size_t cap) {
     if (ns) memcpy(w, ctx->enum_vals, (size_t)ns * nv * sizeof *w);
     w += (size_t)ns * nv;
     if (nr) memcpy(w, ctx->enum_root, 2u * (size_t)nr * sizeof *w);
+    w += 2u * (size_t)nr;
+    if (nkw) memcpy(w, ctx->soft_kept, (size_t)nkw * sizeof *w);
+    w += nkw;
+    for (uint32_t i = 0; i < nkp; i++) {
+        *w++ = ctx->soft_kept_pins[i].var;
+        *w++ = ctx->soft_kept_pins[i].value;
+    }
     return n;
 }
 
 int dvs_search_import_tiers(dvs_ctx_t *ctx, const int64_t *buf, size_t n) {
     if (n < TIERS_HEAD) return -1;
     const uint64_t nv = (uint64_t)buf[8], ns = (uint64_t)buf[9], nr = (uint64_t)buf[10];
+    const uint64_t nk = (uint64_t)buf[13], nkp = (uint64_t)buf[14];
     if (nv > ctx->n_vars || nr > ctx->n_vars || (nv ? ns > (n - TIERS_HEAD) / nv : ns > 0)
-            || n != TIERS_HEAD + nv + ns * nv + 2 * nr)
+            || (nk && nk != ctx->n_assumptions) || nkp > (nk ? n : 0))
         return -1;
+    const uint32_t nkw = DVS_SOFT_WORDS((uint32_t)nk);
+    if (n != TIERS_HEAD + nv + ns * nv + 2 * nr + nkw + 2 * nkp) return -1;
     const int64_t *w = buf + TIERS_HEAD;
     if (nv) {
         uint32_t *ev = (uint32_t *)dvs_ctx_resize(ctx, ctx->enum_vars,
@@ -4006,6 +4037,14 @@ int dvs_search_import_tiers(dvs_ctx_t *ctx, const int64_t *buf, size_t n) {
         ctx->enum_root_cap = (uint32_t)nr;
     }
     if (nr) memcpy(ctx->enum_root, w, 2 * nr * sizeof *w);
+    w += 2 * nr;
+    if (_soft_kept_reserve(ctx, nkw, (uint32_t)nkp) != 0) return -1;
+    if (nkw) memcpy(ctx->soft_kept, w, (size_t)nkw * sizeof *w);
+    w += nkw;
+    for (uint64_t i = 0; i < nkp; i++, w += 2)
+        ctx->soft_kept_pins[i] = (DvsRootPin){ .var = (uint32_t)w[0], .value = w[1] };
+    ctx->soft_kept_n  = (uint32_t)nk;
+    ctx->soft_kept_np = (uint32_t)nkp;
     ctx->box_state        = (uint8_t)buf[0];
     ctx->box_probe_acc    = (uint8_t)buf[1];
     ctx->box_probe_n      = (uint8_t)buf[2];
@@ -4668,6 +4707,42 @@ static void _forget_learnt(dvs_ctx_t *ctx) {
     }
 }
 
+/* Which softs a solve keeps is a property of the problem, not of the seed:
+ * in order of preference, each soft that is satisfiable together with the
+ * hard constraints and the softs kept before it. Finding them takes up to
+ * two searches per soft, so a solve that found them records them, and the
+ * next one starts there. Every soft left out was refuted against softs that
+ * are kept, and that still holds when hard constraints are added (randc
+ * exclusions, a checkpoint scope). So one search that satisfies the recorded
+ * set shows it is the set to keep; if it fails, the solve relaxes and re-adds
+ * from there as usual.
+ *
+ * Not recorded: a set found in a checkpoint scope, whose constraints go
+ * away; one with a trial that ran out of budget; one under distributions
+ * read per call. Not used: under other root pins, or with softs added. */
+static int _soft_kept_usable(const dvs_ctx_t *ctx) {
+    if (ctx->soft_kept_n == 0 || ctx->soft_kept_n != ctx->n_assumptions
+            || ctx->soft_kept_np != ctx->n_root_pins || ctx->n_dist_dyn)
+        return 0;
+    for (uint32_t i = 0; i < ctx->n_root_pins; i++)
+        if (ctx->soft_kept_pins[i].var != ctx->root_pins[i].var
+                || ctx->soft_kept_pins[i].value != ctx->root_pins[i].value)
+            return 0;
+    return 1;
+}
+
+static void _soft_kept_store(dvs_ctx_t *ctx) {
+    if (ctx->n_checkpoints > 0) return;    /* an older record still holds */
+    ctx->soft_kept_n = 0;
+    if (ctx->n_dist_dyn) return;
+    const uint32_t nw = DVS_SOFT_WORDS(ctx->n_assumptions), np = ctx->n_root_pins;
+    if (_soft_kept_reserve(ctx, nw, np) != 0) return;
+    memcpy(ctx->soft_kept, ctx->assumption_active, (size_t)nw * sizeof(uint64_t));
+    if (np) memcpy(ctx->soft_kept_pins, ctx->root_pins, (size_t)np * sizeof(DvsRootPin));
+    ctx->soft_kept_n  = ctx->n_assumptions;
+    ctx->soft_kept_np = np;
+}
+
 /* Additive re-add refinement (soft soundness).
  *
  * The subtractive loop in dvs_solver_solve stops at the *first* satisfiable kept-soft
@@ -4691,9 +4766,13 @@ static void _forget_learnt(dvs_ctx_t *ctx) {
  *
  * The softs are tried in (priority, index) order, each once: a trial changes
  * only the tried soft, so the inactive softs after the last one tried in that
- * order are exactly those not yet tried. */
-static void _refine_readd_softs(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts) {
+ * order are exactly those not yet tried.
+ *
+ * Returns DVS_SOLVE_OK, or DVS_SOLVE_TIMEOUT when the last search, for the set
+ * accepted, ran out of its limits: the variables then hold no solution. */
+static dvs_result_t _refine_readd_softs(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts) {
     uint32_t na = ctx->n_assumptions;
+    int proven = 1;                  /* every soft left out was refuted  */
     int last = -1;                   /* the soft tried last              */
     uint32_t last_pri = 0;
     for (;;) {
@@ -4721,18 +4800,28 @@ static void _refine_readd_softs(dvs_ctx_t *ctx, const dvs_solve_opts_t *opts) {
         _forget_learnt(ctx);
         _solver_reset(ctx);
         _pin_inactive_assumptions(ctx);
-        if (ctx->pin_conflict || dvs_solver_propagate(ctx) == PROP_CONFLICT ||
-                _solver_solve_core(ctx, opts) != DVS_SOLVE_OK) {
+        dvs_result_t res = DVS_SOLVE_UNSAT;
+        if (!ctx->pin_conflict) {
+            if (dvs_solver_propagate(ctx) != PROP_CONFLICT)
+                res = _solver_solve_core(ctx, opts);
+            else if (ctx->prop_aborted)
+                res = DVS_SOLVE_TIMEOUT;
+        }
+        if (res != DVS_SOLVE_OK) {
             dvs_soft_relax(ctx, (uint32_t)best);   /* keep it dropped */
+            if (res != DVS_SOLVE_UNSAT) proven = 0;
         }
     }
     /* Materialize the final accepted set: the last trial may have been a revert,
-     * leaving stale search state. The final mask was proven SAT, so this resolves. */
+     * leaving stale search state. The final mask was proven SAT, so only a limit
+     * stops this search. */
     _forget_learnt(ctx);
     _solver_reset(ctx);
     _pin_inactive_assumptions(ctx);
     dvs_solver_propagate(ctx);
-    _solver_solve_core(ctx, opts);
+    if (_solver_solve_core(ctx, opts) != DVS_SOLVE_OK) return DVS_SOLVE_TIMEOUT;
+    if (proven) _soft_kept_store(ctx);
+    return DVS_SOLVE_OK;
 }
 
 /* ------------------------------------------------------------------ */
@@ -4928,6 +5017,16 @@ static dvs_result_t _solver_solve_relax(dvs_ctx_t *ctx, const dvs_solve_opts_t *
      * conflict can still spurious-UNSAT here; that is safe — the backend escalates
      * such a primary non-OK to the complete BV-SAT engine.) */
     int relaxed_any = 0;
+    /* Start from the softs an earlier solve kept: only the others are known
+     * to fail, so this set satisfied is the answer. */
+    if (_soft_kept_usable(ctx)) {
+        _forget_learnt(ctx);
+        memcpy(ctx->assumption_active, ctx->soft_kept,
+               DVS_SOFT_WORDS(ctx->n_assumptions) * sizeof(uint64_t));
+        _solver_reset(ctx);
+        _pin_inactive_assumptions(ctx);
+        if (!ctx->pin_conflict) (void)dvs_solver_propagate(ctx);
+    }
     for (;;) {
         dvs_result_t res = ctx->pin_conflict ? DVS_SOLVE_UNSAT
                                              : _solver_solve_core(ctx, opts);
@@ -4936,7 +5035,8 @@ static dvs_result_t _solver_solve_relax(dvs_ctx_t *ctx, const dvs_solve_opts_t *
             /* If we shed any soft to get here, the subtractive walk may have
              * dropped satisfiable softs as collateral; recover them greedily. */
             if (relaxed_any) {
-                _refine_readd_softs(ctx, opts);
+                res = _refine_readd_softs(ctx, opts);
+                if (res != DVS_SOLVE_OK) return res;
                 /* A trial that ran out only kept its soft dropped. */
                 if (!ctx->work_fixed) ctx->work_hit = 0;
             }

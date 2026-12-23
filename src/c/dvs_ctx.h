@@ -352,6 +352,12 @@ typedef struct dvs_ctx_s {
     DvsMulLink        *mul_links;
     uint32_t           n_mul_links;
     uint32_t           mul_links_cap;
+    /* What each expression node compiled to, during one compile or add only
+     * (_node_get, dvs_compile.c): open addressing, a power of two, key 0 is
+     * free. NULL outside a compile. Plain heap memory. */
+    struct DvsNodeMemo *node_memo;
+    uint32_t           node_memo_cap;
+    uint32_t           n_node_memo;
     DvsExtMemo        *ext_memo;
     uint32_t           n_ext_memo;
     uint32_t           ext_memo_cap;
@@ -470,6 +476,14 @@ typedef struct dvs_ctx_s {
      * the pins made in it). */
     DvsRootPin        *root_pins;
     uint32_t           n_root_pins, root_pins_cap;
+    /* The soft constraints the last relaxing solve kept, when every one it
+     * dropped was refuted; the next solve starts from them. DVS_SOFT_WORDS(
+     * soft_kept_n) words and the soft_kept_np root pins it was found under.
+     * soft_kept_n 0: none. See _soft_kept_usable (dvs_search.c). */
+    uint64_t          *soft_kept;
+    DvsRootPin        *soft_kept_pins;
+    uint32_t           soft_kept_n, soft_kept_np;
+    uint32_t           soft_kept_cap, soft_kept_pins_cap; /* allocated */
     /* A pin conflicted while soft constraints were assumed: the next solve
      * starts by relaxing them (see dvs_solver_pin_var). */
     uint8_t            pin_conflict;
@@ -601,6 +615,15 @@ typedef struct dvs_ctx_s {
  * 9 parts in 10 of a search over 25,000 variables, which without it ran 5 times
  * as long as its limit said. */
 #define DVS_SCAN_PER_WORK 8u
+/* Clause propagation and conflict analysis, whose cost grows with the clauses
+ * and the trail (measured on r_7d680ff935 and a 64-bit popcount, where they
+ * were nearly all of a search that ran on for minutes past its limit). For
+ * one unit: one watched clause visited, or this many of its literals read ... */
+#define DVS_LITS_PER_WORK 8u
+/* ... entries of a watch list moved to insert or remove others ... */
+#define DVS_MOVES_PER_WORK 32u
+/* ... trail entries indexed for an analysis. */
+#define DVS_TRAIL_PER_WORK 4u
 static inline uint64_t dvs_ctx_work(const dvs_ctx_t *ctx) {
     return ctx->prop_fires + ctx->extra_work + (uint64_t)DVS_WORK_PER_CONFLICT * ctx->conflict_count;
 }

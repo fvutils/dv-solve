@@ -143,6 +143,7 @@ static PropResult _check_watch_wide(ClauseDB *db, dvs_ctx_t *ctx, WatchList *wl,
                                     uint32_t var, uint8_t is_lb) {
     WatchEntry *e = wl->e;
     uint32_t r = 0, w = 0, n_mv = 0;
+    uint64_t n_read = 0;      /* literals read */
     PropResult res = PROP_OK;
     for (; r < wl->n; r++) {
         WatchEntry we = e[r];
@@ -159,6 +160,7 @@ static PropResult _check_watch_wide(ClauseDB *db, dvs_ctx_t *ctx, WatchList *wl,
         if (n > 1 && literal_is_true(ctx, lits[1 - x])) { e[w++] = we; continue; }
         uint32_t k = 2;
         while (k < n && literal_is_false(ctx, lits[k])) k++;
+        n_read += k;
         if (k < n) {
             Literal t = lits[x]; lits[x] = lits[k]; lits[k] = t;
             if (n_mv == db->mv_cap) {
@@ -179,7 +181,9 @@ static PropResult _check_watch_wide(ClauseDB *db, dvs_ctx_t *ctx, WatchList *wl,
             break;
         }
     }
+    ctx->extra_work += r + n_read / DVS_LITS_PER_WORK;
     if (w < r) {
+        ctx->extra_work += (wl->n - r) / DVS_MOVES_PER_WORK;
         memmove(&e[w], &e[r], (wl->n - r) * sizeof(WatchEntry));
         wl->n -= r - w;
     }
@@ -215,6 +219,7 @@ static PropResult _check_watch(ClauseDB *db, dvs_ctx_t *ctx, WatchList *wl,
     }
     WatchEntry *e = wl->e;
     uint32_t r = lo, w = lo, n_mv = 0;
+    uint64_t n_read = 0;      /* literals read */
     PropResult res = PROP_OK;
     for (; r < wl->n && e[r].key < now; r++) {
         WatchEntry we = e[r];
@@ -230,6 +235,7 @@ static PropResult _check_watch(ClauseDB *db, dvs_ctx_t *ctx, WatchList *wl,
         if (n > 1 && literal_is_true(ctx, lits[1 - x])) { e[w++] = we; continue; }
         uint32_t k = 2;
         while (k < n && literal_is_false(ctx, lits[k])) k++;
+        n_read += k;
         if (k < n) {
             Literal t = lits[x]; lits[x] = lits[k]; lits[k] = t;
             if (n_mv == db->mv_cap) {
@@ -250,7 +256,9 @@ static PropResult _check_watch(ClauseDB *db, dvs_ctx_t *ctx, WatchList *wl,
             break;
         }
     }
+    ctx->extra_work += r - lo + n_read / DVS_LITS_PER_WORK;
     if (w < r) {
+        ctx->extra_work += (wl->n - r) / DVS_MOVES_PER_WORK;
         memmove(&e[w], &e[r], (wl->n - r) * sizeof(WatchEntry));
         wl->n -= r - w;
         wl->n_sorted -= r - w;
@@ -349,6 +357,7 @@ PropResult clause_propagate(ClauseDB *db, dvs_ctx_t *ctx) {
     while (changed && iterations < MAX_ITERS) {
         changed = 0;
         iterations++;
+        ctx->extra_work += db->n_clauses;
 
         for (uint32_t ci = 0; ci < db->n_clauses; ci++) {
             Clause *cl = db->clauses[ci];

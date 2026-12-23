@@ -144,7 +144,7 @@ static void *_arena_alloc(ClauseDB *db, uint32_t size, uint32_t align) {
 /* Watch `lit` for clause `ci`. With a context the watch goes into the
  * sorted part of the list; without one it is appended unsorted, and its
  * list is sorted (and checked from the start) at its next check. */
-int clause_db_watch(ClauseDB *db, const dvs_ctx_t *ctx, Literal lit, uint32_t ci) {
+int clause_db_watch(ClauseDB *db, dvs_ctx_t *ctx, Literal lit, uint32_t ci) {
     if (lit.var_id >= db->n_watch_vars) return 0;
     WatchList *wl = lit.is_lb ? &db->watch_lb[lit.var_id] : &db->watch_ub[lit.var_id];
     if (!wl->n) wl->done = 0;           /* not lowered while it was empty */
@@ -168,6 +168,7 @@ int clause_db_watch(ClauseDB *db, const dvs_ctx_t *ctx, Literal lit, uint32_t ci
         uint32_t mid = (lo + hi) / 2;
         if (wl->e[mid].key <= key) lo = mid + 1; else hi = mid;
     }
+    ctx->extra_work += (wl->n - lo) / DVS_MOVES_PER_WORK;
     memmove(&wl->e[lo + 1], &wl->e[lo], (wl->n - lo) * sizeof(WatchEntry));
     wl->e[lo] = (WatchEntry){ key, ci };
     wl->n++;
@@ -185,7 +186,7 @@ static void _unwatch_all(ClauseDB *db) {
     }
 }
 
-static uint32_t _clause_db_add(ClauseDB *db, const dvs_ctx_t *ctx, uint32_t n_lits,
+static uint32_t _clause_db_add(ClauseDB *db, dvs_ctx_t *ctx, uint32_t n_lits,
                                const Literal *lits, uint32_t lbd) {
     if (n_lits == 0 || n_lits > MAX_CLAUSE_LITS) return UINT32_MAX;
 
@@ -245,7 +246,7 @@ static int _falsifies(const dvs_ctx_t *ctx, const TrailEntry *t, Literal l) {
  * under the current bounds; failing that, after the non-false one (if any),
  * the one made false last, which the first backtrack that frees any literal
  * frees too. Returns how many are not false. */
-static uint32_t _order_watches(const dvs_ctx_t *ctx, uint32_t n, Literal *lits) {
+static uint32_t _order_watches(dvs_ctx_t *ctx, uint32_t n, Literal *lits) {
     uint32_t w = 0;
     for (uint32_t i = 0; i < n && w < 2; i++)
         if (!literal_is_false(ctx, lits[i])) {
@@ -253,27 +254,31 @@ static uint32_t _order_watches(const dvs_ctx_t *ctx, uint32_t n, Literal *lits) 
             w++;
         }
     if (w < 2 && n > w + 1) {
+        uint64_t seen = 0;
         for (const TrailEntry *t = ctx->trail_top; t; t = t->prev) {
             uint32_t k = w;
+            seen += n - w;
             while (k < n && !_falsifies(ctx, t, lits[k])) k++;
             if (k < n) {
                 Literal x = lits[w]; lits[w] = lits[k]; lits[k] = x;
                 break;
             }
         }
+        ctx->extra_work += seen / DVS_LITS_PER_WORK;
     }
     return w;
 }
 
-uint32_t clause_db_add_watched(ClauseDB *db, const dvs_ctx_t *ctx, uint32_t n_lits,
+uint32_t clause_db_add_watched(ClauseDB *db, dvs_ctx_t *ctx, uint32_t n_lits,
                                Literal *lits, uint32_t lbd) {
     _order_watches(ctx, n_lits, lits);
     return _clause_db_add(db, ctx, n_lits, lits, lbd);
 }
 
-int clause_db_rewatch(ClauseDB *db, const dvs_ctx_t *ctx) {
+int clause_db_rewatch(ClauseDB *db, dvs_ctx_t *ctx) {
     if (!db->n_clauses) return 0;
     _unwatch_all(db);
+    ctx->extra_work += db->n_clauses;
     int n_short = 0;
     for (uint32_t ci = 0; ci < db->n_clauses; ci++) {
         Clause *cl = db->clauses[ci];
@@ -659,6 +664,7 @@ static int _mk_index(LCGCtx *lcg, dvs_ctx_t *ctx) {
         n++;
     }
     lcg->mk_root = t0;
+    ctx->extra_work += n / DVS_TRAIL_PER_WORK;
     if (n > lcg->mk_cap) {
         uint32_t cap = n + n / 2u + 64u;
         TrailEntry **ne = (TrailEntry **)DVS_RESIZE(lcg->vsids.alloc, lcg->mk_ent,

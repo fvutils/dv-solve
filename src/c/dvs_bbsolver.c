@@ -113,6 +113,14 @@ struct dvs_bbsolver_s {
     uint32_t       *reach_mark;  /* size reach_cap, or NULL */
     uint32_t        reach_cap;
     uint32_t        reach_epoch;
+    /* The same for the nodes of the expression DAG (_node_seen, _node_type),
+     * indexed by _node_ix: operands are shared, and a walk that follows every
+     * path takes time exponential in the nesting depth. */
+    uint32_t       *node_mark;   /* size node_cap, or NULL */
+    uint32_t       *node_type;   /* size node_cap, or NULL */
+    uint32_t        node_cap;
+    uint32_t        node_epoch;
+    uint32_t        type_deep;   /* width/sign walks cut short, ever */
     /* rhs_var[v]: v occurs in the right side of a recorded substitution or
      * slice. Only then can a new substitution's right side reach v through
      * the substitution graph, so subst_reaches_var runs only for those. */
@@ -288,6 +296,11 @@ struct dvs_bbsolver_s {
     /* Expression nodes bb_eval visited (the samplers' model checks and
      * enumeration): dvs_bbsolver_eval_work. */
     uint64_t        eval_work;
+    /* The values of the shared nodes of one large bb_eval (_eval_kept). */
+    struct bb_eval_ent *eval_tab;   /* eval_cap entries (a power of two), or NULL */
+    uint32_t        eval_cap, eval_n;
+    uint32_t        eval_stamp;     /* entries of another stamp are free */
+    uint64_t        eval_memo_at;   /* eval_work from which values are kept */
 };
 
 /* ----------------------------- helpers ------------------------------------ */
@@ -408,6 +421,65 @@ static void assert_top_r(dvs_bbsolver_t *S, dvs_aig_node_t node, dvs_expr_t root
 
 static uint32_t max_w(uint32_t a, uint32_t b) { return a > b ? a : b; }
 
+/* Per-node tables. Nodes are 4-byte aligned in the pool. */
+static uint32_t _node_ix(dvs_expr_t ref) { return ref >> 2; }
+
+/* Room for `ref`: grown to the pool. 0 without memory; the walks then follow
+ * every path, as slow as sharing makes them but with the same result. */
+static int _node_room(dvs_bbsolver_t *S, dvs_expr_t ref) {
+    if (_node_ix(ref) < S->node_cap) return 1;
+    uint32_t cap = _node_ix(dvs_pool_used(&S->problem->pool)) + 1;
+    if (cap < 2 * S->node_cap) cap = 2 * S->node_cap;
+    if (_node_ix(ref) >= cap) return 0;
+    uint32_t *m = (uint32_t *)calloc(cap, sizeof *m);
+    uint32_t *t = (uint32_t *)calloc(cap, sizeof *t);
+    if (!m || !t) { free(m); free(t); return 0; }
+    if (S->node_cap) {
+        memcpy(m, S->node_mark, S->node_cap * sizeof *m);
+        memcpy(t, S->node_type, S->node_cap * sizeof *t);
+    }
+    free(S->node_mark); free(S->node_type);
+    S->node_mark = m; S->node_type = t; S->node_cap = cap;
+    return 1;
+}
+
+/* Start a walk that enters each node once. Walks do not nest. */
+static void _node_begin(dvs_bbsolver_t *S) {
+    if (++S->node_epoch == 0) {
+        if (S->node_mark) memset(S->node_mark, 0, S->node_cap * sizeof(uint32_t));
+        S->node_epoch = 1;
+    }
+}
+
+/* Whether this walk has entered `ref` before; marks it entered. */
+static int _node_seen(dvs_bbsolver_t *S, dvs_expr_t ref) {
+    if (!_node_room(S, ref)) return 0;
+    uint32_t *m = &S->node_mark[_node_ix(ref)];
+    if (*m == S->node_epoch) return 1;
+    *m = S->node_epoch;
+    return 0;
+}
+
+/* node_type: bits 0-1 the signedness + 1, the rest the width + 1; 0 = not
+ * known yet. Kept for nodes with several operands only. Like cache[], an
+ * entry lasts until dvs_bbsolver_forget_from drops the node. */
+static int _type_get(dvs_bbsolver_t *S, dvs_expr_t ref, int width, uint32_t *v) {
+    if (_node_ix(ref) >= S->node_cap) return 0;
+    uint32_t t = S->node_type[_node_ix(ref)];
+    t = width ? t >> 2 : t & 3;
+    if (!t) return 0;
+    *v = t - 1;
+    return 1;
+}
+
+/* `deep`: type_deep before the walk; a result cut short is not kept. */
+static uint32_t _type_put(dvs_bbsolver_t *S, dvs_expr_t ref, int width,
+                          uint32_t v, uint32_t deep) {
+    if (deep == S->type_deep && v < (1u << 29) && _node_room(S, ref))
+        S->node_type[_node_ix(ref)] |= width ? (v + 1) << 2 : v + 1;
+    return v;
+}
+
 /* Self-determined signedness of `ref` under the SystemVerilog typing rules
  * (dvs_sv.h): a variable / sized constant has its own; arithmetic and bitwise
  * ops are signed only when both operands are; a shift takes its left operand's;
@@ -421,9 +493,10 @@ static uint32_t max_w(uint32_t a, uint32_t b) { return a > b ? a : b; }
 static int bb_signed(dvs_bbsolver_t *S, dvs_expr_t ref, int depth) {
     if (ref == EXPR_NULL) return 0;
     /* Too deep to tell: guessing would extend by the wrong signedness. */
-    if (dvs_stack_deep(&S->sg, depth, 4096)) { S->had_unsupported = 1; return 0; }
+    if (dvs_stack_deep(&S->sg, depth, 4096)) { S->had_unsupported = 1; S->type_deep++; return 0; }
     ExprKind *kp = (ExprKind *)POOL_PTR(S->problem, ref);
     if (!kp) return 0;
+    uint32_t known, deep;
     switch (*kp) {
     case EXPR_CONST: {
         uint32_t w; uint8_t sg;
@@ -450,8 +523,10 @@ static int bb_signed(dvs_bbsolver_t *S, dvs_expr_t ref, int depth) {
              * unsigned, SDIV/SREM/SMOD signed, UDIV/UREM unsigned. */
             if (dvs_binop_is_typed(b->op))
                 return !dvs_binop_is_typed_cmp(b->op) && dvs_binop_typed_signed(b->op);
-            return bb_signed(S, b->lhs, depth + 1)
-                && bb_signed(S, b->rhs, depth + 1);
+            if (_type_get(S, ref, 0, &known)) return (int)known;
+            deep = S->type_deep;
+            return (int)_type_put(S, ref, 0, bb_signed(S, b->lhs, depth + 1)
+                                          && bb_signed(S, b->rhs, depth + 1), deep);
         }
     }
     case EXPR_UNARY: {
@@ -461,8 +536,10 @@ static int bb_signed(dvs_bbsolver_t *S, dvs_expr_t ref, int depth) {
     }
     case EXPR_ITE: {
         ExprITE *e = (ExprITE *)kp;
-        return bb_signed(S, e->then_e, depth + 1)
-            && bb_signed(S, e->else_e, depth + 1);
+        if (_type_get(S, ref, 0, &known)) return (int)known;
+        deep = S->type_deep;
+        return (int)_type_put(S, ref, 0, bb_signed(S, e->then_e, depth + 1)
+                                      && bb_signed(S, e->else_e, depth + 1), deep);
     }
     case EXPR_EXTEND:
         return bb_signed(S, ((ExprExtend *)kp)->operand, depth + 1);
@@ -476,9 +553,10 @@ static int bb_signed(dvs_bbsolver_t *S, dvs_expr_t ref, int depth) {
 /* Self-determined width of `ref` (0 = an unsized constant, which adapts). */
 static uint32_t bb_self_width(dvs_bbsolver_t *S, dvs_expr_t ref, int depth) {
     if (ref == EXPR_NULL) return 0;
-    if (dvs_stack_deep(&S->sg, depth, 4096)) { S->had_unsupported = 1; return 0; }
+    if (dvs_stack_deep(&S->sg, depth, 4096)) { S->had_unsupported = 1; S->type_deep++; return 0; }
     ExprKind *kp = (ExprKind *)POOL_PTR(S->problem, ref);
     if (!kp) return 0;
+    uint32_t known, deep;
     switch (*kp) {
     case EXPR_CONST: return ((ExprConst *)kp)->width;
     case EXPR_CONST_WIDE: return (uint32_t)((ExprConstWide *)kp)->width;
@@ -498,9 +576,11 @@ static uint32_t bb_self_width(dvs_bbsolver_t *S, dvs_expr_t ref, int depth) {
             return bb_self_width(S, b->lhs, depth + 1);
         default: {
             if (dvs_binop_is_typed_cmp(b->op)) return 1;
+            if (_type_get(S, ref, 1, &known)) return known;
+            deep = S->type_deep;
             uint32_t l = bb_self_width(S, b->lhs, depth + 1);
             uint32_t r = bb_self_width(S, b->rhs, depth + 1);
-            return l > r ? l : r;
+            return _type_put(S, ref, 1, l > r ? l : r, deep);
         }
         }
     }
@@ -511,9 +591,11 @@ static uint32_t bb_self_width(dvs_bbsolver_t *S, dvs_expr_t ref, int depth) {
     }
     case EXPR_ITE: {
         ExprITE *e = (ExprITE *)kp;
+        if (_type_get(S, ref, 1, &known)) return known;
+        deep = S->type_deep;
         uint32_t t = bb_self_width(S, e->then_e, depth + 1);
         uint32_t f = bb_self_width(S, e->else_e, depth + 1);
-        return t > f ? t : f;
+        return _type_put(S, ref, 1, t > f ? t : f, deep);
     }
     case EXPR_EXTEND: return ((ExprExtend *)kp)->to_bits;
     case EXPR_SV_CAST: return ((ExprSvCast *)kp)->to_bits;
@@ -803,6 +885,8 @@ static int subst_reaches_var(dvs_bbsolver_t *S,
     if (dvs_stack_low(&S->sg)) return 1;   /* cannot rule a cycle out */
     ExprKind *kp = (ExprKind *)POOL_PTR(S->problem, ref);
     if (!kp) return 0;
+    /* Seen, it did not reach the target (the first hit ends the walk). */
+    if (*kp != EXPR_CONST && *kp != EXPR_VAR && _node_seen(S, ref)) return 0;
     switch (*kp) {
     case EXPR_CONST: return 0;
     case EXPR_VAR:
@@ -900,6 +984,7 @@ static uint32_t *reach_begin(dvs_bbsolver_t *S) {
         memset(S->reach_mark, 0, S->reach_cap * sizeof(uint32_t));
         S->reach_epoch = 1;
     }
+    _node_begin(S);
     return S->reach_mark;
 }
 
@@ -912,8 +997,8 @@ static int direct_var_id(dvs_bbsolver_t *S, uint32_t id, uint32_t target, int fl
     return 0;
 }
 
-static int expr_direct_vars(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t target,
-                            int flag) {
+static int _direct_vars(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t target,
+                        int flag) {
     if (ref == EXPR_NULL) return 0;
     if (dvs_stack_low(&S->sg)) {
         /* Cannot finish: a query answers "occurs"; a marking walk leaves
@@ -925,85 +1010,92 @@ static int expr_direct_vars(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t target,
     }
     ExprKind *kp = (ExprKind *)POOL_PTR(S->problem, ref);
     if (!kp) return 0;
+    if (*kp != EXPR_CONST && *kp != EXPR_VAR && _node_seen(S, ref)) return 0;
     switch (*kp) {
     case EXPR_VAR:
         return direct_var_id(S, ((ExprVar *)kp)->var_id, target, flag);
     case EXPR_BINARY: {
         ExprBinary *b = (ExprBinary *)kp;
-        return expr_direct_vars(S, b->lhs, target, flag)
-            || expr_direct_vars(S, b->rhs, target, flag);
+        return _direct_vars(S, b->lhs, target, flag)
+            || _direct_vars(S, b->rhs, target, flag);
     }
     case EXPR_UNARY:
-        return expr_direct_vars(S, ((ExprUnary *)kp)->operand, target, flag);
+        return _direct_vars(S, ((ExprUnary *)kp)->operand, target, flag);
     case EXPR_ITE: {
         ExprITE *e = (ExprITE *)kp;
-        return expr_direct_vars(S, e->cond, target, flag)
-            || expr_direct_vars(S, e->then_e, target, flag)
-            || expr_direct_vars(S, e->else_e, target, flag);
+        return _direct_vars(S, e->cond, target, flag)
+            || _direct_vars(S, e->then_e, target, flag)
+            || _direct_vars(S, e->else_e, target, flag);
     }
     case EXPR_IN_RANGE: {
         ExprInRange *r = (ExprInRange *)kp;
-        return expr_direct_vars(S, r->value, target, flag)
-            || expr_direct_vars(S, r->lo, target, flag)
-            || expr_direct_vars(S, r->hi, target, flag);
+        return _direct_vars(S, r->value, target, flag)
+            || _direct_vars(S, r->lo, target, flag)
+            || _direct_vars(S, r->hi, target, flag);
     }
     case EXPR_IN_SET: {
         ExprInSet *iset = (ExprInSet *)kp;
-        if (expr_direct_vars(S, iset->value, target, flag)) return 1;
+        if (_direct_vars(S, iset->value, target, flag)) return 1;
         dvs_expr_t *elems = expr_in_set_elems(S->problem, ref);
         for (uint32_t i = 0; i < iset->n_elems; i++)
-            if (expr_direct_vars(S, elems[i], target, flag)) return 1;
+            if (_direct_vars(S, elems[i], target, flag)) return 1;
         return 0;
     }
     case EXPR_IN_RANGES: {
         ExprInRanges *irs = (ExprInRanges *)kp;
-        if (expr_direct_vars(S, irs->value, target, flag)) return 1;
+        if (_direct_vars(S, irs->value, target, flag)) return 1;
         dvs_expr_t *los = expr_in_ranges_los(S->problem, ref);
         dvs_expr_t *his = expr_in_ranges_his(S->problem, ref);
         for (uint32_t i = 0; i < irs->n_ranges; i++)
-            if (expr_direct_vars(S, los[i], target, flag) ||
-                expr_direct_vars(S, his[i], target, flag)) return 1;
+            if (_direct_vars(S, los[i], target, flag) ||
+                _direct_vars(S, his[i], target, flag)) return 1;
         return 0;
     }
     case EXPR_EXTEND:
-        return expr_direct_vars(S, ((ExprExtend *)kp)->operand, target, flag);
+        return _direct_vars(S, ((ExprExtend *)kp)->operand, target, flag);
     case EXPR_SV_CAST:
-        return expr_direct_vars(S, ((ExprSvCast *)kp)->operand, target, flag);
+        return _direct_vars(S, ((ExprSvCast *)kp)->operand, target, flag);
     case EXPR_EXTRACT:
-        return expr_direct_vars(S, ((ExprExtract *)kp)->operand, target, flag);
+        return _direct_vars(S, ((ExprExtract *)kp)->operand, target, flag);
     case EXPR_CONCAT: {
         ExprConcat *c = (ExprConcat *)kp;
-        return expr_direct_vars(S, c->hi, target, flag)
-            || expr_direct_vars(S, c->lo, target, flag);
+        return _direct_vars(S, c->hi, target, flag)
+            || _direct_vars(S, c->lo, target, flag);
     }
     case EXPR_SUM: {
         const ExprSum *es = (const ExprSum *)kp;
         const dvs_expr_t *xs = (const dvs_expr_t *)(es + 1);
-        if (expr_direct_vars(S, es->result, target, flag)) return 1;
+        if (_direct_vars(S, es->result, target, flag)) return 1;
         for (uint32_t i = 0; i < es->n_vars; i++)
-            if (expr_direct_vars(S, xs[i], target, flag)) return 1;
+            if (_direct_vars(S, xs[i], target, flag)) return 1;
         return 0;
     }
     case EXPR_COUNTONES: {
         const ExprCountones *ec = (const ExprCountones *)kp;
-        return expr_direct_vars(S, ec->result, target, flag)
-            || expr_direct_vars(S, ec->operand, target, flag);
+        return _direct_vars(S, ec->result, target, flag)
+            || _direct_vars(S, ec->operand, target, flag);
     }
     case EXPR_CLOG2: {
         const ExprClog2 *ec = (const ExprClog2 *)kp;
-        return expr_direct_vars(S, ec->result, target, flag)
-            || expr_direct_vars(S, ec->operand, target, flag);
+        return _direct_vars(S, ec->result, target, flag)
+            || _direct_vars(S, ec->operand, target, flag);
     }
     case EXPR_ARRAY_SELECT: {
         const ExprArraySelect *as = (const ExprArraySelect *)kp;
-        if (expr_direct_vars(S, as->result, target, flag) ||
-            expr_direct_vars(S, as->index, target, flag)) return 1;
+        if (_direct_vars(S, as->result, target, flag) ||
+            _direct_vars(S, as->index, target, flag)) return 1;
         for (uint32_t i = 0; i < as->n_elems; i++)
             if (direct_var_id(S, as->base_var_id + i, target, flag)) return 1;
         return 0;
     }
     default: return 0;
     }
+}
+
+static int expr_direct_vars(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t target,
+                            int flag) {
+    _node_begin(S);
+    return _direct_vars(S, ref, target, flag);
 }
 
 /* Would var := eref close a cycle in the substitution graph? Everything
@@ -2828,6 +2920,9 @@ void dvs_bbsolver_free(dvs_bbsolver_t *S) {
     xfree(S->alloc, S->subst, S->n_vars * sizeof(dvs_expr_t));
     xfree(S->alloc, S->resolving, S->n_vars * sizeof(uint8_t));
     free(S->reach_mark);
+    free(S->node_mark);
+    free(S->node_type);
+    free(S->eval_tab);
     free(S->rhs_var);
     free(S->pow2v);
     free(S->slice_head);
@@ -3587,13 +3682,44 @@ static uint64_t bb_eval_ext(uint64_t x, uint32_t from, uint32_t to, int sg) {
 static int bb_eval(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t w,
                    const uint64_t *val, uint64_t *out);
 
+/* The same for an operand, inside a bb_eval. */
+static inline int _eval_sub(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t w,
+                            const uint64_t *val, uint64_t *out);
+
+/* bb_self_width and bb_signed for the evaluator, which asks at every operand:
+ * most are variables and constants, answered here without a call. */
+static inline uint32_t _width_of(dvs_bbsolver_t *S, dvs_expr_t ref) {
+    const ExprKind *k = ref == EXPR_NULL ? NULL
+                      : (const ExprKind *)POOL_PTR(S->problem, ref);
+    if (k && *k == EXPR_VAR) {
+        uint32_t id = ((const ExprVar *)k)->var_id;
+        return id < S->n_vars ? S->vars[id].width : 0;
+    }
+    if (k && *k == EXPR_CONST) return ((const ExprConst *)k)->width;
+    return bb_self_width(S, ref, 0);
+}
+
+static inline int _signed_of(dvs_bbsolver_t *S, dvs_expr_t ref) {
+    const ExprKind *k = ref == EXPR_NULL ? NULL
+                      : (const ExprKind *)POOL_PTR(S->problem, ref);
+    if (k && *k == EXPR_VAR) {
+        uint32_t id = ((const ExprVar *)k)->var_id;
+        return id < S->n_vars && S->vars[id].is_signed;
+    }
+    return bb_signed(S, ref, 0);
+}
+
 /* Truth of `ref` as bb_predicate reads it: (ref at its own width) != 0. */
 static int bb_eval_pred(dvs_bbsolver_t *S, dvs_expr_t ref, const uint64_t *val,
-                        uint64_t *out) {
-    uint32_t sw = bb_self_width(S, ref, 0);
+                        uint64_t *out);
+
+/* The same for an operand, inside a bb_eval. */
+static inline int _eval_sub_pred(dvs_bbsolver_t *S, dvs_expr_t ref, const uint64_t *val,
+                                 uint64_t *out) {
+    uint32_t sw = _width_of(S, ref);
     if (sw == 0) sw = 1;
     uint64_t x;
-    if (sw > 64 || !bb_eval(S, ref, sw, val, &x)) return 0;
+    if (sw > 64 || !_eval_sub(S, ref, sw, val, &x)) return 0;
     *out = x != 0;
     return 1;
 }
@@ -3602,16 +3728,16 @@ static int bb_eval_pred(dvs_bbsolver_t *S, dvs_expr_t ref, const uint64_t *val,
  * (bb_in_range / bb_in_ranges; IN_SET uses lo == hi == elem). */
 static int bb_eval_in(dvs_bbsolver_t *S, dvs_expr_t v, dvs_expr_t lo,
                       dvs_expr_t hi, const uint64_t *val, int *in) {
-    uint32_t cw = bb_self_width(S, v, 0), lw = bb_self_width(S, lo, 0),
-             hw = bb_self_width(S, hi, 0);
+    uint32_t cw = _width_of(S, v), lw = _width_of(S, lo),
+             hw = _width_of(S, hi);
     if (lw > cw) cw = lw;
     if (hw > cw) cw = hw;
     if (cw == 0) cw = 64;
     if (cw > 64) return 0;
     uint64_t x, l, h;
-    if (!bb_eval(S, v, cw, val, &x) || !bb_eval(S, lo, cw, val, &l)
-        || !bb_eval(S, hi, cw, val, &h)) return 0;
-    if (bb_signed(S, v, 0)) {
+    if (!_eval_sub(S, v, cw, val, &x) || !_eval_sub(S, lo, cw, val, &l)
+        || !_eval_sub(S, hi, cw, val, &h)) return 0;
+    if (_signed_of(S, v)) {
         uint64_t sb = (uint64_t)1 << (cw - 1);
         x ^= sb; l ^= sb; h ^= sb;
     }
@@ -3619,8 +3745,102 @@ static int bb_eval_in(dvs_bbsolver_t *S, dvs_expr_t v, dvs_expr_t lo,
     return 1;
 }
 
+/* A node used many times has one value per width under one assignment, but
+ * following every use would take 2^depth visits when each level names the one
+ * below twice. So once a bb_eval has visited EVAL_MEMO_AT nodes, the values it
+ * computes are kept (by node and width) until it returns. Small evaluations,
+ * the samplers' hot path, pay one compare per node (_eval_sub) and never touch
+ * the table. A failure ends the whole evaluation, so only successes are kept;
+ * a node reached again through a cycle of substitutions has not succeeded, so
+ * it is not in here. bb_eval and bb_eval_pred do not nest: the body
+ * calls _eval_sub and _eval_sub_pred. */
+#define EVAL_MEMO_AT 256u
+
+typedef struct bb_eval_ent {
+    uint64_t   val;
+    dvs_expr_t ref;
+    uint32_t   w;
+    uint32_t   stamp;
+} bb_eval_ent_t;
+
+/* The entry of (ref, w), or the free one where it goes. */
+static bb_eval_ent_t *_eval_slot(bb_eval_ent_t *tab, uint32_t cap, uint32_t stamp,
+                                 dvs_expr_t ref, uint32_t w) {
+    uint32_t h = ((uint32_t)ref * 64u + w) * 2654435761u;
+    for (h ^= h >> 15;; h++) {
+        bb_eval_ent_t *e = &tab[h & (cap - 1)];
+        if (e->stamp != stamp || (e->ref == ref && e->w == w)) return e;
+    }
+}
+
+static void _eval_put(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t w, uint64_t x) {
+    if (S->eval_n == 0 && ++S->eval_stamp == 0) {   /* the first: free the old ones */
+        if (S->eval_tab) memset(S->eval_tab, 0, S->eval_cap * sizeof *S->eval_tab);
+        S->eval_stamp = 1;              /* 0 marks an entry never used */
+    }
+    if (2 * S->eval_n >= S->eval_cap) {
+        if (S->eval_cap > UINT32_MAX / 4) return;
+        uint32_t cap = S->eval_cap ? 2 * S->eval_cap : 1024;
+        bb_eval_ent_t *t = (bb_eval_ent_t *)calloc(cap, sizeof *t);
+        if (!t) return;                 /* not kept: slower, still right */
+        for (uint32_t i = 0; i < S->eval_cap; i++) {
+            const bb_eval_ent_t *e = &S->eval_tab[i];
+            if (e->stamp == S->eval_stamp)
+                *_eval_slot(t, cap, S->eval_stamp, e->ref, e->w) = *e;
+        }
+        free(S->eval_tab);
+        S->eval_tab = t; S->eval_cap = cap;
+    }
+    bb_eval_ent_t *e = _eval_slot(S->eval_tab, S->eval_cap, S->eval_stamp, ref, w);
+    if (e->stamp != S->eval_stamp) S->eval_n++;
+    e->val = x; e->ref = ref; e->w = w; e->stamp = S->eval_stamp;
+}
+
+static int bb_eval_x(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t w,
+                     const uint64_t *val, uint64_t *out);
+
+/* _eval_sub past EVAL_MEMO_AT visits. */
+static int _eval_kept(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t w,
+                      const uint64_t *val, uint64_t *out) {
+    if (ref == EXPR_NULL) return 0;
+    const ExprKind *k = (const ExprKind *)POOL_PTR(S->problem, ref);
+    if (*k == EXPR_CONST || *k == EXPR_VAR) return bb_eval_x(S, ref, w, val, out);
+    if (S->eval_n) {
+        const bb_eval_ent_t *e = _eval_slot(S->eval_tab, S->eval_cap,
+                                            S->eval_stamp, ref, w);
+        if (e->stamp == S->eval_stamp) { S->eval_work++; *out = e->val; return 1; }
+    }
+    if (!bb_eval_x(S, ref, w, val, out)) return 0;
+    _eval_put(S, ref, w, *out);
+    return 1;
+}
+
+static inline int _eval_sub(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t w,
+                            const uint64_t *val, uint64_t *out) {
+    return S->eval_work < S->eval_memo_at ? bb_eval_x(S, ref, w, val, out)
+                                          : _eval_kept(S, ref, w, val, out);
+}
+
+/* Every evaluation from outside starts here: a new assignment, no values. */
+static inline void _eval_begin(dvs_bbsolver_t *S) {
+    S->eval_memo_at = S->eval_work + EVAL_MEMO_AT;
+    S->eval_n = 0;
+}
+
 static int bb_eval(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t w,
                    const uint64_t *val, uint64_t *out) {
+    _eval_begin(S);
+    return bb_eval_x(S, ref, w, val, out);
+}
+
+static int bb_eval_pred(dvs_bbsolver_t *S, dvs_expr_t ref, const uint64_t *val,
+                        uint64_t *out) {
+    _eval_begin(S);
+    return _eval_sub_pred(S, ref, val, out);
+}
+
+static int bb_eval_x(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t w,
+                     const uint64_t *val, uint64_t *out) {
     if (ref == EXPR_NULL || w == 0 || w > 64) return 0;
     if (dvs_stack_low(&S->sg)) return 0;
     S->eval_work++;
@@ -3644,11 +3864,11 @@ static int bb_eval(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t w,
             if (S->resolving[id]) return 0;
             S->resolving[id] = 1;
             const ExprCountones *pc = popcount_def(S, id);
-            uint32_t xs = pc ? bb_self_width(S, pc->operand, 0) : 0;
+            uint32_t xs = pc ? _width_of(S, pc->operand) : 0;
             int ok;
-            if (!pc) ok = bb_eval(S, S->subst[id], vw, val, &x);
+            if (!pc) ok = _eval_sub(S, S->subst[id], vw, val, &x);
             else if ((ok = xs > 0 && xs <= 64
-                           && bb_eval(S, pc->operand, xs, val, &x))) {
+                           && _eval_sub(S, pc->operand, xs, val, &x))) {
                 uint64_t n = 0;
                 for (x &= bb_eval_mask(xs); x; x &= x - 1) n++;
                 x = n;
@@ -3666,24 +3886,24 @@ static int bb_eval(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t w,
         uint64_t x, y;
         switch (b->op) {
         case DVS_BIN_AND: case DVS_BIN_OR:
-            if (!bb_eval_pred(S, b->lhs, val, &x)) return 0;
-            if (!bb_eval_pred(S, b->rhs, val, &y)) return 0;
+            if (!_eval_sub_pred(S, b->lhs, val, &x)) return 0;
+            if (!_eval_sub_pred(S, b->rhs, val, &y)) return 0;
             *out = (b->op == DVS_BIN_AND) ? (x & y) : (x | y);
             return 1;
         case DVS_BIN_EQ: case DVS_BIN_NEQ:
         case DVS_BIN_LT: case DVS_BIN_LTE: case DVS_BIN_GT: case DVS_BIN_GTE: {
-            uint32_t lw = bb_self_width(S, b->lhs, 0), rw = bb_self_width(S, b->rhs, 0);
+            uint32_t lw = _width_of(S, b->lhs), rw = _width_of(S, b->rhs);
             uint32_t cw = lw > rw ? lw : rw;
             if (cw == 0) cw = 64;
             if (cw > 64) return 0;
-            int sg = bb_signed(S, b->lhs, 0) && bb_signed(S, b->rhs, 0);
-            if (!bb_eval(S, b->lhs, cw, val, &x)) return 0;
-            if (!bb_eval(S, b->rhs, cw, val, &y)) return 0;
+            if (!_eval_sub(S, b->lhs, cw, val, &x)) return 0;
+            if (!_eval_sub(S, b->rhs, cw, val, &y)) return 0;
             int r;
             if (b->op == DVS_BIN_EQ) r = x == y;
             else if (b->op == DVS_BIN_NEQ) r = x != y;
             else {
-                if (sg) { /* flip the sign bit: signed order as unsigned */
+                if (_signed_of(S, b->lhs) && _signed_of(S, b->rhs)) {
+                    /* flip the sign bit: signed order as unsigned */
                     uint64_t sb = (uint64_t)1 << (cw - 1);
                     x ^= sb; y ^= sb;
                 }
@@ -3694,14 +3914,14 @@ static int bb_eval(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t w,
             return 1;
         }
         case DVS_BIN_LSHIFT: case DVS_BIN_RSHIFT: case DVS_BIN_ASHR: {
-            uint32_t lw = bb_self_width(S, b->lhs, 0);
+            uint32_t lw = _width_of(S, b->lhs);
             uint32_t ow = lw > w ? lw : w;
-            uint32_t rw = bb_self_width(S, b->rhs, 0);
+            uint32_t rw = _width_of(S, b->rhs);
             if (rw == 0) rw = 64;
             if (ow > 64 || rw > 64) return 0;
-            int sg = bb_signed(S, b->lhs, 0);
-            if (!bb_eval(S, b->lhs, ow, val, &x)) return 0;
-            if (!bb_eval(S, b->rhs, rw, val, &y)) return 0;
+            int sg = _signed_of(S, b->lhs);
+            if (!_eval_sub(S, b->lhs, ow, val, &x)) return 0;
+            if (!_eval_sub(S, b->rhs, rw, val, &y)) return 0;
             uint64_t r;
             if (b->op == DVS_BIN_LSHIFT) r = y >= ow ? 0 : x << y;
             else if (b->op == DVS_BIN_ASHR && sg) {
@@ -3714,12 +3934,12 @@ static int bb_eval(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t w,
         }
         case DVS_BIN_ADD: case DVS_BIN_SUB: case DVS_BIN_MUL:
         case DVS_BIN_BAND: case DVS_BIN_BOR: case DVS_BIN_BXOR: {
-            uint32_t lw = bb_self_width(S, b->lhs, 0), rw = bb_self_width(S, b->rhs, 0);
+            uint32_t lw = _width_of(S, b->lhs), rw = _width_of(S, b->rhs);
             uint32_t ow = lw > rw ? lw : rw;
             if (w > ow) ow = w;
             if (ow > 64) return 0;
-            if (!bb_eval(S, b->lhs, ow, val, &x)) return 0;
-            if (!bb_eval(S, b->rhs, ow, val, &y)) return 0;
+            if (!_eval_sub(S, b->lhs, ow, val, &x)) return 0;
+            if (!_eval_sub(S, b->rhs, ow, val, &y)) return 0;
             uint64_t r = b->op == DVS_BIN_ADD ? x + y : b->op == DVS_BIN_SUB ? x - y
                        : b->op == DVS_BIN_MUL ? x * y : b->op == DVS_BIN_BAND ? x & y
                        : b->op == DVS_BIN_BOR ? x | y : x ^ y;
@@ -3729,13 +3949,13 @@ static int bb_eval(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t w,
         case DVS_BIN_DIV: case DVS_BIN_MOD: {
             /* Unsigned only (signed decline). Zero divisor as the restoring
              * divider encodes it: quotient all-ones, remainder the dividend. */
-            if (bb_signed(S, b->lhs, 0) && bb_signed(S, b->rhs, 0)) return 0;
-            uint32_t lw = bb_self_width(S, b->lhs, 0), rw = bb_self_width(S, b->rhs, 0);
+            if (_signed_of(S, b->lhs) && _signed_of(S, b->rhs)) return 0;
+            uint32_t lw = _width_of(S, b->lhs), rw = _width_of(S, b->rhs);
             uint32_t ow = lw > rw ? lw : rw;
             if (w > ow) ow = w;
             if (ow > 64) return 0;
-            if (!bb_eval(S, b->lhs, ow, val, &x)) return 0;
-            if (!bb_eval(S, b->rhs, ow, val, &y)) return 0;
+            if (!_eval_sub(S, b->lhs, ow, val, &x)) return 0;
+            if (!_eval_sub(S, b->rhs, ow, val, &y)) return 0;
             uint64_t r = b->op == DVS_BIN_DIV ? (y ? x / y : bb_eval_mask(ow))
                                                : (y ? x % y : x);
             *out = r & bb_eval_mask(w);
@@ -3750,11 +3970,11 @@ static int bb_eval(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t w,
              * own width, extended by the operator's signedness to the wider
              * one (LSHR: the value's width, the amount read unsigned). */
             int sg = dvs_binop_typed_signed(b->op);
-            uint32_t lw = bb_self_width(S, b->lhs, 0), rw = bb_self_width(S, b->rhs, 0);
+            uint32_t lw = _width_of(S, b->lhs), rw = _width_of(S, b->rhs);
             if (lw == 0 || rw == 0 || lw > 64 || rw > 64) return 0;
             uint32_t ow = b->op == DVS_BIN_LSHR || lw > rw ? lw : rw;
-            if (!bb_eval(S, b->lhs, lw, val, &x)) return 0;
-            if (!bb_eval(S, b->rhs, rw, val, &y)) return 0;
+            if (!_eval_sub(S, b->lhs, lw, val, &x)) return 0;
+            if (!_eval_sub(S, b->rhs, rw, val, &y)) return 0;
             uint64_t M = bb_eval_mask(ow), r;
             if (b->op == DVS_BIN_LSHR) {
                 r = y >= ow ? 0 : x >> y;
@@ -3800,29 +4020,29 @@ static int bb_eval(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t w,
         const ExprUnary *u = (const ExprUnary *)kp;
         uint64_t x;
         if (u->op == DVS_UN_NOT) {
-            if (!bb_eval_pred(S, u->operand, val, &x)) return 0;
+            if (!_eval_sub_pred(S, u->operand, val, &x)) return 0;
             *out = !x;
             return 1;
         }
         if (u->op != DVS_UN_NEG && u->op != DVS_UN_INVERT) return 0;
-        uint32_t ow = bb_self_width(S, u->operand, 0);
+        uint32_t ow = _width_of(S, u->operand);
         if (w > ow) ow = w;
         if (ow > 64) return 0;
-        if (!bb_eval(S, u->operand, ow, val, &x)) return 0;
+        if (!_eval_sub(S, u->operand, ow, val, &x)) return 0;
         *out = (u->op == DVS_UN_NEG ? (uint64_t)0 - x : ~x) & bb_eval_mask(w);
         return 1;
     }
     case EXPR_ITE: {
         const ExprITE *e = (const ExprITE *)kp;
         uint64_t c;
-        if (!bb_eval_pred(S, e->cond, val, &c)) return 0;
+        if (!_eval_sub_pred(S, e->cond, val, &c)) return 0;
         dvs_expr_t arm = c ? e->then_e : e->else_e;
-        uint32_t tw = bb_self_width(S, e->then_e, 0), fw = bb_self_width(S, e->else_e, 0);
+        uint32_t tw = _width_of(S, e->then_e), fw = _width_of(S, e->else_e);
         uint32_t ow = tw > fw ? tw : fw;
         if (w > ow) ow = w;
         if (ow > 64) return 0;
         uint64_t x;
-        if (!bb_eval(S, arm, ow, val, &x)) return 0;
+        if (!_eval_sub(S, arm, ow, val, &x)) return 0;
         *out = x & bb_eval_mask(w);
         return 1;
     }
@@ -3865,57 +4085,58 @@ static int bb_eval(dvs_bbsolver_t *S, dvs_expr_t ref, uint32_t w,
         if (e->from_bits == 0 || e->from_bits > 64 || e->to_bits == 0
             || e->to_bits > 64) return 0;
         uint64_t x;
-        if (!bb_eval(S, e->operand, e->from_bits, val, &x)) return 0;
+        if (!_eval_sub(S, e->operand, e->from_bits, val, &x)) return 0;
         x = bb_eval_ext(x, e->from_bits, e->to_bits, e->sign_extend);
-        *out = bb_eval_ext(x, e->to_bits, w, bb_signed(S, ref, 0));
+        *out = bb_eval_ext(x, e->to_bits, w,
+                           w > e->to_bits && _signed_of(S, e->operand));
         return 1;
     }
     case EXPR_EXTRACT: {
         /* Operand at its own width, zero-extended to hi_bit+1 (bb_extract). */
         const ExprExtract *e = (const ExprExtract *)kp;
         if (e->hi_bit >= 64 || e->lo_bit > e->hi_bit) return 0;
-        uint32_t sw = bb_self_width(S, e->operand, 0);
+        uint32_t sw = _width_of(S, e->operand);
         if (sw == 0 || sw > 64) return 0;
         uint64_t x;
-        if (!bb_eval(S, e->operand, sw, val, &x)) return 0;
+        if (!_eval_sub(S, e->operand, sw, val, &x)) return 0;
         x &= bb_eval_mask(sw);
         uint32_t rw = e->hi_bit - e->lo_bit + 1;
         x = (x >> e->lo_bit) & bb_eval_mask(rw);
-        *out = bb_eval_ext(x, rw, w, bb_signed(S, ref, 0));
+        *out = bb_eval_ext(x, rw, w, 0);
         return 1;
     }
     case EXPR_CONCAT: {
         /* lo sized to lo_width (zero-extended if narrower), hi at its own
          * width (bb_concat). */
         const ExprConcat *e = (const ExprConcat *)kp;
-        uint32_t lw = e->lo_width, hw = bb_self_width(S, e->hi, 0);
+        uint32_t lw = e->lo_width, hw = _width_of(S, e->hi);
         if (lw == 0 || hw == 0 || lw + hw > 64) return 0;
-        uint32_t lsw = bb_self_width(S, e->lo, 0);
+        uint32_t lsw = _width_of(S, e->lo);
         if (lsw == 0) return 0;
         uint64_t l, h;
         if (lsw >= lw) {
-            if (!bb_eval(S, e->lo, lw, val, &l)) return 0;
+            if (!_eval_sub(S, e->lo, lw, val, &l)) return 0;
         } else {
-            if (!bb_eval(S, e->lo, lsw, val, &l)) return 0;
+            if (!_eval_sub(S, e->lo, lsw, val, &l)) return 0;
             l = bb_eval_ext(l, lsw, lw, 0);
         }
-        if (!bb_eval(S, e->hi, hw, val, &h)) return 0;
+        if (!_eval_sub(S, e->hi, hw, val, &h)) return 0;
         uint64_t x = ((h & bb_eval_mask(hw)) << lw) | (l & bb_eval_mask(lw));
-        *out = bb_eval_ext(x, lw + hw, w, bb_signed(S, ref, 0));
+        *out = bb_eval_ext(x, lw + hw, w, 0);
         return 1;
     }
     case EXPR_COUNTONES: {
         /* result == popcount(operand), compared at W as bb_countones does. */
         const ExprCountones *c = (const ExprCountones *)kp;
-        uint32_t xs = bb_self_width(S, c->operand, 0);
-        uint32_t rs = bb_self_width(S, c->result, 0);
+        uint32_t xs = _width_of(S, c->operand);
+        uint32_t rs = _width_of(S, c->result);
         if (xs == 0 || xs > 64 || rs == 0) return 0;
         uint32_t xb = bb_bits_for(xs);
         uint32_t W = (rs > xb ? rs : xb) + 1;
         if (W > 64) return 0;
         uint64_t x, r, n = 0;
-        if (!bb_eval(S, c->operand, xs, val, &x)
-            || !bb_eval(S, c->result, W, val, &r)) return 0;
+        if (!_eval_sub(S, c->operand, xs, val, &x)
+            || !_eval_sub(S, c->result, W, val, &r)) return 0;
         for (x &= bb_eval_mask(xs); x; x &= x - 1) n++;
         *out = r == n;
         return 1;
@@ -5589,6 +5810,9 @@ int dvs_bbsolver_forget_from(dvs_bbsolver_t *S, uint32_t pool_off) {
     if (S->cache && pool_off < S->cache_cap)
         memset(S->cache + pool_off, 0,
                (S->cache_cap - pool_off) * sizeof(bb_cache_entry_t));
+    if (_node_ix(pool_off) < S->node_cap)
+        memset(S->node_type + _node_ix(pool_off), 0,
+               (S->node_cap - _node_ix(pool_off)) * sizeof(uint32_t));
     return 0;
 }
 
@@ -6703,6 +6927,9 @@ static int64_t _ss_join(int64_t a, int64_t b) {
 static int64_t _ss_base(dvs_bbsolver_t *S, dvs_expr_t e, int depth) {
     const ExprKind *k = (const ExprKind *)POOL_PTR(S->problem, e);
     if (!k || depth > 32) return -1;
+    if (!depth) _node_begin(S);
+    /* Seen, its var is in the join already. */
+    if (*k != EXPR_CONST && *k != EXPR_VAR && _node_seen(S, e)) return -2;
     switch (*k) {
     case EXPR_CONST: return -2;
     case EXPR_VAR: {
@@ -7392,6 +7619,8 @@ static int _ds_vars(dvs_bbsolver_t *S, dvs_expr_t e, uint32_t **vs, size_t s0,
                     size_t *n, size_t *cap, int depth) {
     const ExprKind *k = (const ExprKind *)POOL_PTR(S->problem, e);
     if (!k || depth > 64) return 0;
+    if (!depth) _node_begin(S);
+    if (*k != EXPR_CONST && *k != EXPR_VAR && _node_seen(S, e)) return 1;
     switch (*k) {
     case EXPR_CONST: return 1;
     case EXPR_VAR: {
@@ -8422,6 +8651,8 @@ static int _en_bits(dvs_bbsolver_t *S, dvs_expr_t e, uint64_t *fm, uint64_t *cut
                     int depth) {
     const ExprKind *k = (const ExprKind *)POOL_PTR(S->problem, e);
     if (!k || depth > 64) return 0;
+    if (!depth) _node_begin(S);
+    if (*k != EXPR_CONST && *k != EXPR_VAR && _node_seen(S, e)) return 1;
     switch (*k) {
     case EXPR_CONST: return 1;
     case EXPR_VAR: {
@@ -8528,6 +8759,8 @@ static int _en_leaf_bits(dvs_bbsolver_t *S, const dvs_expr_t *lf, const uint32_t
 static int _en_colwise(dvs_bbsolver_t *S, dvs_expr_t e, uint32_t w, int depth) {
     const ExprKind *k = (const ExprKind *)POOL_PTR(S->problem, e);
     if (!k || depth > 64 || bb_self_width(S, e, 0) != w) return 0;
+    if (!depth) _node_begin(S);
+    if (*k != EXPR_CONST && *k != EXPR_VAR && _node_seen(S, e)) return 1;
     switch (*k) {
     case EXPR_CONST: return 1;
     case EXPR_VAR: {
