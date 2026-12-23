@@ -3820,6 +3820,543 @@ static uint32_t _part_bits(dvs_ctx_t *ctx, uint32_t id) {
     return u;
 }
 
+/* ---- Constant-table lookups as a 1-step reach (bench/mesh_route item 3a) ----
+ * `r = T[h]` with every T[i] known (a pinned var or a constant) is a GAC
+ * element over a constant table: posted as reach with layers [z, r] (z an
+ * aux fixed 0), label h and edges (0, key_i, T[i]). Any table size, one
+ * propagator. DVS_TABLE_REACH=0 turns it off. */
+static int _table_reach_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("DVS_TABLE_REACH");
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+/* `v` has one value in every solution: a pin fact or a fixed domain. */
+static int _pinned_value(const dvs_ctx_t *ctx, uint32_t v, int64_t *out) {
+    if (v < ctx->pin_n && ctx->pin_has[v]) { *out = ctx->pin_val[v]; return 1; }
+    uint32_t r = _resolve(ctx, v);
+    if (r < ctx->pin_n && ctx->pin_has[r]) { *out = ctx->pin_val[r]; return 1; }
+    /* A fixed domain only in the initial compile (root, hard facts): an
+     * incremental add may see bounds a checkpoint or soft later undoes. */
+    if (!ctx->p2_on || r >= ctx->n_vars) return 0;
+    const Variable *x = &ctx->vars[r];
+    if (x->width == 0 || x->width > 63 || VAR_IS_TIER2(x->flags)) return 0;
+    int64_t lo = var_lo64(ctx, x), hi = var_hi64(ctx, x);
+    if (lo != hi) return 0;
+    *out = lo;
+    return 1;
+}
+
+/* A constant or a pinned var. */
+static int _leaf_value(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t e,
+                       int64_t *out) {
+    uint32_t v;
+    if (_is_const(sp, e, out)) return 1;
+    if (_is_var(sp, e, &v)) return _pinned_value(ctx, v, out);
+    return 0;
+}
+
+static int _cmp_i64(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a, y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* r = vals[i] when h == keys[i] (keys distinct; h outside them: false).
+ * 1 posted, 0 declined. */
+static int _table_lookup(dvs_ctx_t *ctx, uint32_t r_id, uint32_t h_id,
+                         uint32_t m, const int64_t *keys, const int64_t *vals) {
+    if (m == 0 || m > (1u << 22)) return 0;
+    if (r_id >= ctx->n_vars || h_id >= ctx->n_vars) return 0;
+    if (ctx->vars[r_id].width == 0 || ctx->vars[r_id].width > 63) return 0;
+    if (ctx->vars[h_id].width == 0 || ctx->vars[h_id].width > 63) return 0;
+    size_t sz = (size_t)(m + 1) * sizeof(int64_t) + 2u * (size_t)m * sizeof(uint32_t);
+    int64_t *st = (int64_t *)DVS_ALLOC(ctx->alloc, sz);
+    if (!st) return 0;
+    uint32_t *from = (uint32_t *)(st + m + 1), *to = from + m;
+    st[0] = 0;
+    memcpy(st + 1, vals, (size_t)m * sizeof(int64_t));
+    qsort(st, (size_t)m + 1, sizeof(int64_t), _cmp_i64);
+    uint32_t N = 0;
+    for (uint32_t i = 0; i <= m; i++)
+        if (N == 0 || st[N - 1] != st[i]) st[N++] = st[i];
+    const int64_t *z0 = (const int64_t *)bsearch(&(int64_t){0}, st, N,
+                                                 sizeof(int64_t), _cmp_i64);
+    for (uint32_t i = 0; i < m; i++) {
+        const int64_t *p = (const int64_t *)bsearch(&vals[i], st, N,
+                                                    sizeof(int64_t), _cmp_i64);
+        from[i] = (uint32_t)(z0 - st);
+        to[i] = (uint32_t)(p - st);
+    }
+    int rc = 0;
+    if (dvs_ctx_room(ctx, 1)) {
+        uint32_t z = ctx->n_vars;
+        _init_tier0(&ctx->vars[z], 1, VAR_AUX, 0, 0);
+        ctx->n_vars = z + 1;
+        if (ctx->watcher_heads) ctx->watcher_heads[z] = EXPR_NULL;
+        uint32_t layers[2] = { z, r_id };
+        rc = dvs_reach_post(ctx, 2, 1, layers, &h_id, N, st, m, from, keys, to, 1)
+             == 0 ? 1 : 0;
+    }
+    DVS_RELEASE(ctx->alloc, st, sz);
+    return rc;
+}
+
+/* `result = base[index]` with every element pinned. 1 posted, 0 declined. */
+static int _select_table(dvs_ctx_t *ctx, uint32_t r_id, uint32_t idx_id,
+                         uint32_t base, uint32_t n) {
+    if (!_table_reach_on() || n > (1u << 22)) return 0;
+    size_t sz = 2u * (size_t)n * sizeof(int64_t);
+    int64_t *keys = (int64_t *)DVS_ALLOC(ctx->alloc, sz);
+    if (!keys) return 0;
+    int64_t *vals = keys + n;
+    int rc = 0;
+    uint32_t i = 0;
+    for (; i < n; i++) {
+        if (base + i >= ctx->n_vars || !_pinned_value(ctx, base + i, &vals[i])) break;
+        keys[i] = i;
+    }
+    if (i == n) rc = _table_lookup(ctx, r_id, idx_id, n, keys, vals);
+    DVS_RELEASE(ctx->alloc, keys, sz);
+    return rc;
+}
+
+/* `ite(h == k0, x0, ite(h == k1, x1, ... xd))` over one var h, each x a
+ * constant or pinned var: a fresh var r = the table over h's whole domain
+ * (keys absent from the chain take xd). EXPR_NULL when it does not fit. */
+static uint32_t _ite_table(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
+                           uint32_t width) {
+    if (!_table_reach_on()) return EXPR_NULL;
+    uint32_t h = UINT32_MAX, depth = 0;
+    dvs_expr_t cur = ref;
+    /* Pass 1: shape, h and its domain. */
+    while (*(ExprKind *)dvs_pool_ptr(&sp->pool, cur) == EXPR_ITE) {
+        const ExprITE *ite = (const ExprITE *)dvs_pool_ptr(&sp->pool, cur);
+        if (*(ExprKind *)dvs_pool_ptr(&sp->pool, ite->cond) != EXPR_BINARY) return EXPR_NULL;
+        const ExprBinary *c = (const ExprBinary *)dvs_pool_ptr(&sp->pool, ite->cond);
+        uint32_t hv; int64_t kv, xv;
+        if (c->op != DVS_BIN_EQ) return EXPR_NULL;
+        if (!((_is_var(sp, c->lhs, &hv) && _is_const(sp, c->rhs, &kv)) ||
+              (_is_const(sp, c->lhs, &kv) && _is_var(sp, c->rhs, &hv))))
+            return EXPR_NULL;
+        hv = _resolve(ctx, hv);
+        if (h == UINT32_MAX) h = hv;
+        else if (hv != h) return EXPR_NULL;
+        if (!_leaf_value(ctx, sp, ite->then_e, &xv)) return EXPR_NULL;
+        depth++;
+        cur = ite->else_e;
+    }
+    int64_t dv;
+    if (depth < 4 || !_leaf_value(ctx, sp, cur, &dv)) return EXPR_NULL;
+    const Variable *hx = &ctx->vars[h];
+    if (hx->width == 0 || hx->width > 63 || VAR_IS_TIER2(hx->flags)) return EXPR_NULL;
+    int64_t lo = var_lo64(ctx, hx), hi = var_hi64(ctx, hx);
+    if (hi < lo || (uint64_t)(hi - lo) >= (1u << 16)) return EXPR_NULL;
+    uint32_t m = (uint32_t)(hi - lo) + 1;
+    size_t sz = 2u * (size_t)m * sizeof(int64_t);
+    int64_t *keys = (int64_t *)DVS_ALLOC(ctx->alloc, sz);
+    if (!keys) return EXPR_NULL;
+    int64_t *vals = keys + m;
+    uint8_t *seen = (uint8_t *)DVS_ALLOC(ctx->alloc, m);
+    if (!seen) { DVS_RELEASE(ctx->alloc, keys, sz); return EXPR_NULL; }
+    memset(seen, 0, m);
+    for (uint32_t i = 0; i < m; i++) { keys[i] = lo + (int64_t)i; vals[i] = dv; }
+    /* Pass 2: the first matching arm wins. */
+    for (cur = ref; *(ExprKind *)dvs_pool_ptr(&sp->pool, cur) == EXPR_ITE; ) {
+        const ExprITE *ite = (const ExprITE *)dvs_pool_ptr(&sp->pool, cur);
+        const ExprBinary *c = (const ExprBinary *)dvs_pool_ptr(&sp->pool, ite->cond);
+        uint32_t hv; int64_t kv, xv;
+        if (!(_is_var(sp, c->lhs, &hv) && _is_const(sp, c->rhs, &kv)))
+            _is_const(sp, c->lhs, &kv);
+        _leaf_value(ctx, sp, ite->then_e, &xv);
+        if (kv >= lo && kv <= hi && !seen[kv - lo]) {
+            seen[kv - lo] = 1;
+            vals[kv - lo] = xv;
+        }
+        cur = ite->else_e;
+    }
+    DVS_RELEASE(ctx->alloc, seen, m);
+    uint32_t w = width ? width : 32;
+    int64_t vmin = INT64_MAX, vmax = 0;
+    int ok = w <= 63;
+    for (uint32_t i = 0; ok && i < m; i++) {
+        if (vals[i] < 0 || (w < 63 && vals[i] >= ((int64_t)1 << w))) ok = 0;
+        if (vals[i] < vmin) vmin = vals[i];
+        if (vals[i] > vmax) vmax = vals[i];
+    }
+    uint32_t r = EXPR_NULL;
+    if (ok && dvs_ctx_room(ctx, 1)) {
+        r = ctx->n_vars;
+        if (_init_aux_tiered(ctx, &ctx->vars[r], w, VAR_AUX, vmin, vmax) != 0) {
+            r = EXPR_NULL;
+        } else {
+            ctx->n_vars = r + 1;
+            if (ctx->watcher_heads) ctx->watcher_heads[r] = EXPR_NULL;
+            if (_table_lookup(ctx, r, h, m, keys, vals) != 1) r = EXPR_NULL;
+        }
+    }
+    DVS_RELEASE(ctx->alloc, keys, sz);
+    return r;
+}
+
+/* Pin facts for the walk: pin_has[v] for each hard top-level `v == c`. */
+static void _pin_facts(dvs_ctx_t *ctx, dvs_problem_t *sp) {
+    dvs_pin_facts_free(ctx);
+    uint32_t n = ctx->n_vars;
+    if (!_table_reach_on() || n == 0) return;
+    ctx->pin_val = (int64_t *)DVS_ALLOC(ctx->alloc, (size_t)n * sizeof(int64_t));
+    ctx->pin_has = (uint8_t *)DVS_ALLOC(ctx->alloc, n);
+    ctx->pin_n = n;
+    if (!ctx->pin_val || !ctx->pin_has) { dvs_pin_facts_free(ctx); return; }
+    memset(ctx->pin_has, 0, n);
+    for (dvs_expr_t c = sp->constraints_head; c != EXPR_NULL; ) {
+        const ConstraintSpec *cs = (const ConstraintSpec *)dvs_pool_ptr(&sp->pool, c);
+        c = cs->next;
+        if (*(ExprKind *)dvs_pool_ptr(&sp->pool, cs->root) != EXPR_BINARY) continue;
+        const ExprBinary *b = (const ExprBinary *)dvs_pool_ptr(&sp->pool, cs->root);
+        uint32_t id; int64_t cv;
+        if (b->op != DVS_BIN_EQ) continue;
+        if (!((_is_var(sp, b->lhs, &id) && _is_const(sp, b->rhs, &cv)) ||
+              (_is_const(sp, b->lhs, &cv) && _is_var(sp, b->rhs, &id))))
+            continue;
+        id = _resolve(ctx, id);
+        if (id < n && !ctx->pin_has[id]) {
+            ctx->pin_has[id] = 1;
+            ctx->pin_val[id] = cv;
+        }
+    }
+}
+
+/* ---- Chains of table lookups as a redundant reach (bench/mesh_route 3b) ----
+ * A path written over pinned tables src[], dst[] (and optionally prt[]), hop
+ * vars h_0..h_{L-1} and a padding key K, as hard top-level constraints:
+ *   S  src[h0] == s
+ *   P  h != K -> prt[h] == part                       (every hop, optional)
+ *   N  h == K -> h1 == K
+ *   X  dst[h] == e -> h1 == K
+ *   C  (h != K && dst[h] != e) -> src[h1] == dst[h]
+ * (`a -> b` written `!a || b`; s, e, part constants or pinned vars; a lookup
+ * is an array select's result var or an ITE chain ite(h==i, T[i], ..T[n-1]).)
+ * Every solution of these walks an automaton over node values: from START
+ * take any a with src[a]==s, from a node v != e any a with src[a]==v, the
+ * state after a being dst[a] (BOT for a == K); from e and BOT only K. A
+ * redundant reach over it (originals stay compiled) gives the search the
+ * whole path at once. DVS_TABLE_REACH=0 turns it off. */
+typedef struct { uint32_t base, n, h; } _TLook;
+
+typedef struct {
+    uint8_t has_c, has_n, has_x, has_p, is_next;
+    uint32_t nxt, srcb, dstb, prtb, n;     /* from C (nxt: h1) */
+    int64_t K, e, part, kn, kx, kp, e_x;
+    uint32_t dstb_x, n_x, nxt_n, nxt_x;
+} _THop;
+
+typedef struct {
+    dvs_ctx_t *ctx; dvs_problem_t *sp;
+    uint32_t nv;
+    _TLook *sel;     /* by result var: a top-level array select (n == 0: none) */
+} _TChain;
+
+static const void *_tc_node(_TChain *t, dvs_expr_t e, ExprKind k) {
+    if (e == EXPR_NULL) return NULL;
+    if (*(ExprKind *)dvs_pool_ptr(&t->sp->pool, e) != k) return NULL;
+    return dvs_pool_ptr(&t->sp->pool, e);
+}
+
+/* `e` is a var compared with a constant: op EQ or NEQ (NOT folded in). */
+static int _tc_cmp(_TChain *t, dvs_expr_t e, int want_eq, uint32_t *h, int64_t *k) {
+    const ExprUnary *u;
+    while ((u = (const ExprUnary *)_tc_node(t, e, EXPR_UNARY))) {   /* NOTs: a loop */
+        if (u->op != DVS_UN_NOT) return 0;
+        e = u->operand; want_eq = !want_eq;
+    }
+    const ExprBinary *b = (const ExprBinary *)_tc_node(t, e, EXPR_BINARY);
+    if (!b || b->op != (want_eq ? DVS_BIN_EQ : DVS_BIN_NEQ)) return 0;
+    if (!((_is_var(t->sp, b->lhs, h) && _is_const(t->sp, b->rhs, k)) ||
+          (_is_const(t->sp, b->lhs, k) && _is_var(t->sp, b->rhs, h))))
+        return 0;
+    *h = _resolve(t->ctx, *h);
+    return 1;
+}
+
+/* `e` is a table lookup T[h]: a select result var or an ITE chain. */
+static int _tc_look(_TChain *t, dvs_expr_t e, _TLook *out) {
+    uint32_t r;
+    if (_is_var(t->sp, e, &r)) {
+        r = _resolve(t->ctx, r);
+        if (r >= t->nv || t->sel[r].n == 0) return 0;
+        *out = t->sel[r];
+        return 1;
+    }
+    uint32_t h = UINT32_MAX, base = 0, d = 0;
+    dvs_expr_t cur = e;
+    const ExprITE *ite;
+    while ((ite = (const ExprITE *)_tc_node(t, cur, EXPR_ITE)) != NULL) {
+        uint32_t hv, xv; int64_t k;
+        if (!_tc_cmp(t, ite->cond, 1, &hv, &k) || !_is_var(t->sp, ite->then_e, &xv))
+            return 0;
+        if (k != (int64_t)d) return 0;           /* keys 0, 1, 2, ... in order */
+        if (d == 0) { h = hv; base = xv; }
+        else if (hv != h || xv != base + d) return 0;
+        d++;
+        cur = ite->else_e;
+    }
+    uint32_t xd;
+    if (d < 4 || !_is_var(t->sp, cur, &xd) || xd != base + d) return 0;
+    out->base = base; out->n = d + 1; out->h = h;
+    return 1;
+}
+
+/* `x == y` with x a lookup and y a known value (either order). */
+static int _tc_look_eq_val(_TChain *t, dvs_expr_t e, int want_eq, _TLook *lk, int64_t *v) {
+    const ExprUnary *u;
+    while ((u = (const ExprUnary *)_tc_node(t, e, EXPR_UNARY))) {   /* NOTs: a loop */
+        if (u->op != DVS_UN_NOT) return 0;
+        e = u->operand; want_eq = !want_eq;
+    }
+    const ExprBinary *b = (const ExprBinary *)_tc_node(t, e, EXPR_BINARY);
+    if (!b || b->op != (want_eq ? DVS_BIN_EQ : DVS_BIN_NEQ)) return 0;
+    return (_tc_look(t, b->lhs, lk) && _leaf_value(t->ctx, t->sp, b->rhs, v)) ||
+           (_tc_look(t, b->rhs, lk) && _leaf_value(t->ctx, t->sp, b->lhs, v));
+}
+
+/* Match one hard top-level constraint against S/P/N/X/C. */
+static void _tc_match(_TChain *t, dvs_expr_t root, _THop *hp, uint8_t *has_s,
+                      int64_t *sv, uint32_t *s_srcb, uint32_t *s_n) {
+    _TLook lk; int64_t v;
+    if (_tc_look_eq_val(t, root, 1, &lk, &v)) {              /* S */
+        if (lk.h < t->nv && !has_s[lk.h]) {
+            has_s[lk.h] = 1; sv[lk.h] = v; s_srcb[lk.h] = lk.base; s_n[lk.h] = lk.n;
+        }
+        return;
+    }
+    /* A clause: the builder pushes NOT inward, so `!(a && b) || c` comes as
+     * a flat OR of literals. */
+    dvs_expr_t lit[4];
+    uint32_t nl = 0;
+    dvs_expr_t stk[8]; uint32_t ns = 0;
+    stk[ns++] = root;
+    while (ns) {
+        dvs_expr_t e = stk[--ns];
+        const ExprBinary *o = (const ExprBinary *)_tc_node(t, e, EXPR_BINARY);
+        if (o && o->op == DVS_BIN_OR) {
+            if (ns + 2 > 8) return;
+            stk[ns++] = o->rhs; stk[ns++] = o->lhs;
+        } else {
+            if (nl == 4) return;
+            lit[nl++] = e;
+        }
+    }
+    uint32_t h, h1; int64_t k, k1;
+    if (nl == 2) {
+        for (int sw = 0; sw < 2; sw++) {
+            dvs_expr_t a = lit[sw], b = lit[!sw];
+            /* N: h != K || h1 == K */
+            if (_tc_cmp(t, a, 0, &h, &k) && _tc_cmp(t, b, 1, &h1, &k1) && k == k1 &&
+                h < t->nv && h1 < t->nv && h != h1 && t->sel[h].n == 0 &&
+                t->sel[h1].n == 0) {
+                if (!hp[h].has_n) { hp[h].has_n = 1; hp[h].nxt_n = h1; hp[h].kn = k; }
+                return;
+            }
+            /* P: h == K || prt[h] == part */
+            if (_tc_cmp(t, a, 1, &h, &k) && _tc_look_eq_val(t, b, 1, &lk, &v) &&
+                lk.h == h && h < t->nv) {
+                if (!hp[h].has_p) {
+                    hp[h].has_p = 1; hp[h].prtb = lk.base; hp[h].part = v; hp[h].kp = k;
+                }
+                return;
+            }
+            /* X: dst[h] != e || h1 == K */
+            if (_tc_look_eq_val(t, a, 0, &lk, &v) && _tc_cmp(t, b, 1, &h1, &k1) &&
+                lk.h < t->nv && h1 < t->nv && t->sel[h1].n == 0) {
+                h = lk.h;
+                if (!hp[h].has_x) {
+                    hp[h].has_x = 1; hp[h].dstb_x = lk.base; hp[h].n_x = lk.n;
+                    hp[h].e_x = v; hp[h].kx = k1; hp[h].nxt_x = h1;
+                }
+                return;
+            }
+        }
+        return;
+    }
+    if (nl != 3) return;
+    /* C: h == K || dst[h] == e || src[h1] == dst[h] */
+    static const uint8_t perm[6][3] = {{0,1,2},{0,2,1},{1,0,2},{1,2,0},{2,0,1},{2,1,0}};
+    for (int pi = 0; pi < 6; pi++) {
+        _TLook ld, l1, l2;
+        if (!_tc_cmp(t, lit[perm[pi][0]], 1, &h, &k) || h >= t->nv) continue;
+        if (!_tc_look_eq_val(t, lit[perm[pi][1]], 1, &ld, &v) || ld.h != h) continue;
+        const ExprBinary *eq = (const ExprBinary *)_tc_node(t, lit[perm[pi][2]], EXPR_BINARY);
+        if (!eq || eq->op != DVS_BIN_EQ) continue;
+        if (!_tc_look(t, eq->lhs, &l1) || !_tc_look(t, eq->rhs, &l2)) continue;
+        _TLook *ls = l1.h == h ? &l2 : &l1, *lt = l1.h == h ? &l1 : &l2;
+        if (lt->h != h || lt->base != ld.base || ls->h == h || ls->h >= t->nv) continue;
+        if (!hp[h].has_c) {
+            _THop *x = &hp[h];
+            x->has_c = ls->n == ld.n; x->K = k; x->e = v;
+            x->dstb = ld.base; x->srcb = ls->base; x->n = ld.n; x->nxt = ls->h;
+        }
+        return;
+    }
+}
+
+/* Post the automaton reach for hops hs[0..L-1]. 1 posted, 0 not. */
+static int _tc_post(_TChain *t, const uint32_t *hs, uint32_t L, int64_t s,
+                    const _THop *h0, int use_p) {
+    dvs_ctx_t *ctx = t->ctx;
+    uint32_t n = h0->n;
+    int64_t K = h0->K, e = h0->e;
+    if (n == 0 || n > (1u << 16) || K < 0 || K >= (int64_t)n) return 0;
+    for (uint32_t i = 0; i < L; i++) {
+        const Variable *x = &ctx->vars[hs[i]];
+        if (x->width == 0 || x->width > 63 || VAR_IS_TIER2(x->flags)) return 0;
+        if (var_lo64(ctx, x) < 0 || var_hi64(ctx, x) >= (int64_t)n) return 0;
+    }
+    int rc = 0;
+    int64_t *Ts = (int64_t *)calloc(3u * n + n + 3, sizeof(int64_t));
+    uint32_t *ef = (uint32_t *)calloc(2u * ((size_t)n * (n + 2) + 4), sizeof(uint32_t));
+    int64_t *el = (int64_t *)calloc((size_t)n * (n + 2) + 4, sizeof(int64_t));
+    if (!Ts || !ef || !el) goto out;
+    int64_t *Td = Ts + n, *Tp = Td + n, *st = Tp + n;
+    for (uint32_t a = 0; a < n; a++) {
+        if (!_pinned_value(ctx, h0->srcb + a, &Ts[a]) ||
+            !_pinned_value(ctx, h0->dstb + a, &Td[a])) goto out;
+        if (use_p && !_pinned_value(ctx, h0->prtb + a, &Tp[a])) goto out;
+        if (Ts[a] < 0 || Td[a] < 0 || Ts[a] > ((int64_t)1 << 40) || Td[a] > ((int64_t)1 << 40))
+            goto out;
+    }
+    if (s < 0 || e < 0 || s > ((int64_t)1 << 40) || e > ((int64_t)1 << 40)) goto out;
+    /* States: dst values, e, BOT, START. */
+    uint32_t N = 0;
+    int64_t mx = e > s ? e : s;
+    for (uint32_t a = 0; a < n; a++) {
+        if ((int64_t)a == K) continue;
+        st[N++] = Td[a];
+        if (Td[a] > mx) mx = Td[a];
+    }
+    for (uint32_t a = 0; a < n; a++) if (Ts[a] > mx) mx = Ts[a];
+    int64_t BOT = mx + 1, START = mx + 2;
+    st[N++] = e; st[N++] = BOT; st[N++] = START;
+    qsort(st, N, sizeof(int64_t), _cmp_i64);
+    uint32_t M = 0;
+    for (uint32_t i = 0; i < N; i++) if (M == 0 || st[M - 1] != st[i]) st[M++] = st[i];
+    N = M;
+    uint32_t *et = ef + ((size_t)n * (n + 2) + 4), E = 0;
+#define _TC_IX(val) ((uint32_t)((const int64_t *)bsearch(&(int64_t){(val)}, st, N, \
+                     sizeof(int64_t), _cmp_i64) - st))
+    for (uint32_t si = 0; si < N; si++) {
+        int64_t v = st[si];
+        if (v == BOT || v == e) {
+            ef[E] = si; el[E] = K; et[E] = _TC_IX(BOT); E++;
+            continue;
+        }
+        int64_t want = v == START ? s : v;
+        for (uint32_t a = 0; a < n; a++) {
+            if (Ts[a] != want) continue;
+            if (use_p && (int64_t)a != K && Tp[a] != h0->part) continue;
+            ef[E] = si; el[E] = a;
+            et[E] = (int64_t)a == K ? _TC_IX(BOT) : _TC_IX(Td[a]);
+            E++;
+        }
+    }
+#undef _TC_IX
+    int64_t last;
+    int end_bot = _pinned_value(ctx, hs[L - 1], &last) && last == K;
+    uint32_t w = 1;
+    while (w < 62 && ((int64_t)1 << w) <= START) w++;
+    if (!dvs_ctx_room(ctx, L + 1)) goto out;
+    uint32_t *lay = (uint32_t *)calloc(L + 1, sizeof(uint32_t));
+    if (!lay) goto out;
+    for (uint32_t i = 0; i <= L; i++) {
+        uint32_t z = ctx->n_vars;
+        int64_t lo = st[0], hi = st[N - 1];
+        if (i == 0) lo = hi = START;
+        else if (i == L && end_bot) lo = hi = BOT;
+        if (_init_aux_tiered(ctx, &ctx->vars[z], w, VAR_AUX, lo, hi) != 0) { free(lay); goto out; }
+        ctx->n_vars = z + 1;
+        if (ctx->watcher_heads) ctx->watcher_heads[z] = EXPR_NULL;
+        lay[i] = z;
+    }
+    rc = dvs_reach_post(ctx, L + 1, 1, lay, hs, N, st, E, ef, el, et, 1) == 0;
+    free(lay);
+out:
+    free(Ts); free(ef); free(el);
+    return rc;
+}
+
+/* Find every chain and post its reach. Returns the number posted. */
+/* cov (pin_n entries, may be NULL): marks the hop vars of posted chains */
+static int _table_chains(dvs_ctx_t *ctx, dvs_problem_t *sp, uint8_t *cov) {
+    if (!_table_reach_on() || !ctx->pin_has || getenv("DVS_TC_OFF")) return 0;
+    _TChain t = { ctx, sp, ctx->pin_n, NULL };
+    uint32_t nv = t.nv;
+    if (nv == 0) return 0;
+    t.sel = (_TLook *)calloc(nv, sizeof(_TLook));
+    _THop *hp = (_THop *)calloc(nv, sizeof(_THop));
+    uint8_t *has_s = (uint8_t *)calloc(nv, 1);
+    int64_t *sv = (int64_t *)calloc(nv, sizeof(int64_t));
+    uint32_t *s_srcb = (uint32_t *)calloc(nv, sizeof(uint32_t));
+    uint32_t *s_n = (uint32_t *)calloc(nv, sizeof(uint32_t));
+    uint32_t *hs = (uint32_t *)calloc(nv, sizeof(uint32_t));
+    int posted = 0;
+    if (!t.sel || !hp || !has_s || !sv || !s_srcb || !s_n || !hs) goto out;
+    for (dvs_expr_t c = sp->constraints_head; c != EXPR_NULL; ) {
+        const ConstraintSpec *cs = (const ConstraintSpec *)dvs_pool_ptr(&sp->pool, c);
+        c = cs->next;
+        const ExprArraySelect *as = (const ExprArraySelect *)_tc_node(&t, cs->root, EXPR_ARRAY_SELECT);
+        uint32_t r, h;
+        if (as && as->n_elems && _is_var(sp, as->result, &r) && _is_var(sp, as->index, &h)) {
+            r = _resolve(ctx, r);
+            if (r < nv && t.sel[r].n == 0) {
+                t.sel[r].base = as->base_var_id; t.sel[r].n = as->n_elems;
+                t.sel[r].h = _resolve(ctx, h);
+            }
+        }
+    }
+    for (dvs_expr_t c = sp->constraints_head; c != EXPR_NULL; ) {
+        const ConstraintSpec *cs = (const ConstraintSpec *)dvs_pool_ptr(&sp->pool, c);
+        c = cs->next;
+        _tc_match(&t, cs->root, hp, has_s, sv, s_srcb, s_n);
+    }
+    /* A hop links on when C, N and X agree on next hop, K, e and dst. */
+    for (uint32_t h = 0; h < nv; h++) {
+        _THop *x = &hp[h];
+        int ok = x->has_c && x->has_n && x->has_x && x->kn == x->K && x->kx == x->K &&
+                 x->dstb_x == x->dstb && x->n_x == x->n && x->e_x == x->e &&
+                 x->nxt_n == x->nxt && x->nxt_x == x->nxt && x->nxt < nv;
+        x->has_c = (uint8_t)ok;
+        if (ok) hp[x->nxt].is_next = 1;
+    }
+    for (uint32_t h0 = 0; h0 < nv; h0++) {
+        if (!has_s[h0] || !hp[h0].has_c || hp[h0].is_next) continue;
+        const _THop *x0 = &hp[h0];
+        if (s_srcb[h0] != x0->srcb || s_n[h0] != x0->n) continue;
+        uint32_t L = 0, h = h0;
+        int ok = 1, use_p = 1;
+        for (;;) {
+            if (L >= nv) { ok = 0; break; }        /* a cycle */
+            hs[L++] = h;
+            const _THop *x = &hp[h];
+            if (!x->has_p || x->prtb != x0->prtb || x->part != x0->part || x->kp != x0->K)
+                use_p = 0;
+            if (!x->has_c) break;                  /* the last hop */
+            if (x->srcb != x0->srcb || x->dstb != x0->dstb || x->n != x0->n ||
+                x->K != x0->K || x->e != x0->e) { ok = 0; break; }
+            h = x->nxt;
+        }
+        if (!ok || L < 2) continue;
+        if (_tc_post(&t, hs, L, sv[h0], x0, use_p)) {
+            posted++;
+            if (cov) for (uint32_t i = 0; i < L; i++) cov[hs[i]] = 1;
+        }
+    }
+out:
+    free(t.sel); free(hp); free(has_s); free(sv); free(s_srcb); free(s_n); free(hs);
+    return posted;
+}
+
 static uint32_t _value_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp,
                                 dvs_expr_t ref, uint32_t width) {
     if (ref == EXPR_NULL || dvs_stack_low(&ctx->stack_guard)) return EXPR_NULL;
@@ -3902,6 +4439,9 @@ static uint32_t _value_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp,
         return EXPR_NULL;
     }
     if (k == EXPR_ITE) {
+        /* A lookup into a constant table over one var: one reach. */
+        uint32_t tr = _ite_table(ctx, sp, ref, width);
+        if (tr != EXPR_NULL) return tr;
         ExprITE *ite = (ExprITE *)dvs_pool_ptr(&sp->pool, ref);
 
         /* Resolve condition to a boolean var ID. */
@@ -5707,6 +6247,8 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
          * as an out-of-range index is below (and in BV-SAT and the
          * SMT-LIB2 emitter). */
         if (n == 0) return -1;
+        /* Every element pinned: a constant table, one reach, any size. */
+        if (_select_table(ctx, r_id, idx_id, base, n)) return 1;
         /* Flat guard-reified select is O(n) propagators. Benchmarking showed it
          * wins over the vsc-layer ITE chain only up to ~64 elements and degrades
          * past ~96 (2n guard propagators fire poorly at scale), so the vsc layer
@@ -7285,6 +7827,7 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
     ctx->n_p2 = 0;
     ctx->p2_on = 1;
     _pow2_facts(ctx, sp);
+    _pin_facts(ctx, sp);
 
     /* ---- Walk ConstraintSpec list → create propagators ---- *
      * Item E2: with split vars, a constraint comparing two split vars whose
@@ -7334,6 +7877,12 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
         }
     }
     free(defer);
+    {
+        int nch = _table_chains(ctx, sp, NULL);
+        if (nch && getenv("DV_LOG"))
+            fprintf(stderr, "[dvs] table-chain reach: %d posted\n", nch);
+    }
+    dvs_pin_facts_free(ctx);
     if (ctx->n_wide_split && _split_bound_fixpoint(ctx, sp) < 0) return -2;
 
     if (_pow2_rewrite_on() && !getenv("DV_NO_SLICE_MOD"))

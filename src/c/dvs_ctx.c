@@ -230,6 +230,7 @@ static dvs_ctx_t *_ctx_init(dvs_ctx_t *ctx, void *pool_buf, size_t pool_size,
     ctx->p2_link         = NULL;
     ctx->n_p2 = ctx->p2_cap = 0;
     ctx->p2_on           = 0;
+    ctx->pin_val = NULL; ctx->pin_has = NULL; ctx->pin_n = 0;
     ctx->mul_count_max   = 0;
     ctx->mul_count_probed = 0;
     ctx->var_n_values    = NULL;
@@ -568,6 +569,7 @@ void dvs_solver_destroy(dvs_ctx_t *ctx) {
     ctx->kb = NULL; ctx->kb_cap = 0;
     dvs_ctx_free(ctx, ctx->p2_link, (size_t)ctx->p2_cap * 2 * sizeof(uint32_t));
     ctx->p2_link = NULL; ctx->n_p2 = ctx->p2_cap = 0; ctx->p2_on = 0;
+    dvs_pin_facts_free(ctx);
     if (ctx->phase_save)
         DVS_RELEASE(ctx->alloc, ctx->phase_save,
                     ctx->phase_save_cap * sizeof(int64_t));

@@ -410,6 +410,13 @@ typedef struct dvs_ctx_s {
     uint32_t          *p2_link;
     uint32_t           n_p2, p2_cap;
     uint8_t            p2_on;         /* recording links (initial compile) */
+    /* Pinned values [pin_n], during the initial compile's constraint walk
+     * only: pin_has[v] when a hard top-level `v == c` holds, c in
+     * pin_val[v] (_pin_facts). Lets a select or ITE chain over pinned vars
+     * compile as a constant-table lookup (_table_lookup). */
+    int64_t           *pin_val;
+    uint8_t           *pin_has;
+    uint32_t           pin_n;
     uint64_t           mul_count_max; /* largest leftover-product count
                                        * seen (_mul_count_accept); kept
                                        * across solves of the problem    */
@@ -744,6 +751,12 @@ static inline void *dvs_ctx_resize(dvs_ctx_t *ctx, void *p, size_t old_sz,
 }
 static inline void dvs_ctx_free(dvs_ctx_t *ctx, void *p, size_t sz) {
     if (p) DVS_RELEASE(ctx->alloc, p, sz ? sz : 1);
+}
+/* Drop the compile-time pin facts (_pin_facts in dvs_compile.c). */
+static inline void dvs_pin_facts_free(dvs_ctx_t *ctx) {
+    dvs_ctx_free(ctx, ctx->pin_val, (size_t)ctx->pin_n * sizeof(int64_t));
+    dvs_ctx_free(ctx, ctx->pin_has, (size_t)ctx->pin_n);
+    ctx->pin_val = NULL; ctx->pin_has = NULL; ctx->pin_n = 0;
 }
 
 /** Variable *i*'s bounds narrowed: move it up the MRV heap (dvs_search.c). */
