@@ -209,3 +209,7 @@ Update the Status section below as each step finishes.
   `results_sweep2.jsonl`: all OK and shortest except const cp/fair on
   p2/p4/x4 (GAVE_UP; lcg 2-32 s). ANALYSIS.md has a new "After the fixes"
   section (reach vs reachfull, --disj arc, --short tight, spread).
+- Batch 4 (2026-12-23): rebased onto 0.10.0 and committed on `main` as part of
+  0.11.0 (not pushed). `pin` and `pinite` solve on all 9 instances; 0.10.0
+  cannot compile 8 of them as `pin` and gives up on 4 as `pinite`. `const` on p2_g2/p4_g2/p4_g4 still gives
+  up. Results, and what was not rerun: bench/RELEASE_0.11.0.md.

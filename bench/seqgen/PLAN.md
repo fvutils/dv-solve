@@ -174,3 +174,8 @@ below after each step.
   slowdowns fixed (`_fc_est` 16 probes, deterministic `_FC_STEP_CAP`, post cap,
   one-var factor filter). Re-sweep: bench/seqgen/results_batch3*.jsonl,
   bench/mesh_route/results_batch3.jsonl; no regressions. RESULTS.md "Batch 3".
+- Batch 4 (2026-12-23): rebased onto 0.10.0 and committed on `main` as part of
+  0.11.0 (not pushed). Slowdowns of the general pass on small comparisons and
+  one-bit helper conditions fixed; the hdr and fsm:ite gains hold against
+  0.10.0 at 200:48:0.7 (1000:64 not rerun on the final code). Results, remaining slowdowns, and what was not rerun:
+  bench/RELEASE_0.11.0.md.
