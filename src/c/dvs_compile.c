@@ -4286,7 +4286,6 @@ out:
     return rc;
 }
 
-/* Find every chain and post its reach. Returns the number posted. */
 /* ---- Small table-like factors (bench/seqgen/PLAN.md, item 2c.1) ----
  * A "weak" hard top-level constraint (one with ||, !, ITE, IN_SET or a
  * lookup through a constant-table select, and more than comparisons in
@@ -5624,7 +5623,8 @@ out:
     return 0;
 }
 
-/* cov (pin_n entries, may be NULL): marks the hop vars of posted chains */
+/* Find every chain and post its reach. Returns the number posted.
+ * cov (pin_n entries, may be NULL): marks the hop vars of posted chains. */
 static int _table_chains(dvs_ctx_t *ctx, dvs_problem_t *sp, uint8_t *cov) {
     if (!_table_reach_on() || !ctx->pin_has || getenv("DVS_TC_OFF")) return 0;
     _TChain t = { ctx, sp, ctx->pin_n, NULL };

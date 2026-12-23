@@ -1,4 +1,4 @@
-"""Soft constraint + LCG soundness (bug B76).
+"""Soft constraint + LCG soundness (bug B137).
 
 A soft's assumption variable is pinned at the root and learnt clauses drop
 root literals, so what LCG learnt with the soft active outlived its
