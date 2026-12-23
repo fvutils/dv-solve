@@ -4,7 +4,7 @@
   "problemHash": "sha256:bfc826e798b39a2f1a9db092b43c16571f275b59ae41018d5a1539b21bd985ac",
   "tool": {
     "name": "dv-solve",
-    "version": "0.9.0"
+    "version": "0.10.0"
   },
   "budget": {
     "enumLimit": 4096,
