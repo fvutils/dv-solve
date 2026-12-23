@@ -20,6 +20,7 @@ Contract asserted here (soundness, not performance):
 from __future__ import annotations
 
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -108,4 +109,7 @@ def test_pathological_depth_defers_not_crashes() -> None:
     if rc == -9:
         pytest.skip("killed for lack of memory; this chain needs about 4.3 GB")
     assert rc not in (139, -11), f"CRASHED (rc={rc}) — guard failed to fire"
-    assert verdict == "unknown", f"expected unknown from the depth guard, got {verdict!r}"
+    # On macOS the chain fits the stack and is solved: a + 1000000 == a has no
+    # solution in 8 bits (1000000 % 256 == 64).
+    ok = ("unknown", "unsat") if sys.platform == "darwin" else ("unknown",)
+    assert verdict in ok, f"expected one of {ok}, got {verdict!r}"
