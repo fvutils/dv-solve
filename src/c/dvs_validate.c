@@ -352,6 +352,37 @@ static int _cmp(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_binop_t op,
     }
 }
 
+static int _vtype_var_signed(const dvs_ctx_t *ctx, uint32_t vid) {
+    return !_split_of(ctx, vid) && (ctx->vars[vid].flags & VAR_SIGNED);
+}
+
+/* A var's model value in its own type (exact), as get-value reads it. */
+static VI _var_own(const dvs_ctx_t *ctx, uint32_t vid, int *skip) {
+    if (vid >= ctx->n_vars) { *skip = 1; return 0; }
+    const DvsWideSplit *ws = _split_of(ctx, vid);
+    if (ws) {
+        /* Unsigned; read from the limbs, as get-value does. */
+        if (ws->width > V_MAXW || ws->n_limbs > 2) { *skip = 1; return 0; }
+        uint64_t lw[2] = { 0, 0 };
+        if (dvs_solver_get_value_wide(ctx, vid, lw, ws->n_limbs) != 0) {
+            *skip = 1; return 0;
+        }
+        VU u = 0;
+        for (uint32_t i = ws->n_limbs; i-- > 0; )
+            u = ((u << 32) << 32) | lw[i];
+        return _wrap(u, ws->width, 0);
+    }
+    const Variable *dv = &ctx->vars[vid];
+    if (dv->width > 64) { *skip = 1; return 0; }
+    uint8_t vs = (dv->flags & VAR_SIGNED) ? 1 : 0;
+    /* The model's value on either engine (dvs_engine.h). */
+    int64_t v = dvs_solver_get_value(ctx, vid);
+    /* An unsigned 64-bit var's bound is its bit pattern. */
+    VI own = vs ? (VI)v : (VI)(VU)(uint64_t)v;
+    own = _wrap((VU)own, dv->width, vs);
+    return own;
+}
+
 static VI _ev(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
               uint32_t W, uint8_t S, int *skip) {
     if (*skip) return 0;
@@ -383,28 +414,8 @@ static VI _ev(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
     }
     case EXPR_VAR: {
         ExprVar *ev = (ExprVar *)dvs_pool_ptr(&sp->pool, ref);
-        if (ev->var_id >= ctx->n_vars) { *skip = 1; return 0; }
-        const DvsWideSplit *ws = _split_of(ctx, ev->var_id);
-        if (ws) {
-            /* Unsigned; read from the limbs, as get-value does. */
-            if (ws->width > V_MAXW || ws->n_limbs > 2) { *skip = 1; return 0; }
-            uint64_t lw[2] = { 0, 0 };
-            if (dvs_solver_get_value_wide(ctx, ev->var_id, lw, ws->n_limbs) != 0) {
-                *skip = 1; return 0;
-            }
-            VU u = 0;
-            for (uint32_t i = ws->n_limbs; i-- > 0; )
-                u = ((u << 32) << 32) | lw[i];
-            return _wrap((VU)_wrap(u, ws->width, 0), W, S);
-        }
-        const Variable *dv = &ctx->vars[ev->var_id];
-        if (dv->width > 64) { *skip = 1; return 0; }
-        uint8_t vs = (dv->flags & VAR_SIGNED) ? 1 : 0;
-        /* The model's value on either engine (dvs_engine.h). */
-        int64_t v = dvs_solver_get_value(ctx, ev->var_id);
-        /* An unsigned 64-bit var's bound is its bit pattern. */
-        VI own = vs ? (VI)v : (VI)(VU)(uint64_t)v;
-        own = _wrap((VU)own, dv->width, vs);
+        VI own = _var_own(ctx, ev->var_id, skip);
+        if (*skip) return 0;
         return _wrap((VU)own, W, S);
     }
     case EXPR_BINARY: {
@@ -582,11 +593,32 @@ static VI _ev(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
         }
         return 0;
     }
+    case EXPR_ARRAY_SELECT: {
+        /* r == base[idx]. An out-of-range index, or a result and element of
+         * different signedness that differ, is not judged (skip). */
+        const ExprArraySelect *as =
+            (const ExprArraySelect *)dvs_pool_ptr(&sp->pool, ref);
+        VTy it = _vtype(ctx, sp, as->index, skip);
+        if (*skip || it.w > V_MAXW) { *skip = 1; return 0; }
+        VI idx = _ev(ctx, sp, as->index, it.w, it.s, skip);
+        if (*skip) return 0;
+        if (idx < 0 || idx >= (VI)as->n_elems) { *skip = 1; return 0; }
+        const ExprVar *rv = (const ExprVar *)dvs_pool_ptr(&sp->pool, as->result);
+        if (rv->kind != EXPR_VAR) { *skip = 1; return 0; }
+        uint32_t eid = as->base_var_id + (uint32_t)idx;
+        VI r = _var_own(ctx, rv->var_id, skip);
+        VI e = _var_own(ctx, eid, skip);
+        if (*skip) return 0;
+        if (r == e) return 1;
+        if (_vtype_var_signed(ctx, rv->var_id) != _vtype_var_signed(ctx, eid)) {
+            *skip = 1; return 0;
+        }
+        return 0;
+    }
     /* Constructs we don't evaluate: skip rather than misreport. */
     case EXPR_SUM:
     case EXPR_COUNTONES:
     case EXPR_CLOG2:
-    case EXPR_ARRAY_SELECT:
     default:
         *skip = 1;
         return 0;

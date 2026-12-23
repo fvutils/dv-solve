@@ -5704,9 +5704,17 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
             /* guard ↔ (idx == i) */
             prop_add_reification_eq_32(ctx, gid, idx_id, cv_id, 0);
 
-            /* guard → (result == base[i]): guard-gated EQ propagator */
+            /* guard → (result == base[i]): guard-gated EQ propagator.
+             * Width-aware like every other EQ site: unlike the reification
+             * adder, prop_add_bounds_eq_32 does not promote itself, and on a
+             * tier-1 var (any unsigned 32-bit or 33..64-bit field) it reads
+             * the unused tier-0 lo/hi slots, so r was never tied to base[i]
+             * (wrong models). */
             uint32_t props_before = ctx->n_props;
-            prop_add_bounds_eq_32(ctx, r_id, elem_id, 0);
+            if (_var_needs_wide(ctx, r_id) || _var_needs_wide(ctx, elem_id))
+                prop_add_bounds_eq_64(ctx, r_id, elem_id, 0);
+            else
+                prop_add_bounds_eq_32(ctx, r_id, elem_id, 0);
             _rel_note_eq(ctx, gid, 0, r_id, elem_id);
             /* Gate the EQ propagator with the guard */
             for (uint32_t pi = props_before; pi < ctx->n_props; pi++) {
