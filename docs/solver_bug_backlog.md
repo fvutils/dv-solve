@@ -1405,6 +1405,71 @@ only — `--mode=verilator` does not affect it.
 
 ## ✅ FIXED THIS EFFORT (listed for context / regression pointers)
 
+### B137 — soft constraint + `use_lcg`: wrong UNSAT, or a model breaking a hard constraint (FIXED 2026-12-15)
+
+A soft's assumption variable is pinned at the root, and a learnt clause drops
+its root literals, so clauses LCG learnt with the soft active did not cite it
+and outlived its relaxation in `_solver_solve_relax` (and the re-add loop
+`_refine_readd_softs`). With LCG the relaxed retry was then UNSAT; with LCG +
+`fair_pick` it returned a model that broke a hard clause. Found reducing the
+mesh_route benchmark (`bench/mesh_route/repro_soft_lcg.py`, 8 vars, one soft
+that must be relaxed). Fix: the one released in 0.10.0, `_forget_learnt()` in
+`dvs_search.c`, which drops the learnt clauses whenever the active soft set
+changes and before the final re-solve. Regression: `tests/unit/test_soft_lcg.py`.
+Side note, not fixed: the same problem with soft + `fair_pick` and LCG off takes
+~7.5 s a solve (others take ms).
+
+### B138 — `dvs_solver_add_reach` with soft constraints: rc=-2, or a wrong UNSAT after a checkpoint (FIXED 2026-12-15)
+
+`dvs_solver_add_reach` propagated at once, with every soft assumed active. A
+conflict that only meant "relax a soft" came back as a refutation (rc=-2): the
+mesh_route shortest-path softs made `--enc reach` unusable. Treating that
+conflict like a pin's (`pin_conflict`) fixed the plain solve, but the
+narrowing (or the conflict) sat at the root below a later `checkpoint()`, and
+`_reset_in_scope` cannot undo it, so every solve in the scope was UNSAT. Fix:
+like `_solver_add_constraint_body` after compile, the add does not propagate
+when the context has softs; the propagator is queued and the solve runs it,
+and relaxation re-runs it. Regression: `tests/unit/test_reach.py`
+(`test_softs_relax_instead_of_refuting_the_add`,
+`test_softs_do_not_hide_a_hard_refutation`).
+Not fixed, same shape (guess, unchecked): `dvs_solver_pin_var` with softs
+propagates at the root, so a checkpoint taken after it may freeze
+soft-dependent narrowing in the same way.
+
+### B139 — array select over wide (tier-1) vars: result never tied to the element (wrong models) (FIXED 2026-12-15)
+
+The EXPR_ARRAY_SELECT lowering in `dvs_compile.c` posts, per element, a
+guard-gated `r == a[i]` with `prop_add_bounds_eq_32` even when `r` or the
+element is a tier-1 var (unsigned 32-bit, or 33..64-bit). Those keep their
+bounds in WideBounds64, so the 32-bit propagator read the unused tier-0 slots,
+tightened nothing, and `r` was free of `a[idx]`. Hits any select of up to 64
+elements over such vars, pinned or not, with default settings; with
+`DVS_TABLE_REACH=0` a 10-element pinned table enumerated 819 models, most
+invalid. `validate_model` did not flag it because its evaluator skips selects.
+Fix: use `prop_add_bounds_eq_64` when `_var_needs_wide` holds for either side,
+as every other EQ site does. Repro: `bench/seqgen/repro_select_wide.py` (run
+with `DVS_TABLE_REACH=0` and `=1`). Regression: `tests/unit/test_table_reach.py`
+(the pin-form xfail removed). Follow-up: have `validate_model` evaluate
+EXPR_ARRAY_SELECT so this class of bug is caught.
+
+### B140 — general factor-chain pass: two slowdowns, load-dependent posting, unbounded recursion (FIXED 2026-12-16)
+
+The `_factor_chains` pass in `dvs_compile.c` (batch 2) made two seqgen cases
+slower: `fsm impl 200:48:0.7` 0.017 -> 0.7-2.2 s (a 46-step labelled reach
+slowed search) and `hdr case 1000:64:0.7` seed 1 0.8 -> 2.5 s. Causes:
+`_fc_est` probed only 4 values of the outer var, which on hdr all hit dead
+states, so it picked a tabulation order ~120x costlier than the best; and
+`_fc_tab` capped work with `clock()`, so what got posted depended on host
+load. Fixes: cap posted chains and filter one-var factors; probe 16 outer
+values; replace the clock caps with a deterministic evaluator-step cap
+(`_FC_STEP_CAP`, 8e7 steps). Now (same host, pass on vs `DVS_FC_OFF=1`):
+fsm impl 0.012/0.005/0.005 vs 0.006/0.006/0.004 s; hdr case s1 0.057 vs
+0.30 s; no seqgen or mesh_route row slower. The pass also added recursions
+(`_fc_walk`, `_fc_est`, `_tc_cmp`, `_tc_look_eq_val`, `_t3` in
+`dvs_validate.c`) that `tests/unit/test_stack_recursion.py` flagged: two
+turned into loops, the rest bounded and listed. Results:
+`bench/seqgen/RESULTS.md` "Batch 3".
+
 ### 2026-10-10 — translator stack work (B112–B114, uncommitted)
 
 Found while reducing the SMT-LIB2 translator's stack per level and moving its
