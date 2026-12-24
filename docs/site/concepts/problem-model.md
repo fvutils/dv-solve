@@ -127,6 +127,9 @@ one edge: layer `k` holds its `from_state`, `labels[k]` its label, and layer
 `k+1` its `to_state`. The solver then sees the whole walk at once, instead of
 searching step by step.
 
+The variables may be up to 64 bits wide. A soft `expr_reach` takes variables of
+up to 63 bits; `SolveCtx` refuses a wider one with `CompileIncompleteError`.
+
 ## Constraints
 
 - `add_constraint(e)` requires `e` to hold.

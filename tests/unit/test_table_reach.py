@@ -127,15 +127,18 @@ OWNER = [0, 0, 0, 0, 0, 0, 0, 0, 1]      # arc 8 belongs to another partition
 CH_L, CH_S, CH_E, CH_PART = 4, 0, 3, 0
 
 
-def _chain_problem(form, start=CH_S, end=CH_E):
+def _chain_problem(form, start=CH_S, end=CH_E, w=32, base=0):
+    """`base` is added to every node id and owner (not to the hops)."""
     A, L, NONE = len(ARCS), CH_L, len(ARCS)
     b = SolveProblemBuilder()
-    V, C = b.expr_var, b.expr_const
+    V = b.expr_var
+    C = lambda x: b.expr_const(x, width=w)
+    N = lambda x: C(base + x)
     nid = [0]
 
     def var(lo, hi):
         v = nid[0]; nid[0] += 1
-        b.add_var(v, 32, False, lo, hi)
+        b.add_var(v, w, False, lo, hi)
         return v
     eq = lambda x, y: b.expr_binary(BIN_EQ, x, y)
     ne = lambda x, y: b.expr_binary(BIN_NEQ, x, y)
@@ -143,27 +146,27 @@ def _chain_problem(form, start=CH_S, end=CH_E):
     land = lambda x, y: b.expr_binary(16, x, y)         # BIN_AND
     imp = lambda x, y: lor(b.expr_unary(1, x), y)
     H = [var(0, NONE) for _ in range(L)]
-    src0 = nid[0]; [var(0, 99) for _ in range(A + 1)]
-    dst0 = nid[0]; [var(0, 99) for _ in range(A + 1)]
-    prt0 = nid[0]; [var(0, 99) for _ in range(A + 1)]
+    src0 = nid[0]; [var(base, base + 99) for _ in range(A + 1)]
+    dst0 = nid[0]; [var(base, base + 99) for _ in range(A + 1)]
+    prt0 = nid[0]; [var(base, base + 99) for _ in range(A + 1)]
     for a, (s, d) in enumerate(ARCS):
-        b.add_constraint(eq(V(src0 + a), C(s)))
-        b.add_constraint(eq(V(dst0 + a), C(d)))
-        b.add_constraint(eq(V(prt0 + a), C(OWNER[a])))
-    for base in (src0, dst0, prt0):
-        b.add_constraint(eq(V(base + A), C(99)))
-    part, sv, ev = var(0, 99), var(0, 9), var(0, 9)
+        b.add_constraint(eq(V(src0 + a), N(s)))
+        b.add_constraint(eq(V(dst0 + a), N(d)))
+        b.add_constraint(eq(V(prt0 + a), N(OWNER[a])))
+    for tab in (src0, dst0, prt0):
+        b.add_constraint(eq(V(tab + A), N(99)))
+    part, sv, ev = var(base, base + 99), var(base, base + 9), var(base, base + 9)
     for x, c in ((part, CH_PART), (sv, start), (ev, end)):
-        b.add_constraint(eq(V(x), C(c)))
+        b.add_constraint(eq(V(x), N(c)))
 
-    def sel(base, h):
+    def sel(tab, h):
         if form == "pinite":
-            e = V(base + A)
+            e = V(tab + A)
             for a in range(A - 1, -1, -1):
-                e = b.expr_ite(eq(V(h), C(a)), V(base + a), e)
+                e = b.expr_ite(eq(V(h), C(a)), V(tab + a), e)
             return e
-        r = var(0, 99)
-        b.add_constraint(b.expr_array_select(base, A + 1, V(r), V(h)))
+        r = var(base, base + 99)
+        b.add_constraint(b.expr_array_select(tab, A + 1, V(r), V(h)))
         return V(r)
     src = [sel(src0, h) for h in H]
     dst = [sel(dst0, h) for h in H]
@@ -230,3 +233,27 @@ def test_chain_reach_keeps_models(form, start, end):
     if start != end:
         assert want                       # a non-trivial case
 
+
+@pytest.mark.parametrize("form", ["pin", "pinite"])
+@pytest.mark.parametrize("w,base,posts", [
+    (33, 0, True), (48, (1 << 32) - 2, True), (63, 0, True),
+    (63, (1 << 62) - 2, False), (64, 0, False), (64, (1 << 62) - 2, False)])
+def test_wide_chain_reach_keeps_models(form, w, base, posts, monkeypatch, capfd):
+    # Node ids of 33 to 64 bits, some on both sides of a word boundary. The
+    # pass need not take the widest ones; the models are the same either way.
+    monkeypatch.setenv("DV_LOG", "1")
+    want = _chain_brute()
+    for off in (False, True):
+        if off:
+            monkeypatch.setenv("DVS_TC_OFF", "1")
+        else:
+            monkeypatch.delenv("DVS_TC_OFF", raising=False)
+        capfd.readouterr()
+        buf, H = _chain_problem(form, w=w, base=base)
+        got = sorted(tuple(x) for x in SolveCtx(buf).enumerate(H))
+        posted = "table-chain reach: 1 posted" in capfd.readouterr().err
+        if off:
+            assert not posted
+        elif posts:
+            assert posted
+        assert got == want

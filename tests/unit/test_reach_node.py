@@ -9,7 +9,7 @@ import pytest
 
 from dv_solve.builder import SolveProblemBuilder
 from dv_solve.lib import _load_lib
-from dv_solve.ctx import SOLVE_TIMEOUT, SOLVE_UNSAT, SolveCtx
+from dv_solve.ctx import CompileIncompleteError, SOLVE_TIMEOUT, SOLVE_UNSAT, SolveCtx
 from dv_solve.problem import BIN_ADD, BIN_EQ, EXPR_NULL
 
 _lib = _load_lib()
@@ -307,4 +307,91 @@ def test_reach_smt2_export_is_the_expansion():
         text = problem_smt2(buf)
         assert "(_ bv" in text and "false) true)" in text
         r = subprocess.run([exe], input=text, capture_output=True, text=True, timeout=60)
+        assert r.stdout.split()[0] == want, (r.stdout, r.stderr)
+
+
+# ---- layers of 63 bits and more ----
+
+def _wide_reach(w, signed=False, soft=False, start=None):
+    """One step 5 -> `big` (label 1) over w-bit layers; optionally x0 == start."""
+    big = (1 << 61) + 5
+    lo, hi = 0, (1 << min(w, 63)) - 1
+    if signed and w <= 64:
+        lo, hi = -(1 << (w - 1)), (1 << (w - 1)) - 1
+    b = SolveProblemBuilder()
+    for i in range(2):
+        b.add_var(i, w, signed, lo, hi)
+    b.add_var(2, 2, False, 0, 3)
+    r = b.expr_reach([[b.expr_var(0)], [b.expr_var(1)]], [b.expr_var(2)],
+                     [(5,), (big,)], [(0, 1, 1)])
+    (b.add_soft_constraint if soft else b.add_constraint)(r)
+    if start is not None:
+        b.add_constraint(b.expr_binary(BIN_EQ, b.expr_var(0), b.expr_const(start)))
+    return b, b.finalize()[0], [5, big, 1]
+
+
+@pytest.mark.parametrize("engine", ["auto", "cdcl", "bitblast"])
+@pytest.mark.parametrize("signed", [False, True])
+def test_soft_reach_at_63_bits_holds(engine, signed):
+    b, buf, want = _wide_reach(63, signed, soft=True)
+    ctx = SolveCtx(buf, engine=engine)
+    for lcg in (False, True):
+        assert ctx.solve(seed=3, use_lcg=lcg) == 0
+        assert [ctx.get_value(i) for i in range(3)] == want
+    b, buf, want = _wide_reach(63, signed, soft=True, start=7)
+    ctx = SolveCtx(buf, engine=engine)
+    assert ctx.solve(seed=3) == 0
+    assert ctx.get_value(0) == 7
+
+
+@pytest.mark.parametrize("engine", ["auto", "cdcl", "bitblast"])
+@pytest.mark.parametrize("signed", [False, True])
+def test_soft_reach_at_64_bits_is_not_lost_silently(engine, signed):
+    # The reach propagator stops at 63 bits. The soft either holds or the
+    # problem is refused; it was once accepted and never enforced.
+    b, buf, want = _wide_reach(64, signed, soft=True)
+    try:
+        ctx = SolveCtx(buf, engine=engine)
+    except CompileIncompleteError:
+        return
+    assert ctx.solve(seed=3) == 0
+    assert [ctx.get_value(i) for i in range(3)] == want
+
+
+def _reach_text(w, signed, state):
+    from dv_solve.oracle import problem_smt2
+    b = SolveProblemBuilder()
+    for i in range(2):
+        b.add_var(i, w, signed, 0, (1 << 63) - 1)
+    b.add_var(2, 2, False, 0, 3)
+    b.add_constraint(b.expr_reach([[b.expr_var(0)], [b.expr_var(1)]], [b.expr_var(2)],
+                                  [(state,)], [(0, 1, 0)]))
+    buf, _ = b.finalize()
+    return problem_smt2(buf)
+
+
+def test_reach_smt2_text_compares_wide_layers_at_full_width():
+    # At 64 bits, v0 = 2^64 + 5 would pass for the state 5.
+    text = _reach_text(65, False, 5)
+    assert "(= v0 ((_ zero_extend 1) (_ bv5 64)))" in text
+    assert "extract 63 0" not in text
+    # A negative state of a signed layer is extended by its sign.
+    text = _reach_text(100, True, -2)
+    assert "(= v0 ((_ sign_extend 36) (_ bv%d 64)))" % (2**64 - 2) in text
+    # Up to 64 bits the layer is the side that is extended.
+    assert "(= v0 (_ bv5 64))" in _reach_text(64, False, 5)
+    assert "(= ((_ zero_extend 16) v0) (_ bv5 64))" in _reach_text(48, False, 5)
+
+
+def test_reach_smt2_text_of_65_bits_has_the_right_answer():
+    import subprocess
+    from dv_solve._resolve import find_smt2_exe
+    exe = find_smt2_exe()
+    if exe is None:
+        pytest.skip("no dv-solve-smt2")
+    text = _reach_text(65, False, 5)
+    assert text.count("(check-sat)") == 1
+    for value, want in ((5, "sat"), (2**64 + 5, "unsat")):
+        t = text.replace("(check-sat)", "(assert (= v0 (_ bv%d 65)))\n(check-sat)" % value)
+        r = subprocess.run([exe], input=t, capture_output=True, text=True, timeout=60)
         assert r.stdout.split()[0] == want, (r.stdout, r.stderr)
