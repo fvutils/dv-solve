@@ -4001,6 +4001,40 @@ static uint32_t _ite_table(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
     return r;
 }
 
+/* `e` is a var or a constant, maybe extended or sliced. */
+static int _is_plain_leaf(dvs_problem_t *sp, dvs_expr_t e) {
+    while (e != EXPR_NULL) {
+        const void *p = dvs_pool_ptr(&sp->pool, e);
+        switch (*(const ExprKind *)p) {
+        case EXPR_VAR: case EXPR_CONST: return 1;
+        case EXPR_EXTEND: case EXPR_SV_CAST: e = ((const ExprExtend *)p)->operand; break;
+        case EXPR_EXTRACT: e = ((const ExprExtract *)p)->operand; break;
+        default: return 0;
+        }
+    }
+    return 0;
+}
+
+/* Cheap exits for the two chain passes, before they allocate anything (a
+ * whole compile and solve of a tiny problem takes ~5 us). Both only say no
+ * when the pass could not post.
+ * or_only: at least `k` hard top-level constraints are an OR. Else: at least
+ * `k` are something other than a plain comparison of two leaves, or there is
+ * an array select (which makes a comparison of its result a factor too). */
+static int _has_clauses(dvs_problem_t *sp, uint32_t k, int or_only) {
+    for (dvs_expr_t c = sp->constraints_head; k && c != EXPR_NULL; ) {
+        const ConstraintSpec *cs = (const ConstraintSpec *)dvs_pool_ptr(&sp->pool, c);
+        c = cs->next;
+        const ExprBinary *b = (const ExprBinary *)dvs_pool_ptr(&sp->pool, cs->root);
+        int is_or = b->kind == EXPR_BINARY && b->op == DVS_BIN_OR;
+        if (or_only) { k -= (uint32_t)is_or; continue; }
+        if (b->kind == EXPR_ARRAY_SELECT) return 1;
+        if (is_or || b->kind != EXPR_BINARY || !_is_plain_leaf(sp, b->lhs) ||
+            !_is_plain_leaf(sp, b->rhs)) k--;
+    }
+    return k == 0;
+}
+
 /* Pin facts for the walk: pin_has[v] for each hard top-level `v == c`. */
 static void _pin_facts(dvs_ctx_t *ctx, dvs_problem_t *sp) {
     dvs_pin_facts_free(ctx);
@@ -5338,9 +5372,12 @@ out:
 
 /* cov: vars `_table_chains` already chained (their factors are skipped) */
 static int _factor_chains(dvs_ctx_t *ctx, dvs_problem_t *sp, const uint8_t *cov) {
-    if (!_table_reach_on() || !ctx->pin_has || getenv("DVS_FC_OFF")) return 0;
+    if (!_table_reach_on() || !ctx->pin_has) return 0;
     uint32_t nv = ctx->pin_n < ctx->n_vars ? ctx->pin_n : ctx->n_vars;
-    if (nv == 0) return 0;
+    /* A run is two factors over 2-3 vars that share one but have different
+     * scopes, so it needs 3 vars and 2 weak constraints; a plain comparison
+     * is weak only over a select's result (_fc_walk). */
+    if (nv < 3 || !_has_clauses(sp, 2, 0) || getenv("DVS_FC_OFF")) return 0;
     uint64_t t0 = ctx->ev_steps;
     _FWalk w; memset(&w, 0, sizeof w);
     w.ctx = ctx; w.sp = sp; w.nv = nv;
@@ -5350,6 +5387,7 @@ static int _factor_chains(dvs_ctx_t *ctx, dvs_problem_t *sp, const uint8_t *cov)
     w.map = (uint32_t *)calloc(nv, sizeof(uint32_t));
     _FCon *con = NULL; uint32_t ncon = 0, ccap = 0;
     _FRel *rel = NULL; uint32_t nrel = 0, rcap = 0;
+    uint32_t nwide = 0;                  /* weak constraints over 2-3 vars */
     uint32_t nfac = 0, ndecl = 0, nhit = 0, npost = 0, nstep = 0, npdec = 0;
     _FFac *fa = NULL; uint32_t nfa = 0;
     uint8_t *cand = NULL;
@@ -5393,9 +5431,10 @@ static int _factor_chains(dvs_ctx_t *ctx, dvs_problem_t *sp, const uint8_t *cov)
                 uint32_t x = f->sc[j]; f->sc[j] = f->sc[j - 1]; f->sc[j - 1] = x;
             }
         /* a one-var factor is only ever read beside a chain's steps */
-        if (f->ns > 1 && _fc_plain(&w, cs->root)) ncon--;
+        if (f->ns > 1 && _fc_plain(&w, cs->root)) { ncon--; continue; }
+        nwide += f->ns > 1;
     }
-    if (ncon == 0) goto out;
+    if (nwide < 2) goto out;             /* a run is two such factors at least */
     qsort(con, ncon, sizeof(_FCon), _fc_con_cmp);
     /* group ids: the first index of the group; a pair inside a triple joins it */
     {
@@ -5626,10 +5665,12 @@ out:
 /* Find every chain and post its reach. Returns the number posted.
  * cov (pin_n entries, may be NULL): marks the hop vars of posted chains. */
 static int _table_chains(dvs_ctx_t *ctx, dvs_problem_t *sp, uint8_t *cov) {
-    if (!_table_reach_on() || !ctx->pin_has || getenv("DVS_TC_OFF")) return 0;
+    if (!_table_reach_on() || !ctx->pin_has) return 0;
     _TChain t = { ctx, sp, ctx->pin_n, NULL };
     uint32_t nv = t.nv;
-    if (nv == 0) return 0;
+    /* A chain has two hop vars and one each of N, X and C, all ORs, and a
+     * constraint matches at most one of them (_tc_match). */
+    if (nv < 2 || !_has_clauses(sp, 3, 1) || getenv("DVS_TC_OFF")) return 0;
     t.sel = (_TLook *)calloc(nv, sizeof(_TLook));
     _THop *hp = (_THop *)calloc(nv, sizeof(_THop));
     uint8_t *has_s = (uint8_t *)calloc(nv, 1);
