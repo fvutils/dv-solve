@@ -1,7 +1,8 @@
 # dv-solve 0.11.0: release notes for the maintainer
 
-Written 2026-12-23. Everything is in local commits on `main`, on top of
-a326dba (0.10.0). Nothing has been pushed, tagged or published.
+Written 2026-12-23, updated 2026-12-25. Everything is in local commits on
+`main`, on top of a326dba (0.10.0), which is still the tip of upstream `main`.
+Nothing has been pushed, tagged or published.
 
 "0.10.0" below is a clean build of a326dba, and "0.11.0" is this branch. Both
 are Release builds, timed on the same host with one process running at a time.
@@ -14,18 +15,24 @@ are Release builds, timed on the same host with one process running at a time.
   compile time (see "Compile time").
 - Ordinary problems run at the same speed as in 0.10.0, except for the small
   slowdowns under "Remaining slowdowns".
-- The suites that can run here pass, apart from one test that also stalls on
-  0.10.0 (see "Not run or not measured"). New C code has only been compiled by the
+- On problems with variables over 32 bits, solving is about 9% faster on
+  average and compiling about 8% slower (see "Wide variables").
+- Every suite that can run here passes. New C code has only been compiled by the
   Linux host compiler: check CI on the other platforms before tagging.
 
 ## What is in it
 
 - New constraint `expr_reach` (`dvs_builder_expr_reach` in C): layers of
   variables are a walk over a labelled graph. Hard or soft, on both engines.
+  Variables may be up to 64 bits wide, or 63 bits in a soft one: a wider one is
+  refused with an error.
+
 - Array selects and if/else chains over constant tables, chains of them, and
   chains of alike constraints over a few small variables are recognised and
   solved as such walks. No change to the problem is needed.
 - Fixed: an array select over 32- to 64-bit elements could give wrong models.
+  0.10.0 gave wrong values on 116 of 720 generated wide problems; 0.11.0 on none.
+
 - Fixed: `dvs_solver_add_reach` beside soft constraints could refuse a solvable
   problem or give a wrong UNSAT.
 - `validate_model` now checks array selects.
@@ -37,36 +44,78 @@ are Release builds, timed on the same host with one process running at a time.
   0.10.0 writer is refused, so rebuild whatever links the writer library.
 - Values for a given seed can differ from 0.10.0's.
 
-## Push and tag
+## Landing: test on a side branch, then push `main`
 
-The commits are the 8 from e3adb4b to bd55329 ("Release 0.11.0"), plus the one
-that adds this file. Tag the **final HEAD** of `main`, not bd55329. The version
-in `src/dv_solve/__version__.py` is 0.11.0 in both.
+Recommended route: push the work to a side branch, open a GitHub pull request
+from it so that every platform runs, then fast-forward `main`. Pushing `main`
+directly would give the same result, but macOS, Windows and the wheels would
+first be tried on `main` or on the tag.
+
+`origin` is the Forgejo repo. It is mirrored to GitHub within about 5 minutes,
+and today both have the same branches and the same `main`.
 
 ```sh
 cd /packets/fvutils/dv-solve-mesh
 git status --short                  # only mesh_route_bench_2026-12-15{,.tar.gz}
 git fetch origin
 git log --oneline main..origin/main # must print nothing
+
+# 1. Side branch: Forgejo runs the full Linux suite
+git push origin main:refs/heads/release-0.11.0
+
+# 2. When the branch shows up on GitHub: every platform, and the wheels
+gh pr create -R fvutils/dv-solve --base main --head release-0.11.0 \
+    --title "Release 0.11.0" --body "See bench/RELEASE_0.11.0.md"
+gh pr checks release-0.11.0 -R fvutils/dv-solve --watch
+
+# 3. Land it. Do not use the merge button on GitHub (see below)
+git fetch origin
+git log --oneline main..origin/main # must still print nothing
 git push origin main
-# wait for CI on main to pass on every platform, then:
+git push origin --delete release-0.11.0
+
+# 4. Release. This publishes to PyPI and cannot be undone
 git tag -a v0.11.0 -m "dv-solve 0.11.0" main
 git push origin v0.11.0
+git push https://github.com/fvutils/dv-solve v0.11.0
 ```
 
-- `origin` is a private Forgejo host, but the PyPI publish
-  job is a GitHub workflow (`.github/workflows/wheels.yml`). This clone has no
-  GitHub remote, and **how commits and tags get from `origin` to GitHub is not
-  known here**. If nothing mirrors them, push `main` and the tag to GitHub too.
-- When tag `v0.11.0` reaches GitHub, the workflow builds every wheel and then
-  publishes to PyPI. It first checks that the tag matches the version, and that
-  `https://dvkit.org/.well-known/release-authority.json` names GitHub as the
-  release path for this repo. PyPI never lets a version be reused.
-- On GitHub, `test.yml` runs on a push to `main` and covers Linux, macOS and
-  Windows. `wheels.yml` can be started by hand (`workflow_dispatch`) on `main`;
-  that builds the wheels without publishing.
-- Local tags stop at v0.9.0. Whether v0.10.0 was tagged on a remote was not
-  checked.
+- **Merge button:** it can make a commit on GitHub's `main` that `origin` does not
+  have. Pushing `main` to `origin` keeps the two alike, and GitHub should then
+  mark the pull request as merged.
+- **Tag:** use the final HEAD of `main`, not bd55329 ("Release 0.11.0"), because
+  fixes came after it. The version is 0.11.0 in both. A comment in
+  `.forgejo/workflows/perf.yml` says that releases are tagged on GitHub; v0.10.0
+  is now on both. The last command does nothing if the mirror was faster.
+- **Publishing:** tag `v0.11.0` on GitHub builds every wheel and publishes to
+  PyPI, if the tag matches the version and the release authority file on
+  dvkit.org names GitHub (it does today). PyPI never lets a version be reused.
+
+### What CI can prove
+
+| Check | Runs on | Proves |
+|---|---|---|
+| Forgejo Test | any pushed branch | Linux x86_64: all suites and the step-checker build |
+| Forgejo CI | any pushed branch | no internal host names; no new publisher |
+| GitHub Test | pull request, `main` | the same suites on Linux x86_64, Linux arm64, macOS arm64; Windows build and C test |
+| GitHub Build wheels | pull request, tag | every wheel builds; published only from a tag |
+
+Two checks can be red for reasons that 0.10.0 already has:
+
+- **GitHub Test, windows-x86_64, "Python unit tests"** fails on 0.10.0 too. One
+  test, `test_tree_kinds_agree_with_the_oracle`, needs more than the 300 s
+  limit, and the limit ends the whole run about 6% of the way in. So most unit
+  tests have not been running on Windows, and this pull request will not run
+  them either. Look at the build and C test steps of that job instead. A smaller
+  case list for that test would fix it.
+- **The nightly soundness campaign** can report a `protocol` failure:
+  `ctx.pin()` sometimes refuses a legal value, and the next solve then ignores
+  the pin. It turned up in 5 of about 17900 problems, and 0.10.0 does the same
+  on each of them. A nightly run tries many more problems than that, so expect it
+  to be red with or without this work.
+
+On 0.10.0 the macOS job was also cancelled once, because GitHub had no runner
+free. Rerun it if that happens.
 
 ## Rebase onto 0.10.0
 
@@ -87,22 +136,26 @@ Three problems that merged without a conflict were found and fixed:
 
 ## Tests
 
-Run on 90309ce, the last commit before the work was split into the current
-commits. After it, only comments, docs, example files and the version changed.
+Run on bf1ed86, the last commit that changes code.
 
 | Suite | Result |
 |---|---|
-| Unit | 2504 passed, 5 skipped, 1 failed; the failure is fixed (below) |
-| Soft and learning unit files | 83 passed |
+| Unit (all but 3 files, see the end) | 2704 passed, 5 skipped, 0 failed |
+| `test_arrange` tree test, one process per case | 400 of 400 cases |
 | ctest | 58 of 58 |
-| Formal (85 files, z3 5.5.0) | 9396 passed, 117 skipped, 12 expected failures, 0 failed |
+| Formal (85 files, z3 5.5.0) | 9396 passed, 121 skipped, 12 expected failures, 0 failed |
+| Learning stress, with the step checker | 26 of 26 |
+| Soundness campaign, 5 processes for 2 minutes | 3073 problems, 1 failure: the `ctx.pin()` one above |
 
-- The unit failure was `test_stack_recursion`: a new recursive function,
-  `_fc_vals`, was missing from its list of bounded ones. Its depth is capped at
-  64, so it was added. That file then passed; the whole suite was not rerun.
-- After the release commits, `test_table_reach`, `test_factor_chains`,
-  `test_soft_lcg`, `test_doc_pages` and `test_analysis_cli` were rerun: passed.
-- The reasons for the formal suite's skips were not looked at.
+- The unit count includes the 50 other tests of `test_arrange`.
+- A longer campaign on 8e74ca1 ran 14848 problems: 4 `ctx.pin()` failures and one
+  60 s timeout on a 64-bit multiply. 0.10.0 does the same on all five.
+- About 11000 more generated problems tested the new features with wide
+  variables against z3 on 8e74ca1 and 6f38d0c. They led to the two fixes in
+  6f38d0c. No hard constraint was ever broken. Two faults that 0.10.0 also has
+  remain: a soft array select is never enforced, and now and then a soft
+  constraint that could hold is dropped.
+- Most formal skips are problems with nothing for that test to check.
 - With the old system z3 (4.8.12), 22 formal tests fail, on 0.10.0 as well. Use
   the z3 in `packages/python/bin`.
 
@@ -112,19 +165,19 @@ with the host compiler. In a clean environment the wheel passes
 
 ## Performance against 0.10.0
 
-### The repo's own suites (final code)
+### The repo's own suites
 
 | Suite | 0.10.0 | 0.11.0 | Ratio |
 |---|---|---|---|
-| swizzle | 1710.8 ms | 1713.3 ms | 1.001 |
-| fixtures (98 files) | 133.0 ms | 135.7 ms | 1.020 |
-| api | 25.3 ms | 25.3 ms | 0.998 |
-| field | | | 1.000 |
-| simbench, 35 benches, sum per call | 1145 us | 1159 us | 1.012 (geomean 1.010) |
+| swizzle | 1648.6 ms | 1659.1 ms | 1.006 |
+| fixtures (98 files), 4 runs | 117-119 ms | 118-119 ms | 0.994-1.004 |
+| api | 24.8 ms | 24.7 ms | 0.999 |
+| field | | | 0.997 |
+| simbench, all 116 benches, sum per call | 62.2 ms | 62.1 ms | 0.998 (geomean 1.003) |
 
-The worst fixture was 1.11x (`t_constraint_unsat`, 0.48 to 0.53 ms). All 116
-simbench sessions were replayed on the code just before the last change to the
-chain pass (f27a07a): geomean 1.005, with the same quality figures on all 116.
+The first four are on bf1ed86. simbench is on 6f38d0c, the commit before it, with
+the same quality figures as 0.10.0 on all 116; the benches that bf1ed86 speeds up
+were timed again (see "Remaining slowdowns").
 
 ### Sequences (`bench/seqgen`)
 
@@ -143,46 +196,70 @@ rerun: the gains held and the other rows were equal.
 | desc:sel | 0.134 -> 0.117 | 0.256 -> 0.257 | 0.117 -> 0.117 |
 | desc:ite | 0.191 -> 0.185 | 0.132 -> 0.133 | 0.176 -> 0.174 |
 
-1000:64, measured earlier (910068a). Four rows of 0.4 seed 2 (hdr:impl,
-hdr:case, desc:sel, desc:ite) were rerun after the next changes to the chain
-pass, with similar results. **None were rerun after the last one, f27a07a**:
+1000:64, on 6f38d0c. bf1ed86 does not change which chains are found:
 
 | Problem | 0.4, seeds 1 / 2 / 3 | 0.7, seeds 1 / 2 / 3 |
 |---|---|---|
-| hdr:impl | gave up at 26 -> 0.68 / 0.166 -> 0.228 / 0.150 -> 0.194 | 7.53 -> 0.118 / gave up at 13.5 -> 0.064 / 4.50 -> 0.208 |
-| hdr:case | 0.239 -> 0.291 / 2.56 -> 0.25 / 0.200 -> 0.168 | 0.300 -> 0.064 / 18.0 -> 0.026 / 1.32 -> 0.126 |
-| fsm:ite | 11.2 -> 0.081 / killed at 42 -> 0.069 / killed at 22 -> 0.074 | 0.651 -> 0.026 / 1.95 -> 0.068 / 2.04 -> 0.029 |
-| fsm:impl | 1.87 -> 1.97 / 17.3 -> 17.5 / 4.58 -> 4.31 | 0.064 -> 0.065 / 0.065 -> 0.062 / 0.042 -> 0.041 |
-| desc:sel | 1.68 -> 0.015 / 1.62 -> 0.019 / 1.69 -> 0.016 | 1.66 -> 0.015 / 1.61 -> 0.019 / 1.73 -> 0.016 |
-| desc:ite | 0.208 -> 0.207 / 0.223 -> 0.223 / 0.223 -> 0.228 | 0.206 -> 0.209 / 0.223 -> 0.224 / 0.225 -> 0.226 |
-| desc:impl | 0.314 -> 0.326 / 0.591 -> 0.594 / 1.62 -> 1.66 | 0.305 -> 0.309 / 0.601 -> 0.627 / 1.59 -> 1.58 |
+| hdr:impl | gave up at 16.6 -> 0.764 / 0.187 -> 0.312 / 0.196 -> 0.230 | 7.66 -> 0.150 / gave up at 14.0 -> 0.102 / 5.15 -> 0.253 |
+| hdr:case | 0.262 -> 0.312 / 2.77 -> 0.267 / 0.221 -> 0.183 | 0.362 -> 0.074 / 21.3 -> 0.035 / 1.44 -> 0.132 |
+| fsm:ite | 13.1 -> 0.096 / killed at 22 -> 0.101 / killed at 22 -> 0.064 | 0.834 -> 0.038 / 2.20 -> 0.089 / 2.48 -> 0.047 |
+| fsm:impl | 2.52 -> 2.39 / 22.7 -> 25.9 / 4.71 -> 4.87 | 0.091 -> 0.096 / 0.086 -> 0.087 / 0.047 -> 0.066 |
+| desc:sel | 1.86 -> 0.016 / 1.70 -> 0.019 / 1.56 -> 0.016 | 2.16 -> 0.016 / 1.91 -> 0.019 / 2.06 -> 0.016 |
+| desc:ite | 0.212 -> 0.213 / 0.225 -> 0.226 / 0.225 -> 0.226 | 0.223 -> 0.237 / 0.229 -> 0.232 / 0.245 -> 0.249 |
+| desc:impl | 0.406 -> 0.344 / 0.633 -> 0.645 / 1.60 -> 1.62 | 0.410 -> 0.404 / 0.692 -> 0.714 / 1.88 -> 1.94 |
 
 - roster:impl is equal on all sizes.
-- Three hdr rows are slower, by 0.04 to 0.06 s. For hdr:impl 0.4 seed 2 this
-  looks like a lucky solver seed: in 0.11.0 with the chain pass off, that seed
-  takes 0.22 s and four others 0.66 to 1.67 s; with it on, all five take 0.26
-  to 0.46 s. The other two were not looked at.
+- Three hdr rows are slower, by 0.04 to 0.07 s in reruns: hdr:impl 0.4 seeds 2
+  and 3, and hdr:case 0.4 seed 1. The cause is the chain pass: with it off, the
+  time goes back.
+- fsm:impl 0.7 seed 3 was equal in four reruns. fsm:impl 0.4 seed 2 varies from
+  18.9 to 26.6 s on 0.10.0 alone. 0.11.0 was the slower one in each of three
+  pairs, so a few percent is possible there.
 
 #### Compile time
 
 The tables above leave out compile time. Compile + solve in s at 1000:64
-(910068a, one run each):
+(6f38d0c; the hdr rows are the best of four runs):
 
 | Problem | 0.10.0 | 0.11.0 |
 |---|---|---|
-| fsm:ite 0.4, seed 1 | 12.1 | 1.50 |
-| fsm:ite 0.7, seeds 1 / 2 / 3 | 1.49 / 2.82 / 2.93 | 1.47 / 1.50 / 1.49 |
-| hdr:impl 0.4, seeds 2 / 3 | 0.33 / 0.32 | 0.67 / 0.64 |
-| hdr:case 0.4, seeds 1 / 3 | 0.47 / 0.42 | 0.75 / 0.62 |
-| desc:ite 0.4, seeds 1 / 2 / 3 | 0.40 / 0.42 / 0.43 | 0.73 / 0.73 / 0.74 |
+| fsm:ite 0.7, seeds 1 / 2 / 3 | 1.85 / 3.15 / 3.49 | 1.60 / 1.59 / 1.62 |
+| hdr:impl 0.4, seeds 2 / 3 | 0.40 / 0.42 | 0.49 / 0.51 |
+| hdr:case 0.4, seed 1 | 0.54 | 0.65 |
+| desc:ite | 0.42 | 0.55 |
 
-Later changes cut the work of the chain pass. desc:ite 0.4 seed 2 then took
-0.58 s against 0.47 s in 0.10.0. For hdr:impl 0.4 seed 2 the pass itself takes
-about 17 ms. The other rows were not measured again.
+### Wide variables
+
+720 generated problems (bf1ed86): array selects, if/else and implication chains,
+table walks and guarded constraints, on variables of 33 to 64 bits or tied to
+variables of 65 to 128 bits. They are small, 5 to 150 us to compile. Every model
+was checked.
+
+| | 0.11.0 / 0.10.0 |
+|---|---|
+| Problems with wrong values | 116 -> 0 |
+| Solve, average | 0.91x |
+| Solve, table walks | 0.52-0.60x |
+| Solve, chains of selects | 0.85-0.87x |
+| Compile, average | 1.08x |
+| Compile, implication chains | 1.2-1.4x |
+| Compile, guarded constraints | 1.15-1.20x |
+
+- The averages are geometric means. Solve times leave out the problems that
+  0.10.0 gets wrong.
+- Worst compile: 3.0x on one problem (22 to 65 us). The largest cost is about
+  0.1 ms (53 to 148 us). Most of it is the chain pass.
+- Four seeds solve 1.2 to 1.5 times slower, by 0.5 to 6 us.
+- One problem that 0.10.0 proved to have no solution is now given up on. Another
+  went from given up to solved.
+- The repo's wide corpus (116 files) is level. A set of larger generated files
+  is 1.03x (measured on 6f38d0c).
+- Selects and chains directly on variables over 64 bits are refused by the API in
+  both versions; `dv-solve-smt2` solves them.
 
 ### Mesh routes (`bench/mesh_route`)
 
-Default mode, final code, one run each, killed after 4 s. Solve time in s.
+Default mode, one run each, on f27a07a. Solve time in s.
 
 | Encoding | 0.10.0 | 0.11.0 |
 |---|---|---|
@@ -192,6 +269,11 @@ Default mode, final code, one run each, killed after 4 s. Solve time in s.
 | const: l12, x3 | 0.076, 0.075 | 0.007, 0.006 |
 | const: x4 | gives up | 0.041 |
 | const: p2_g2, p4_g2, p4_g4 | gives up | gives up |
+
+All four modes (default, lcg, fair, fair with lcg) were run on 6f38d0c, killed
+after 4 to 22 s. pin and pinite are right on all 9 instances in every mode,
+within 0.011 s. const p2_g2, p4_g2 and p4_g4 gain nothing: both versions solve
+them only with lcg, in the same time.
 
 The cause of 0.10.0's wrong path was not looked at.
 
@@ -212,10 +294,12 @@ chain pass was spending time on constraints that could never form a chain.
 
 | Case | 0.10.0 -> 0.11.0 | Cause |
 |---|---|---|
-| simbench control.soft_override_with | 12.4 -> 13.7 us per call, about 1.1x | not looked at |
-| simbench control.soft_relaxation | 15.0 -> 16.2 us, 1.08x | not looked at |
-| simbench rand_mode | 3.6 -> 3.9 us, 1.08x | runs spread 3.6-5.1 us, may be noise |
-| seqgen desc:ite 1000:64 | about 60 ms more compile than with the chain pass off | the pass looks, finds no chain |
+| simbench control.soft_override_with | 12.6 -> 13.3 us per call, 1.06x | about half is the chain pass |
+| simbench control.soft_relaxation | 15.2 -> 15.8 us, 1.04x | about half is the chain pass |
+| simbench dist.dist_mixed | 53.9 -> 56.5 us, 1.05x | mostly the table and chain passes |
+| simbench dist.randc_enum | 7.7 -> 8.0 us, 1.04x | not looked at |
+| seqgen desc:ite 1000:64 | about 0.13 s more compile | the pass looks, finds no chain |
+| wide implication chains | 1.2-1.4x compile, at most 0.1 ms | the chain pass |
 
 `DVS_FC_OFF=1` in the environment turns off the general chain pass and
 `DVS_TC_OFF=1` the table one. Both are internal debugging switches.
@@ -225,15 +309,15 @@ chain pass was spending time on constraints that could never form a chain.
 - End-to-end simulation time against 0.10.0. The simbench figures replay
   captured solver sessions, without the simulator. The two `riscv/` capture
   benches were not run.
-- After the last change to the chain pass (f27a07a): seqgen 1000:64, the other
-  81 simbench benches, and mesh routes in the lcg and fair modes.
-- `test_arrange`: one test, `test_tree_kinds_agree_with_the_oracle`, does not
-  finish, on 0.10.0 either. The file was left out of the final run; its other
-  tests passed earlier on the merged code.
+- On bf1ed86 itself: seqgen, mesh routes, and the simbench benches it was not
+  meant to change. It gave the same answers and chains as 6f38d0c on 3500
+  generated problems.
+
 - `test_dist_quality`, `test_e2e`, `test_partitioner`: they need scipy or
   zuspec.be, which are not installed here.
 - Wheels for manylinux, aarch64, macOS and Windows. The new C code has not been
-  compiled with clang or MSVC.
+  compiled with clang or MSVC. gcc's `-Wpedantic -Wvla` finds no kind of
+  non-standard code in it that 0.10.0 does not have.
 
 ## Backup branches
 
