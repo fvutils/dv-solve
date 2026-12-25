@@ -37,7 +37,7 @@ Rebuild after every C change.
   for `$countones`. Summands whose magnitudes add up to 2^62 or more are left
   uncompiled (CDCL reports it, AUTO bit-blasts), as the propagator works in
   int64.
-- [ ] **4. Backlog.** In `docs/solver_bug_backlog.md`, B15, B17, B23, B30,
+- [x] **4. Backlog.** In `docs/solver_bug_backlog.md`, B15, B17, B23, B30,
   B102, B105, B107, B108 and B110 are marked open but did not reproduce on one
   or a few cases each. For each: run the entry's own repro and close variants;
   if it holds, add a test where none exists and mark it fixed; if not, leave
@@ -50,7 +50,13 @@ Not in scope: B2, B3, B4, B20, B69, B106, B130, B135, B136.
 
 ## Status
 
-Steps 1 to 3 done; steps 4 and 5 are left.
+Steps 1 to 4 done; step 5 is left.
+
+Step 4: B15, B17, B23, B30, B102 and B105 are fixed. B108 and B110 are fixed on
+AUTO and still open on the CDCL engine. B107 is open and worse than recorded: it
+compiles now, but a computed element wider than the value is a wrong answer
+(`x inside {[y : y+8-1]}` on bytes with `int` constants), in 0.10.0 too.
+#3, #4 and #5 are B137 to B139; the two faults below are B140 and B141.
 
 Found on the way, not part of #5 and not fixed here:
 
