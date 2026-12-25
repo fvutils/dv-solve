@@ -426,7 +426,8 @@ def test_loose_wide_relation_is_declined_from_a_sample(deg, posted, monkeypatch,
                                          (-8, 16, True)])
 def test_step_tables_match_brute_force(lo, w, signed, seed, monkeypatch, capfd):
     """The tabulation tries only the values the guards and sets name
-    (`_fc_vals`); DVS_FC_CHECK compares each table with the whole product."""
+    (`_fc_vals`); DVS_FC_CHECK compares each table with the whole product.
+    A chain over negative values is never posted, so it gets no table."""
     rng = random.Random(seed)
     q, L = 24, 6
     p = P()
@@ -462,5 +463,44 @@ def test_step_tables_match_brute_force(lo, w, signed, seed, monkeypatch, capfd):
     capfd.readouterr()
     SolveCtx(p.b.finalize()[0]).solve(seed=1)
     err = capfd.readouterr().err
-    assert "factor-check: ok" in err, err
+    assert ("factor-check: ok" in err) == (lo >= 0), err
     assert "MISMATCH" not in err, err
+
+
+def _small_steps(doms, step, monkeypatch, capfd, widths=None):
+    """x_k over range(doms[k]), `x_k == a -> x_k+1 in step(k, a)`: the log of a
+    compile that brute-forces its tables, after checking a few models."""
+    p = P()
+    xs = list(range(len(doms)))
+    for v, d in enumerate(doms):
+        p.b.add_var(v, widths[v] if widths else 48, False, 0, d - 1)
+    p.n = len(doms)
+    for k in xs[1:]:
+        for a in range(max(doms)):
+            p.b.add_constraint(p.imp(p.eq(p.V(k - 1), p.C(a)), p.inset(p.V(k), step(k, a))))
+    monkeypatch.setenv("DVS_FC_CHECK", "1")
+    monkeypatch.setenv("DV_LOG", "1")
+    capfd.readouterr()
+    with SolveCtx(p.b.finalize()[0]) as ctx:
+        for seed in range(1, 5):
+            assert ctx.solve(seed=seed) == 0
+            m = [ctx.get_value(v) for v in xs]
+            assert all(m[k] in step(k, m[k - 1]) for k in xs[1:])
+            ctx.reset()
+    err = capfd.readouterr().err
+    assert "MISMATCH" not in err, err
+    return err
+
+
+def test_steps_with_overlapping_domains_are_one_chain(monkeypatch, capfd):
+    """Neighbouring steps of 3 x 2 and 2 x 3 values do not hold each other;
+    the 3 x 3 step before them holds both, so all four are one run."""
+    err = _small_steps([2, 3, 3, 2, 3], lambda k, a: [a, (a + 1) % 3], monkeypatch, capfd)
+    assert "factor chain: 4 steps" in err, err
+    assert "factor-check: ok" in err, err
+
+
+def test_unlike_steps_are_not_tabulated(monkeypatch, capfd):
+    """Steps that all differ cannot form a chain: no table is built."""
+    err = _small_steps([6] * 5, lambda k, a: [a, (a + k) % 6], monkeypatch, capfd)
+    assert "[dvs] factor" not in err, err
