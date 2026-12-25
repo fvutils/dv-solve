@@ -120,6 +120,8 @@ BOUNDED = {
     ("dvs_compile", "_classify_or_leaf"): "depth cap 64",
     ("dvs_compile", "_flatten_or"): "depth cap MAX_OR_CLAUSES",
     ("dvs_compile", "_fc_walk"): "dvs_stack_low + _FC_NODE_CAP",
+    ("dvs_compile", "_fc_scope"): "dvs_stack_low + _FC_NODE_CAP",
+    ("dvs_compile", "_fc_bits"): "depth cap 24",
     ("dvs_compile", "_fc_est"): "depth = layer var count (<= 3, _FRel.lo[3])",
     ("dvs_compile", "_fc_vals"): "depth cap 64",
     ("dvs_compile", "_flatten_or_reify"): "depth cap MAX_OR_CLAUSES",
