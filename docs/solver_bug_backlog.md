@@ -449,7 +449,11 @@ A 2026-07-10 generative fuzz sweep (`tests/formal/test_fuzz_cross_check.py`,
   tests/formal/test_ite_self.py, 8 of 8 mutants caught). A climb through a
   second variable (`ite(c, x, y) < v <= y`) still reaches the cap and times
   out (B30 family); test_propagation_guard.py now uses that shape.
-- **B102: 64-bit variable with low bits forced to zero is drawn with a step at 2^63 (distribution, models valid). OPEN.**
+- **B102: 64-bit variable with low bits forced to zero is drawn with a step at 2^63 (distribution, models valid). ✅ FIXED (rechecked 2026-12-25).**
+  Recheck: no step at 0.10.0; which change fixed it was not traced. 8000 draws
+  each for k = 1, 4 and 8 over 10 seed bases: chi-square p of the top nibble
+  0.04 to 0.97; the slice, mask and modulo forms alike, on AUTO and CDCL.
+  Regression: `tests/unit/test_backlog_recheck.py` (`test_b102_*`). Original report:
   `x[k-1:0] == 0` (also `(x & (2^k-1)) == 0`, which the mask rewrite turns
   into it) on an unsigned 64-bit x: values with bit 63 set come up ~20% less
   often. 8000 seeded `fair_pick` draws, top nibble of x: k=4 `[605, 556, 598,
@@ -920,7 +924,14 @@ A 2026-07-10 generative fuzz sweep (`tests/formal/test_fuzz_cross_check.py`,
   `literal_is_true`/`literal_is_false`. The empty explanation is real but
   benign here — that conflict never reaches the explain path.
 
-- **B30: a cyclic strict inequality between two vars never terminates.**
+- **B30: a cyclic strict inequality between two vars never terminates. ✅ FIXED (B61's bail; rechecked 2026-12-25).**
+  Recheck: cycles of 2 to 4 variables, signed and unsigned, 8 to 128 bits,
+  joined by `and`, guarded by `or` or split over two checks: all `unsat` at
+  once. Regression: `tests/unit/test_backlog_recheck.py` (`test_b30_*`).
+  What is left is speed: a cycle through an operator (`a < b`, `b < (a | a)`)
+  still climbs until the cap of B61, so `--engine=cdcl` takes about 2 s before
+  it escalates, and the builder's CDCL engine gives a timeout in 0.2 s; AUTO
+  answers at once. Original report:
   `(assert (bvult a b)) (assert (bvult b a))` — trivially `unsat` — runs
   forever at width >= 32 in the **default** engine (width 8 is fine). Found
   2026-08-18 while building the B29 mirror test; **verified pre-existing**
@@ -948,7 +959,11 @@ A 2026-07-10 generative fuzz sweep (`tests/formal/test_fuzz_cross_check.py`,
   Widths 1..63 were the *production-reachable* half of this bug and are fixed;
   see B27 below.
 
-- **B23: tier-2 (>64-bit) comparisons are wrong `unsat` under forced pure CDCL.**
+- **B23: tier-2 (>64-bit) comparisons are wrong `unsat` under forced pure CDCL. ✅ FIXED (26e951e; rechecked 2026-12-25).**
+  Recheck: every comparison against seven edge constants at 65 to 200 bits. No
+  wrong answer; forced pure CDCL still says `unknown` to some, which is sound,
+  and the other engines answer all of them. Original report (the pinned test is
+  now the positive `test_b23_tier2_comparison_not_wrong_unsat`):
   A lone `(assert (bvult (_ bv5 65) v))` on a 65-bit `v` answers `unsat`; so do
   `(= v (_ bv5 65))`, and the same at widths 96 and 128. The CDCL engine reasons
   through `var_lo64`/`var_hi64`, which cannot represent a tier-2 domain (they
@@ -1034,7 +1049,11 @@ only — `--mode=verilator` does not affect it.
   {cdcl, bitblast, auto}) and
   `test_b14_blocking_clause_enumeration_yields_distinct_models`.
 
-### B15. CDCL: `(not (and ...))` asserted after a `(check-sat)` → `unknown` — 🟥 OPEN
+### B15. CDCL: `(not (and ...))` asserted after a `(check-sat)` → `unknown` — ✅ FIXED (rechecked 2026-12-25)
+- **Recheck:** no longer reproduces at 0.10.0; which change fixed it was not
+  traced. 120 scripts (4 to 64 bits, QF_BV and QF_ABV, with push/pop) agree with
+  z3 in the default engine, `--engine=cdcl` and `--mode=verilator`. Regression:
+  `tests/unit/test_backlog_recheck.py` (`test_b15_*`). Original report:
 - `QF_BV` + `--engine=cdcl` only (so **not** on the Verilator path). The
   logically-equivalent De Morgan form `(or (not …) (not …))` works, and the same
   `(not (and …))` asserted *before* the first `check-sat` works.
@@ -1069,7 +1088,10 @@ only — `--mode=verilator` does not affect it.
 - Regression guard: `tests/formal/test_boolean_arity.py` (24 cases, differential
   vs z3).
 
-### B17. n-ary `concat` with arity ≥ 3 → `unknown` — 🟥 OPEN
+### B17. n-ary `concat` with arity ≥ 3 → `unknown` — ✅ FIXED (rechecked 2026-12-25)
+- **Recheck:** `_tr_concat` left-folds the operands. 3 to 10 operands, also of
+  xor chains, give the expected answers in every engine and both logics.
+  Regression: `tests/unit/test_backlog_recheck.py` (`test_b17_*`). Original report:
 - `(concat x y)` works; `(concat x y z)` and wider return `unknown`. Both logics.
 - SMT-LIB's `concat` is formally binary but n-ary is widely accepted and widely
   emitted. UniGen2's hash constraint is a `concat` of up to 10 `bvxor` chains, so
