@@ -43,14 +43,14 @@ Rebuild after every C change.
   if it holds, add a test where none exists and mark it fixed; if not, leave
   it open and say what still fails. Add entries for #3, #4 and #5. B106
   still fails: leave it open.
-- [ ] **5. Finish.** Full `tests/unit` and `ctest`, compared with the same
+- [x] **5. Finish.** Full `tests/unit` and `ctest`, compared with the same
   run on `a326dba`; list any failure that was there before.
 
 Not in scope: B2, B3, B4, B20, B69, B106, B130, B135, B136.
 
 ## Status
 
-Steps 1 to 4 done; step 5 is left.
+All steps done.
 
 Step 4: B15, B17, B23, B30, B102 and B105 are fixed. B108 and B110 are fixed on
 AUTO and still open on the CDCL engine. B107 is open and worse than recorded: it
@@ -66,7 +66,14 @@ Found on the way, not part of #5 and not fixed here:
   overflow int64: `r == a + b` on full-range u64 or s64 variables with `r == 5`
   is unsat, and u64 `a == b == 2^63` gives `r == 0`.
 
-Two tests fail in `tests/unit` for a reason outside this repo:
+Step 5: full `tests/unit` and `ctest`, run here and on `a326dba` with the same
+Python packages. `ctest` passes on both (57 of 57). Two unit tests fail on both,
+for a reason outside this repo:
 `test_e2e.py::TestE2E::test_implication_constraint[native]` and
 `test_if_else_constraint[native]` (`ImplicationConstraint` of the installed
-zuspec package has no `then_body`). Not yet compared with `a326dba`.
+zuspec package has no `then_body`).
+
+`test_guard_wake_scaling.py::test_large_select_is_not_quadratic` has a
+wall-clock limit (0.5 s, about 0.17 s alone) and can miss it when other test
+runs load the machine. It did once here (0.54 s) and once on `a326dba`; it
+passes alone on both, and both execute the same number of instructions on it.
