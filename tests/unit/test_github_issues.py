@@ -1,10 +1,10 @@
 """The repros of GitHub issues #2 to #7 (fvutils/dv-solve), and close variants.
 
 Each runs on AUTO (what ``dvs_solver_new`` gives) and on CDCL (what
-``dvs_solver_create`` gives, as the reports used). A test marked
-xfail(strict) is a defect that is still open: the change that fixes it
-removes its mark.
+``dvs_solver_create`` gives, as the reports used).
 """
+import itertools
+
 import pytest
 
 from dv_solve.builder import SolveProblemBuilder
@@ -16,10 +16,6 @@ from dv_solve.problem import (
     BIN_OR, BIN_RSHIFT, BIN_SDIV)
 
 BIG = 0xB3A4000000000000      # bit 63 set
-
-ISSUE5 = pytest.mark.xfail(
-    strict=True, raises=CompileIncompleteError,
-    reason="#5: CDCL does not compile expr_sum with a constant result")
 
 engines = pytest.mark.parametrize("engine", ["auto", "cdcl"])
 
@@ -184,9 +180,9 @@ def test_5_countones_constant_result(engine, k, want):
 @pytest.mark.parametrize("k,want", [(300, SOLVE_OK), (600, SOLVE_UNSAT)])
 @pytest.mark.parametrize("engine,extra", [
     ("auto", None),
-    pytest.param("cdcl", None, marks=ISSUE5),
-    pytest.param("auto", "soft", marks=ISSUE5),
-    pytest.param("auto", "order", marks=ISSUE5),
+    ("cdcl", None),
+    ("auto", "soft"),
+    ("auto", "order"),
 ])
 def test_5_sum_constant_result(engine, extra, k, want):
     """A soft constraint or a solve order keeps an AUTO context on CDCL."""
@@ -203,6 +199,101 @@ def test_5_sum_constant_result(engine, extra, k, want):
         assert ctx.get_value(0) + ctx.get_value(1) == k
         if extra == "soft":
             assert ctx.get_value(0) == 100
+
+
+def _sum_problem(doms, k, terms):
+    """sum(terms) == k; ``doms`` are (width, signed, lo, hi)."""
+    b = SolveProblemBuilder()
+    for i, d in enumerate(doms):
+        b.add_var(i, *d)
+    b.add_constraint(b.expr_sum(b.expr_const(k, k < 0),
+                                [b.expr_var(t) for t in terms]))
+    return b
+
+
+U3, S3 = (3, False, 0, 7), (3, True, -4, 3)
+
+
+@engines
+@pytest.mark.parametrize("doms,terms", [
+    ([U3], [0]),
+    ([S3], [0]),
+    ([U3, S3], [0, 1]),
+    ([S3, S3, S3], [0, 1, 2]),
+    ([U3, S3], [0, 0, 1]),            # a repeated summand
+    ([S3], [0, 0, 0]),
+])
+def test_5_sum_against_enumeration(engine, doms, terms):
+    """Every k around the reachable range, with every model where few exist."""
+    points = list(itertools.product(*(range(d[2], d[3] + 1) for d in doms)))
+    for k in range(-16, 25):
+        sols = {p for p in points if sum(p[t] for t in terms) == k}
+        ctx, r = _verdict(_sum_problem(doms, k, terms), engine)
+        assert r == (SOLVE_OK if sols else SOLVE_UNSAT), k
+        if not sols:
+            continue
+        seen = set()
+        for seed in range(1, 1 + 12 * len(sols) if len(sols) <= 4 else 6):
+            ctx, r = _verdict(_sum_problem(doms, k, terms), engine)
+            assert ctx.solve(seed=seed, fair_pick=True) == SOLVE_OK
+            seen.add(tuple(ctx.get_value(i) for i in range(len(doms))))
+        assert seen <= sols, k
+        if len(sols) <= 4:
+            assert seen == sols, k
+
+
+U40, S40 = (40, False, 0, 2**40 - 1), (40, True, -2**39, 2**39 - 1)
+
+
+@engines
+@pytest.mark.parametrize("doms,k,want", [
+    ([U40] * 2, 2**40 + 5, SOLVE_OK),
+    ([U40] * 2, 2**41 - 2, SOLVE_OK),
+    ([U40] * 2, 2**41 - 1, SOLVE_UNSAT),
+    ([S40] * 2, -2**40, SOLVE_OK),
+    ([S40] * 2, -2**40 - 1, SOLVE_UNSAT),
+    ([(32, False, 0, 2**32 - 1)] * 2, 2**32 + 1, SOLVE_OK),
+    ([(32, False, 0, 2**32 - 1)], 2**31, SOLVE_OK),
+    ([(32, False, 0, 2**32 - 1)], -2**31, SOLVE_UNSAT),
+    ([(8, False, 0, 255)] * 2, 2**63 - 1, SOLVE_UNSAT),
+    ([(8, False, 0, 255)] * 2, -2**63, SOLVE_UNSAT),
+    ([(8, False, 0, 255)] * 100, 0, SOLVE_OK),
+    ([(8, False, 0, 255)] * 100, 12345, SOLVE_OK),
+    ([(8, False, 0, 255)] * 100, 25501, SOLVE_UNSAT),
+    ([], 0, SOLVE_OK),
+    ([], 3, SOLVE_UNSAT),
+])
+def test_5_sum_edges(engine, doms, k, want):
+    ctx, r = _verdict(_sum_problem(doms, k, range(len(doms))), engine)
+    assert r == want
+    if want == SOLVE_OK:
+        assert sum(ctx.get_value(i) for i in range(len(doms))) == k
+
+
+@pytest.mark.parametrize("doms,k", [
+    ([(64, False, 0, -1)] * 2, 5),              # beyond the propagator's int64
+    ([(64, True, -2**63, 2**63 - 1)] * 2, -5),
+])
+def test_5_sum_too_wide_for_cdcl(doms, k):
+    """CDCL says it cannot, and AUTO solves it: never a wrong answer."""
+    with pytest.raises(CompileIncompleteError):
+        _ctx(_sum_problem(doms, k, [0, 1]), "cdcl")
+    ctx, r = _verdict(_sum_problem(doms, k, [0, 1]), "auto")
+    assert r == SOLVE_OK
+    assert ctx.get_value(0) + ctx.get_value(1) == k
+
+
+@engines
+@pytest.mark.parametrize("k,want", [(300, SOLVE_OK), (600, SOLVE_UNSAT)])
+def test_5_sum_added_later(engine, k, want):
+    u8 = [(8, False, 0, 255)] * 2
+    ctx = _ctx(_u8s(2), engine)
+    added = ctx.add_constraint(_sum_problem(u8, k, [0, 1]).finalize()[0])
+    if want == SOLVE_UNSAT and added == -2:
+        return
+    assert added == 0 and ctx.solve(seed=1) == want
+    if want == SOLVE_OK:
+        assert ctx.get_value(0) + ctx.get_value(1) == k
 
 
 # ---- #6: a pin against a soft constraint ----------------------------------

@@ -1640,6 +1640,33 @@ static int _rng64(const dvs_ctx_t *ctx, uint32_t id, int64_t *lo, int64_t *hi) {
     return 1;
 }
 
+/* A one-value variable holding c, the constant result of a sum: signed, 64
+ * bits when c needs them, whatever the summands' widths are. EXPR_NULL (the
+ * caller leaves the sum uncompiled) unless _fire_sum_eq_32 is exact in int64
+ * for these summands: with the magnitudes adding up to less than 2^62, no
+ * bound it forms can overflow. */
+static uint32_t _sum_const_var(dvs_ctx_t *ctx, uint32_t n, const uint32_t *ids, int64_t c) {
+    const uint64_t limit = (uint64_t)1 << 62;
+    uint64_t total = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        int64_t lo, hi;
+        if (!_rng64(ctx, ids[i], &lo, &hi)) return EXPR_NULL;
+        uint64_t mlo = lo < 0 ? 0 - (uint64_t)lo : (uint64_t)lo;
+        uint64_t mhi = hi < 0 ? 0 - (uint64_t)hi : (uint64_t)hi;
+        uint64_t m = mlo > mhi ? mlo : mhi;
+        if (m >= limit - total) return EXPR_NULL;
+        total += m;
+    }
+    if (!dvs_ctx_room(ctx, 1)) return EXPR_NULL;
+    uint32_t id = ctx->n_vars;
+    uint32_t width = (c < INT32_MIN || c > INT32_MAX) ? 64 : 32;
+    if (_init_aux_tiered(ctx, &ctx->vars[id], width, VAR_AUX | VAR_SIGNED, c, c) != 0)
+        return EXPR_NULL;
+    ctx->n_vars = id + 1;
+    if (ctx->watcher_heads) ctx->watcher_heads[id] = EXPR_NULL;
+    return id;
+}
+
 /** Can the propagator for `r = a op b` be trusted to produce the SV result?
  *
  * The bv* templates (ADD/SUB/MUL/SHL, result width 1..64) wrap modulo 2^w and
@@ -5722,9 +5749,18 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
     /* ---- EXPR_SUM: result == sum of var_ids[] ---- */
     if (k == EXPR_SUM) {
         ExprSum *es = (ExprSum *)dvs_pool_ptr(&sp->pool, root);
-        uint32_t r_id;
-        if (!_is_var(sp, es->result, &r_id)) return 0;
-        r_id = _resolve(ctx, r_id);
+        uint32_t r_id = EXPR_NULL;
+        int64_t rc = 0;
+        int const_result = _is_const(sp, es->result, &rc);
+        if (const_result) {
+            /* An unsigned negative is a pattern >= 2^63: no int64 value. */
+            if (rc < 0 && !((ExprConst *)dvs_pool_ptr(&sp->pool, es->result))->is_signed)
+                return 0;
+            if (es->n_vars == 0) return rc == 0 ? 1 : -1;
+        } else {
+            if (!_is_var(sp, es->result, &r_id)) return 0;
+            r_id = _resolve(ctx, r_id);
+        }
 
         dvs_expr_t *sum_refs = (dvs_expr_t *)(es + 1);
         uint32_t ns = es->n_vars;
@@ -5742,7 +5778,9 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
             if (!_is_var(sp, sum_refs[i], &summand_ids[i])) break;
             summand_ids[i] = _resolve(ctx, summand_ids[i]);
         }
-        if (i == ns)
+        if (i == ns && const_result)
+            r_id = _sum_const_var(ctx, ns, summand_ids, rc);
+        if (i == ns && r_id != EXPR_NULL)
             ref = prop_add_sum_eq_32(ctx, r_id, ns, summand_ids, 0);
         if (summand_ids != local_ids)
             DVS_RELEASE(ctx->alloc, summand_ids, (size_t)ns * sizeof *summand_ids);

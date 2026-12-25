@@ -1,15 +1,14 @@
 # GitHub issues #2 to #7: plan and status
 
 Reports: https://github.com/fvutils/dv-solve/issues (filed against `2f38d1d`).
-Tests: `tests/unit/test_github_issues.py`. An open defect is marked
-xfail(strict); the fix removes the mark. Checked at v0.10.0 (2026-12-25).
+Tests: `tests/unit/test_github_issues.py`. Checked at v0.10.0 (2026-12-25).
 
 | Issue | At v0.10.0 |
 |---|---|
 | #2 u64 with bit 63 set against a narrower operand | resolved |
 | #3 no variables: constraints ignored | fixed on this branch |
 | #4 `expr_cast` false UNSAT, also a wrong model | fixed on this branch |
-| #5 constant result | `$countones` resolved, `expr_sum` **open** on CDCL |
+| #5 constant result | `$countones` resolved, `expr_sum` fixed on this branch |
 | #6 pin against a soft constraint | resolved |
 | #7 `dist` with `$countones` | resolved |
 
@@ -33,10 +32,11 @@ Rebuild after every C change.
 - [x] **2. #3.** `_solver_compile_body` (`src/c/dvs_compile.c`) no longer
   returns early when `n_vars == 0`: a false constant constraint is unsat when
   compiled, added later or solved through a handle, and is dropped when soft.
-- [ ] **3. #5, `expr_sum` with a constant result on CDCL.** `$countones`
-  already takes one; do the same for sum. Today only AUTO's move to bit-blast
-  solves it, so it fails on a `dvs_solver_create()` context and with a soft
-  constraint or a solve order.
+- [x] **3. #5, `expr_sum` with a constant result on CDCL.** The constant
+  becomes a one-value variable (`_sum_const_var` in `src/c/dvs_compile.c`), as
+  for `$countones`. Summands whose magnitudes add up to 2^62 or more are left
+  uncompiled (CDCL reports it, AUTO bit-blasts), as the propagator works in
+  int64.
 - [ ] **4. Backlog.** In `docs/solver_bug_backlog.md`, B15, B17, B23, B30,
   B102, B105, B107, B108 and B110 are marked open but did not reproduce on one
   or a few cases each. For each: run the entry's own repro and close variants;
@@ -50,7 +50,15 @@ Not in scope: B2, B3, B4, B20, B69, B106, B130, B135, B136.
 
 ## Status
 
-Steps 1 and 2 done; steps 3 to 5 are left.
+Steps 1 to 3 done; steps 4 and 5 are left.
+
+Found on the way, not part of #5 and not fixed here:
+
+- A soft `expr_sum` or `$countones` (any result) is ignored: the gated compile
+  has no form for them, and only an add to a live context reports it.
+- `expr_sum` with a *variable* result is wrong on CDCL when 64-bit bounds
+  overflow int64: `r == a + b` on full-range u64 or s64 variables with `r == 5`
+  is unsat, and u64 `a == b == 2^63` gives `r == 0`.
 
 Two tests fail in `tests/unit` for a reason outside this repo:
 `test_e2e.py::TestE2E::test_implication_constraint[native]` and
