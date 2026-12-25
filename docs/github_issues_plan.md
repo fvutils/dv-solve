@@ -7,8 +7,8 @@ xfail(strict); the fix removes the mark. Checked at v0.10.0 (2026-12-25).
 | Issue | At v0.10.0 |
 |---|---|
 | #2 u64 with bit 63 set against a narrower operand | resolved |
-| #3 no variables: constraints ignored | **open** |
-| #4 `expr_cast` false UNSAT, also a wrong model | **open** |
+| #3 no variables: constraints ignored | fixed on this branch |
+| #4 `expr_cast` false UNSAT, also a wrong model | fixed on this branch |
 | #5 constant result | `$countones` resolved, `expr_sum` **open** on CDCL |
 | #6 pin against a soft constraint | resolved |
 | #7 `dist` with `$countones` | resolved |
@@ -30,12 +30,9 @@ Rebuild after every C change.
   (`x >> (a + b)` on bit-blast, `x << (s / -3)` on both engines) and are fixed
   too. `test_cast_sweep` in `test_sv_width_semantics.py` checks random casts
   against the reference evaluator.
-- [ ] **2. #3.** `_solver_compile_body`, `src/c/dvs_compile.c` (about line
-  6896), returns 0 when `n_vars == 0`, before it reads any constraint. A false
-  constant constraint must be unsat, as it is with one variable declared. Also
-  check a constant false soft constraint (still SAT), and a variable-free
-  problem on a handle (`dvs_randomize`) and through
-  `dvs_solver_add_constraint`.
+- [x] **2. #3.** `_solver_compile_body` (`src/c/dvs_compile.c`) no longer
+  returns early when `n_vars == 0`: a false constant constraint is unsat when
+  compiled, added later or solved through a handle, and is dropped when soft.
 - [ ] **3. #5, `expr_sum` with a constant result on CDCL.** `$countones`
   already takes one; do the same for sum. Today only AUTO's move to bit-blast
   solves it, so it fails on a `dvs_solver_create()` context and with a soft
@@ -53,7 +50,7 @@ Not in scope: B2, B3, B4, B20, B69, B106, B130, B135, B136.
 
 ## Status
 
-Step 1 done; steps 2 to 5 are left.
+Steps 1 and 2 done; steps 3 to 5 are left.
 
 Two tests fail in `tests/unit` for a reason outside this repo:
 `test_e2e.py::TestE2E::test_implication_constraint[native]` and

@@ -10,15 +10,13 @@ import pytest
 from dv_solve.builder import SolveProblemBuilder
 from dv_solve.ctx import (
     CompileIncompleteError, CompileUnsatError, SolveCtx, SOLVE_OK, SOLVE_UNSAT)
+from dv_solve.handle import RANDOMIZE_OK, RANDOMIZE_UNSAT, SolveHandle
 from dv_solve.problem import (
     BIN_ADD, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE, BIN_LSHIFT, BIN_LT, BIN_LTE,
     BIN_OR, BIN_RSHIFT, BIN_SDIV)
 
 BIG = 0xB3A4000000000000      # bit 63 set
 
-ISSUE3 = pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="#3: a problem with no variables ignores its constraints")
 ISSUE5 = pytest.mark.xfail(
     strict=True, raises=CompileIncompleteError,
     reason="#5: CDCL does not compile expr_sum with a constant result")
@@ -75,7 +73,7 @@ def test_2_u64_against_a_narrower_operand(engine, shape, want):
 
 @engines
 @pytest.mark.parametrize("n_vars,lhs,rhs,want", [
-    pytest.param(0, 156, -29, SOLVE_UNSAT, marks=ISSUE3),
+    (0, 156, -29, SOLVE_UNSAT),
     (0, -29, 156, SOLVE_OK),
     (1, 156, -29, SOLVE_UNSAT),          # the control: a variable declared
     (1, -29, 156, SOLVE_OK),
@@ -85,6 +83,42 @@ def test_3_constant_constraint(engine, n_vars, lhs, rhs, want):
     b.add_constraint(b.expr_binary(
         BIN_LTE, b.expr_const(lhs, True), b.expr_const(rhs, True)))
     assert _verdict(b, engine)[1] == want
+
+
+def _constant(b, shape, true):
+    """A Boolean expression with no variable, true or false."""
+    c = b.expr_const
+    if shape == "const":
+        return c(int(true))
+    if shape == "or":
+        return b.expr_binary(BIN_OR, b.expr_binary(BIN_EQ, c(1), c(2)),
+                             b.expr_binary(BIN_EQ, c(3), c(3 if true else 4)))
+    if shape == "in_set":
+        return b.expr_in_set(c(3 if true else 9), [c(1), c(3)])
+    return b.expr_binary(BIN_EQ, b.expr_cast(c(260), 8), c(4 if true else 5))
+
+
+@pytest.mark.parametrize("true", [True, False])
+@pytest.mark.parametrize("shape", ["const", "or", "in_set", "cast"])
+def test_3_no_variables_on_every_path(shape, true):
+    """Compiled, soft, added later, and through a handle."""
+    want = SOLVE_OK if true else SOLVE_UNSAT
+    b = SolveProblemBuilder()
+    b.add_constraint(_constant(b, shape, true))
+    assert _verdict(b, "auto")[1] == want
+    assert _verdict(b, "cdcl")[1] == want
+
+    handle = SolveHandle(b.finalize_bytes(), [])
+    assert handle.randomize(1)[0] == (RANDOMIZE_OK if true else RANDOMIZE_UNSAT)
+    handle.close()
+
+    ctx = _ctx(SolveProblemBuilder(), "cdcl")
+    added = ctx.add_constraint(b.finalize()[0])
+    assert added == 0 and ctx.solve(seed=1) == want if true else added == -2
+
+    soft = SolveProblemBuilder()
+    soft.add_soft_constraint(_constant(soft, shape, true), 0)
+    assert _verdict(soft, "auto")[1] == SOLVE_OK
 
 
 # ---- #4: expr_cast to the operand's own width -----------------------------

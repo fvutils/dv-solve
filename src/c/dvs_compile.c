@@ -6893,16 +6893,12 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
     /* A new problem: what earlier contexts learnt about it, if anything
      * (_solver_solve). */
     dvs_thrash_recall(ctx, ctx->problem_fp);
-    if (n == 0) {
-        ctx->vars   = NULL;
-        ctx->n_vars = 0;
-        return 0;
-    }
 
     /* The per-variable tables. Compile-time aux variables (ITE chains,
      * reification guards, const-vars) and incremental adds grow them
-     * (dvs_ctx_reserve_vars). */
-    if (dvs_ctx_reserve_vars(ctx, n) != 0) return -1;
+     * (dvs_ctx_reserve_vars). A problem with no variables has them too: its
+     * constraints are constant, and a false one makes it unsat. */
+    if (dvs_ctx_reserve_vars(ctx, n ? n : 1) != 0) return -1;
 
     ctx->n_vars         = n;
     ctx->n_decl_vars    = n;
