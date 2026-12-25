@@ -16,7 +16,7 @@ are Release builds, timed on the same host with one process running at a time.
 - Ordinary problems run at the same speed as in 0.10.0, except for the small
   slowdowns under "Remaining slowdowns".
 - On problems with variables over 32 bits, solving is about 9% faster on
-  average and compiling about 8% slower (see "Wide variables").
+  average and compiling about 3 to 5% slower (see "Wide variables").
 - Every suite that can run here passes. New C code has only been compiled by the
   Linux host compiler: check CI on the other platforms before tagging.
 
@@ -136,19 +136,22 @@ Three problems that merged without a conflict were found and fixed:
 
 ## Tests
 
-Run on bf1ed86, the last commit that changes code.
+Run on 28c878e, the last commit that changes code. One test failed there: it lists
+every recursive function, and two new, bounded ones were missing. The next commit
+adds them.
 
 | Suite | Result |
 |---|---|
-| Unit (all but 3 files, see the end) | 2704 passed, 5 skipped, 0 failed |
+| Unit (all but 3 files, see the end) | 2706 passed, 5 skipped, 0 failed |
 | `test_arrange` tree test, one process per case | 400 of 400 cases |
 | ctest | 58 of 58 |
 | Formal (85 files, z3 5.5.0) | 9396 passed, 121 skipped, 12 expected failures, 0 failed |
 | Learning stress, with the step checker | 26 of 26 |
-| Soundness campaign, 5 processes for 2 minutes | 3073 problems, 1 failure: the `ctx.pin()` one above |
+| Soundness campaign, 9 short runs, 5 of them with the step checker | 2263 problems, no failure |
 
 - The unit count includes the 50 other tests of `test_arrange`.
-- A longer campaign on 8e74ca1 ran 14848 problems: 4 `ctx.pin()` failures and one
+- The same campaign on bf1ed86 ran 3073 problems with 1 failure, the `ctx.pin()` one
+  above. A longer one on 8e74ca1 ran 14848 problems: 4 `ctx.pin()` failures and one
   60 s timeout on a 64-bit multiply. 0.10.0 does the same on all five.
 - About 11000 more generated problems tested the new features with wide
   variables against z3 on 8e74ca1 and 6f38d0c. They led to the two fixes in
@@ -175,7 +178,8 @@ with the host compiler. In a clean environment the wheel passes
 | field | | | 0.997 |
 | simbench, all 116 benches, sum per call | 62.2 ms | 62.1 ms | 0.998 (geomean 1.003) |
 
-The first four are on bf1ed86. simbench is on 6f38d0c, the commit before it, with
+The first four are on bf1ed86. On 28c878e swizzle is 1.010 and fixtures 1.011, with
+other work running on the host. simbench is on 6f38d0c, the commit before it, with
 the same quality figures as 0.10.0 on all 116; the benches that bf1ed86 speeds up
 were timed again (see "Remaining slowdowns").
 
@@ -230,26 +234,35 @@ The tables above leave out compile time. Compile + solve in s at 1000:64
 
 ### Wide variables
 
-720 generated problems (bf1ed86): array selects, if/else and implication chains,
+720 generated problems (28c878e): array selects, if/else and implication chains,
 table walks and guarded constraints, on variables of 33 to 64 bits or tied to
-variables of 65 to 128 bits. They are small, 5 to 150 us to compile. Every model
-was checked.
+variables of 65 to 128 bits. They are small, mostly 5 to 150 us to compile. Every
+model was checked. The second set has other seeds, 90 of its 120 new.
 
-| | 0.11.0 / 0.10.0 |
-|---|---|
-| Problems with wrong values | 116 -> 0 |
-| Solve, average | 0.91x |
-| Solve, table walks | 0.52-0.60x |
-| Solve, chains of selects | 0.85-0.87x |
-| Compile, average | 1.08x |
-| Compile, implication chains | 1.2-1.4x |
-| Compile, guarded constraints | 1.15-1.20x |
+| 0.11.0 / 0.10.0 | First set | Second set |
+|---|---|---|
+| Problems with wrong values | 116 -> 0 | 113 -> 0 |
+| Solve, average | 0.91x | 0.93x |
+| Solve, table walks | 0.57x | 0.63x |
+| Solve, chains of selects | 0.86x | 0.87x |
+| Compile, average | 1.03x | 1.05x |
+| Compile, implication chains | 1.09x | 1.11x |
+| Compile, guarded constraints | 1.09x | 1.10x |
 
 - The averages are geometric means. Solve times leave out the problems that
   0.10.0 gets wrong.
-- Worst compile: 3.0x on one problem (22 to 65 us). The largest cost is about
-  0.1 ms (53 to 148 us). Most of it is the chain pass.
-- Four seeds solve 1.2 to 1.5 times slower, by 0.5 to 6 us.
+- Before 28c878e, implication chains took 1.2-1.4x to compile. Where a chain is
+  really found, it is still about 1.3x, 5 to 6 us more. A try at fewer hash steps and
+  allocations gained nothing measurable, so this is left.
+- 28c878e finds the same chains as before, except for 1 in 3000 random problems, where
+  an optional extra chain is no longer added. The answers are the same on all.
+- **Two table walks of the second set compile in 12.3 ms instead of 0.05-0.11 ms.** The
+  code before 28c878e does the same. `DVS_FC_OFF` and `DVS_TC_OFF` do not help;
+  `DVS_TABLE_REACH=0` does. Cut down, the slow part is three if/else chains selected
+  by 16-bit variables with no tighter range, about 1 ms each. The likely cause, not
+  confirmed, is a table over all 65536 values.
+- Apart from those two, the worst compile is about 2.5x (24 to 60 us).
+- One problem of the second set solves 2.3 times slower (0.40 to 0.94 ms).
 - One problem that 0.10.0 proved to have no solution is now given up on. Another
   went from given up to solved.
 - The repo's wide corpus (116 files) is level. A set of larger generated files
@@ -299,7 +312,8 @@ chain pass was spending time on constraints that could never form a chain.
 | simbench dist.dist_mixed | 53.9 -> 56.5 us, 1.05x | mostly the table and chain passes |
 | simbench dist.randc_enum | 7.7 -> 8.0 us, 1.04x | not looked at |
 | seqgen desc:ite 1000:64 | about 0.13 s more compile | the pass looks, finds no chain |
-| wide implication chains | 1.2-1.4x compile, at most 0.1 ms | the chain pass |
+| wide implication chains | 1.1x compile; 1.3x, 5-6 us, where a chain is found | the chain pass |
+| if/else chains on an unbounded 16-bit variable | up to 12 ms more compile (2 of 720 problems) | table walks, see "Wide variables" |
 
 `DVS_FC_OFF=1` in the environment turns off the general chain pass and
 `DVS_TC_OFF=1` the table one. Both are internal debugging switches.
@@ -309,6 +323,11 @@ chain pass was spending time on constraints that could never form a chain.
 - End-to-end simulation time against 0.10.0. The simbench figures replay
   captured solver sessions, without the simulator. The two `riscv/` capture
   benches were not run.
+- On 28c878e: the full seqgen and mesh tables, and simbench. A sample of seqgen (12
+  runs) and mesh `reach` is level with the commit before it. Mesh `pin` is 5-12%
+  slower on two sizes, with the new chain pass on or off. On the smaller one the
+  solver's hot functions run exactly the same number of instructions, so this looks
+  like code placement.
 - On bf1ed86 itself: seqgen, mesh routes, and the simbench benches it was not
   meant to change. It gave the same answers and chains as 6f38d0c on 3500
   generated problems.
