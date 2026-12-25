@@ -74,6 +74,7 @@ BOUNDED = {
     ("dvs_sv", "_type"): "dvs_stack_deep",
     ("dvs_sv", "_val"): "dvs_stack_deep",
     ("dvs_sv", "_bool"): "dvs_stack_deep",
+    ("dvs_sv", "_may_wrap"): "depth cap 4",
     ("dvs_sv", "_mrw_bool"): "dvs_stack_deep",
     ("dvs_sv", "_mrw_src"): "depth cap 8",
     ("dvs_sv", "_mrw_neg"): "depth cap 64",

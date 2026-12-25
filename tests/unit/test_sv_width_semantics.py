@@ -27,7 +27,9 @@ Semantics (what the reference implements)
   - ``<< >>``: the left operand's type (the shift amount is self-determined);
   - comparisons, ``&&``, ``||``, ``!``: ``(1, unsigned)``;
   - unary ``-`` / ``~``: the operand's type; ``?:``: like a binary operator
-    over the two branches.
+    over the two branches;
+  - ``expr_cast(x, w, s)``: ``(w, s)``. Its operand is evaluated at the wider
+    of its own width and ``w``, at its own signedness, whatever the context.
 * A comparison is evaluated in the context ``(max width of both sides, both
   sides signed)``; that context propagates down through the
   context-determined operators. Each operand is first sign- or zero-extended
@@ -126,6 +128,14 @@ class Ite:
         return "(%s ? %s : %s)" % (self.c, self.t, self.e)
 
 
+class Cast:
+    def __init__(self, x, w, s):
+        self.x, self.w, self.s = x, w, s
+
+    def __str__(self):
+        return "%s%d'(%s)" % ("s" if self.s else "u", self.w, self.x)
+
+
 def wrap(v, w, s):
     v &= (1 << w) - 1
     if s and v >> (w - 1):
@@ -172,6 +182,8 @@ def self_type(n, vt):
         tw, ts = self_type(n.t, vt)
         ew, es = self_type(n.e, vt)
         return max(tw, ew), ts and es
+    if isinstance(n, Cast):
+        return n.w, n.s
     raise AssertionError(n)
 
 
@@ -246,6 +258,10 @@ def val(n, W, S, env, vt):
         return wrap(-a if n.op == UN_NEG else ~a, W, S)
     if isinstance(n, Ite):
         return val(n.t if truth(n.c, env, vt) else n.e, W, S, env, vt)
+    if isinstance(n, Cast):
+        ow, os_ = self_type(n.x, vt)
+        v = val(n.x, max(ow, n.w), os_, env, vt)
+        return wrap(wrap(v, n.w, n.s), W, S)
     raise AssertionError(n)
 
 
@@ -321,6 +337,8 @@ class Case:
         if isinstance(n, Ite):
             return b.expr_ite(self._emit(b, n.c), self._emit(b, n.t),
                               self._emit(b, n.e))
+        if isinstance(n, Cast):
+            return b.expr_cast(self._emit(b, n.x), n.w, n.s)
         raise AssertionError(n)
 
     def build(self, pin=None, with_constraint=True):
@@ -581,11 +599,61 @@ def gen_case(R, single_var_exhaustive=False):
     return Case(vars_, root, nonzero)
 
 
-def _sweep(seed, n, exhaustive=False):
+def gen_cast_case(R):
+    """Casts of operators that wrap, nested, in a context of any width."""
+    vars_ = []
+    for _ in range(2):
+        w, s = R.choice((3, 4, 8)), R.random() < 0.4
+        vars_.append((w, s) + window(R, w, s, 16))
+
+    def const():
+        return Const(R.choice([0, 1, 2, 3, 7, 8, 15, 100, 128, 200, 255, -1]),
+                     is_signed=R.random() < 0.5, width=R.choice([0, 0, 4, 8]))
+
+    def tree(d):
+        if d == 0 or R.random() < 0.15:
+            return Var(R.randrange(2)) if R.random() < 0.8 else const()
+        k = R.random()
+        if k < 0.35:
+            return Cast(tree(d - 1), R.choice((3, 4, 8, 8, 12, 32)),
+                        R.random() < 0.4)
+        if k < 0.45:
+            return Un(R.choice((UN_NEG, UN_INVERT)), tree(d - 1))
+        if k < 0.55:
+            return Ite(Bin(R.choice(CMPS), Var(0), const()),
+                       tree(d - 1), tree(d - 1))
+        if k < 0.65:
+            return Bin(R.choice(SHIFTS), tree(d - 1),
+                       Const(R.choice((1, 2, 5, 8))) if R.random() < 0.7
+                       else tree(d - 1))
+        if k < 0.72:        # a constant divisor: x/0 is not this test's subject
+            return Bin(R.choice((BIN_DIV, BIN_MOD)), tree(d - 1),
+                       Const(R.choice((3, 7, -1)), is_signed=True))
+        return Bin(R.choice((BIN_ADD, BIN_ADD, BIN_SUB, BIN_MUL, BIN_BAND,
+                             BIN_BOR, BIN_BXOR)), tree(d - 1), tree(d - 1))
+
+    e = Cast(tree(2), R.choice((3, 4, 8, 8, 12)), R.random() < 0.4)
+    if R.random() < 0.3:
+        e = Bin(R.choice((BIN_ADD, BIN_SUB, BIN_BXOR)), e, tree(1))
+    k = R.random()
+    if k < 0.6:             # a value it takes, or one just past its width
+        env = [R.randint(lo, hi) for _, _, lo, hi in vars_]
+        vt = {i: v[:2] for i, v in enumerate(vars_)}
+        v = val(e, *self_type(e, vt), env, vt)
+        rhs = Const(v + R.choice((0, 0, 0, 1 << e.w if isinstance(e, Cast)
+                                  else 256)), is_signed=v < 0)
+    else:
+        rhs = const() if k < 0.8 else tree(1)
+    cmp = BIN_EQ if R.random() < 0.6 else R.choice(CMPS)
+    root = Bin(cmp, e, rhs) if R.random() < 0.8 else Bin(cmp, rhs, e)
+    return Case(vars_, root)
+
+
+def _sweep(seed, n, exhaustive=False, gen=None):
     R = random.Random(seed)
     failures = []
     for _ in range(n):
-        case = gen_case(R, single_var_exhaustive=exhaustive)
+        case = gen(R) if gen else gen_case(R, single_var_exhaustive=exhaustive)
         failures += run_case(case, validator_samples=1, R=R)
     return failures
 
@@ -609,6 +677,13 @@ def test_exhaustive_narrow(seed):
 def test_random_sweep(seed):
     """All shapes, widths 4..64, pinned domains for the wide ones."""
     failures = _sweep(seed, 300)
+    assert not failures, _report(failures)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_cast_sweep(seed):
+    """GitHub #4: a cast keeps its operand's wrap in any context."""
+    failures = _sweep(2000 + seed, 300, gen=gen_cast_case)
     assert not failures, _report(failures)
 
 

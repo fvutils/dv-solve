@@ -24,18 +24,12 @@ Rebuild after every C change.
 
 ## Steps
 
-- [ ] **1. #4, wrong answers, first.** `EXPR_CAST` in `_val`, `src/c/dvs_sv.c`
-  (about line 670). When the operand is evaluated at exactly `to_bits`,
-  `_conv` returns it unchanged: its width already fits. The outer `_conv` to a
-  wider context W does the same, so a bare 8-bit ADD sits in a 32-bit
-  comparison and no longer wraps. `8'(a+b) == 260` is SAT with 243 + 17.
-  Tried in a scratch copy: when `vt.w == to_bits && W > vt.w`, make the node
-  with `_mk_cast(E, o, vt.w, to_bits, 0, to_signed)`. All #4 tests, and
-  `test_expr_cast.py`, `test_cdcl_u64.py` and `test_sv_*.py`, passed; the full
-  suite was not run. Check signed casts, other wrapping operators (SUB, MUL,
-  shifts, unary minus) and the other callers of `_conv` for the same loss
-  (`EXPR_SV_CAST` just above), and add cases for what you find. Avoid an extra
-  node where the operand cannot wrap (a variable, a constant).
+- [x] **1. #4, wrong answers, first.** `_conv` in `src/c/dvs_sv.c` now casts
+  a node that can wrap (`_may_wrap`) when it moves to a wider context, so casts
+  and typed division keep their own width. Shift amounts had the same loss
+  (`x >> (a + b)` on bit-blast, `x << (s / -3)` on both engines) and are fixed
+  too. `test_cast_sweep` in `test_sv_width_semantics.py` checks random casts
+  against the reference evaluator.
 - [ ] **2. #3.** `_solver_compile_body`, `src/c/dvs_compile.c` (about line
   6896), returns 0 when `n_vars == 0`, before it reads any constraint. A false
   constant constraint must be unsat, as it is with one variable declared. Also
@@ -59,4 +53,9 @@ Not in scope: B2, B3, B4, B20, B69, B106, B130, B135, B136.
 
 ## Status
 
-Tests written; no fix made yet.
+Step 1 done; steps 2 to 5 are left.
+
+Two tests fail in `tests/unit` for a reason outside this repo:
+`test_e2e.py::TestE2E::test_implication_constraint[native]` and
+`test_if_else_constraint[native]` (`ImplicationConstraint` of the installed
+zuspec package has no `then_body`). Not yet compared with `a326dba`.

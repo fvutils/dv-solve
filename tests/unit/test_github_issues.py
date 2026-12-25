@@ -11,16 +11,14 @@ from dv_solve.builder import SolveProblemBuilder
 from dv_solve.ctx import (
     CompileIncompleteError, CompileUnsatError, SolveCtx, SOLVE_OK, SOLVE_UNSAT)
 from dv_solve.problem import (
-    BIN_ADD, BIN_EQ, BIN_GT, BIN_GTE, BIN_LT, BIN_LTE, BIN_OR)
+    BIN_ADD, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE, BIN_LSHIFT, BIN_LT, BIN_LTE,
+    BIN_OR, BIN_RSHIFT, BIN_SDIV)
 
 BIG = 0xB3A4000000000000      # bit 63 set
 
 ISSUE3 = pytest.mark.xfail(
     strict=True, raises=AssertionError,
     reason="#3: a problem with no variables ignores its constraints")
-ISSUE4 = pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="#4: a cast to its operand's width is lost in a wider context")
 ISSUE5 = pytest.mark.xfail(
     strict=True, raises=CompileIncompleteError,
     reason="#5: CDCL does not compile expr_sum with a constant result")
@@ -93,9 +91,9 @@ def test_3_constant_constraint(engine, n_vars, lhs, rhs, want):
 
 @engines
 @pytest.mark.parametrize("k,k_width,lo,want", [
-    pytest.param(4, 0, 10, SOLVE_OK, marks=ISSUE4),     # as reported
-    pytest.param(4, 32, 10, SOLVE_OK, marks=ISSUE4),
-    pytest.param(260, 32, 0, SOLVE_UNSAT, marks=ISSUE4),  # a wrong model
+    (4, 0, 10, SOLVE_OK),     # as reported
+    (4, 32, 10, SOLVE_OK),
+    (260, 32, 0, SOLVE_UNSAT),  # a wrong model
     (4, 8, 10, SOLVE_OK),
     (200, 32, 10, SOLVE_OK),
 ])
@@ -111,6 +109,29 @@ def test_4_cast_of_a_sum(engine, k, k_width, lo, want):
     if want == SOLVE_OK:
         x, y = ctx.get_value(0), ctx.get_value(1)
         assert (x + y) & 255 == k and x >= lo
+
+
+@engines
+@pytest.mark.parametrize("shape,want", [
+    ("sdiv", SOLVE_UNSAT), ("shift", SOLVE_OK), ("shift_signed", SOLVE_OK)])
+def test_4_a_narrow_operator_in_a_wider_context(engine, shape, want):
+    """The same loss, without a cast: x is s8 -128, y is u3 4."""
+    b = SolveProblemBuilder()
+    b.add_var(0, 8, True, -128, -128)
+    b.add_var(1, 3, False, 4, 4)
+    x, y = b.expr_var(0), b.expr_var(1)
+    if shape == "sdiv":             # -128 / -1 is -128 at 8 bits, never 128
+        e = b.expr_binary(BIN_SDIV, x, b.expr_const(-1, True, 8))
+        k = b.expr_const(128, width=32, is_signed=True)
+    elif shape == "shift":          # the amount y + y is 0 at 3 bits
+        e = b.expr_binary(BIN_RSHIFT, b.expr_const(5), b.expr_binary(BIN_ADD, y, y))
+        k = b.expr_const(5)
+    else:                           # the amount -128 / -64 is a signed 2
+        e = b.expr_binary(BIN_LSHIFT, b.expr_const(1),
+                          b.expr_binary(BIN_DIV, x, b.expr_const(-64, True)))
+        k = b.expr_const(4)
+    b.add_constraint(b.expr_binary(BIN_EQ, e, k))
+    assert _verdict(b, engine)[1] == want
 
 
 # ---- #5: $countones and sum with a constant result ------------------------
