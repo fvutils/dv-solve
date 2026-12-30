@@ -1,8 +1,9 @@
 # dv-solve 0.11.0: release notes for the maintainer
 
-Written 2026-12-23, updated 2026-12-25. Everything is in local commits on
-`main`, on top of a326dba (0.10.0), which is still the tip of upstream `main`.
-Nothing has been pushed, tagged or published.
+Written 2026-12-23, updated 2026-12-30. On top of a326dba (0.10.0), which is
+still the tip of upstream `main`. The work is on the side branch `release-0.11.0`,
+with GitHub pull request 10 for CI. `main` has not been pushed, and nothing is
+tagged or published.
 
 "0.10.0" below is a clean build of a326dba, and "0.11.0" is this branch. Both
 are Release builds, timed on the same host with one process running at a time.
@@ -97,22 +98,23 @@ git push https://github.com/fvutils/dv-solve v0.11.0
 |---|---|---|
 | Forgejo Test | any pushed branch | Linux x86_64: all suites and the step-checker build |
 | Forgejo CI | any pushed branch | no internal host names; no new publisher |
-| GitHub Test | pull request, `main` | the same suites on Linux x86_64, Linux arm64, macOS arm64; Windows build and C test |
+| GitHub Test | pull request, `main` | the same suites on Linux x86_64, Linux arm64, macOS arm64; on Windows the build, a C test and the unit suite |
 | GitHub Build wheels | pull request, tag | every wheel builds; published only from a tag |
 
-Two checks can be red for reasons that 0.10.0 already has:
+One check can be red for a reason that 0.10.0 already has:
 
-- **GitHub Test, windows-x86_64, "Python unit tests"** fails on 0.10.0 too. One
-  test, `test_tree_kinds_agree_with_the_oracle`, needs more than the 300 s
-  limit, and the limit ends the whole run about 6% of the way in. So most unit
-  tests have not been running on Windows, and this pull request will not run
-  them either. Look at the build and C test steps of that job instead. A smaller
-  case list for that test would fix it.
 - **The nightly soundness campaign** can report a `protocol` failure:
   `ctx.pin()` sometimes refuses a legal value, and the next solve then ignores
   the pin. It turned up in 5 of about 17900 problems, and 0.10.0 does the same
   on each of them. A nightly run tries many more problems than that, so expect it
   to be red with or without this work.
+
+The Windows unit suite was red on 0.10.0 as well: one case of
+`test_tree_kinds_agree_with_the_oracle` takes minutes, over the job's 300 s limit,
+which ended the whole run at 6%. That case is now a test of its own, skipped on
+Windows. The first full run there (7453436) had 1966 passes and 4 failures, all in
+the tests: a path written with `/`, and three uses of `problem_smt2`, which is
+POSIX only.
 
 On 0.10.0 the macOS job was also cancelled once, because GitHub had no runner
 free. Rerun it if that happens.
@@ -136,7 +138,12 @@ Three problems that merged without a conflict were found and fixed:
 
 ## Tests
 
-Run on 28c878e, the last commit that changes code. One test failed there: it lists
+On 211ac12, the last commit that changes code: unit suite (without `test_arrange`)
+2679 passed, 5 skipped, 0 failed; the other tests of `test_arrange` pass; ctest 58
+of 58; formal 9396 passed, 0 failed; soundness campaign 168 problems, no failure.
+It also builds with clang 18: ctest passes there too (tried on 666846f).
+
+The table is for 28c878e, before that. One test failed there: it lists
 every recursive function, and two new, bounded ones were missing. The next commit
 adds them.
 
@@ -256,12 +263,13 @@ model was checked. The second set has other seeds, 90 of its 120 new.
   allocations gained nothing measurable, so this is left.
 - 28c878e finds the same chains as before, except for 1 in 3000 random problems, where
   an optional extra chain is no longer added. The answers are the same on all.
-- **Two table walks of the second set compile in 12.3 ms instead of 0.05-0.11 ms.** The
-  code before 28c878e does the same. `DVS_FC_OFF` and `DVS_TC_OFF` do not help;
-  `DVS_TABLE_REACH=0` does. Cut down, the slow part is three if/else chains selected
-  by 16-bit variables with no tighter range, about 1 ms each. The likely cause, not
-  confirmed, is a table over all 65536 values.
-- Apart from those two, the worst compile is about 2.5x (24 to 60 us).
+- Two table walks of the second set took 12.3 ms to compile instead of 0.05-0.11 ms.
+  Fixed in 211ac12: both now take under 0.04 ms. An if/else chain on a 16-bit variable became a table of 65536 rows,
+  because a bound on the variable was not applied until after the table was built.
+  Bounds now come first, and a large table with few arms is not built. Table walks on
+  33 to 64 bits, whose variables now get a table at all, solve at about 0.6x the time
+  of the commit before (9 problems).
+- Apart from those two, on 28c878e, the worst compile is about 2.5x (24 to 60 us).
 - One problem of the second set solves 2.3 times slower (0.40 to 0.94 ms).
 - One problem that 0.10.0 proved to have no solution is now given up on. Another
   went from given up to solved.
@@ -313,7 +321,6 @@ chain pass was spending time on constraints that could never form a chain.
 | simbench dist.randc_enum | 7.7 -> 8.0 us, 1.04x | not looked at |
 | seqgen desc:ite 1000:64 | about 0.13 s more compile | the pass looks, finds no chain |
 | wide implication chains | 1.1x compile; 1.3x, 5-6 us, where a chain is found | the chain pass |
-| if/else chains on an unbounded 16-bit variable | up to 12 ms more compile (2 of 720 problems) | table walks, see "Wide variables" |
 
 `DVS_FC_OFF=1` in the environment turns off the general chain pass and
 `DVS_TC_OFF=1` the table one. Both are internal debugging switches.
@@ -334,8 +341,9 @@ chain pass was spending time on constraints that could never form a chain.
 
 - `test_dist_quality`, `test_e2e`, `test_partitioner`: they need scipy or
   zuspec.be, which are not installed here.
-- Wheels for manylinux, aarch64, macOS and Windows. The new C code has not been
-  compiled with clang or MSVC. gcc's `-Wpedantic -Wvla` finds no kind of
+- On 211ac12: the seqgen and mesh tables, simbench and the repo's perf suites. A
+  sample of 70 wide problems was timed against 0.10.0 and the commit before.
+- gcc's `-Wpedantic -Wvla` finds no kind of
   non-standard code in it that 0.10.0 does not have.
 
 ## Backup branches

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import random
+import sys
 
 import pytest
 
@@ -26,6 +27,10 @@ _lib.dvs_problem_parse_text.argtypes = [
 STATES = [(0, 0), (1, 0), (0, 1), (1, 1)]
 EDGES = [(0, 0, 1), (1, 1, 0), (2, 0, 3), (3, 1, 2),
          (0, 2, 2), (2, 3, 0), (1, 2, 3), (3, 3, 1)]
+
+
+# dv_solve.oracle.problem_smt2 writes through the C library's FILE: POSIX only
+_POSIX_EXPORT = pytest.mark.skipif(sys.platform == "win32", reason="problem_smt2 is POSIX only")
 
 
 def _build(L=3, edges=EDGES, label_ref=None, pins=(), soft=False):
@@ -294,6 +299,7 @@ def test_reach_model_check_evaluates_the_walk():
     assert _truth(ctx, buf, b.reach_ref) == 0
 
 
+@_POSIX_EXPORT
 def test_reach_smt2_export_is_the_expansion():
     import subprocess
     from dv_solve.oracle import problem_smt2
@@ -370,6 +376,7 @@ def _reach_text(w, signed, state):
     return problem_smt2(buf)
 
 
+@_POSIX_EXPORT
 def test_reach_smt2_text_compares_wide_layers_at_full_width():
     # At 64 bits, v0 = 2^64 + 5 would pass for the state 5.
     text = _reach_text(65, False, 5)
@@ -383,6 +390,7 @@ def test_reach_smt2_text_compares_wide_layers_at_full_width():
     assert "(= ((_ zero_extend 16) v0) (_ bv5 64))" in _reach_text(48, False, 5)
 
 
+@_POSIX_EXPORT
 def test_reach_smt2_text_of_65_bits_has_the_right_answer():
     import subprocess
     from dv_solve._resolve import find_smt2_exe

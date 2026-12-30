@@ -47,7 +47,7 @@ time_t time(time_t *p) { time_t v = next(); if (p) *p = v; return v; }
 
 def test_only_reporting_reads_the_clock():
     pat = re.compile(r"\b(clock_gettime|gettimeofday|clock|time)\s*\(\s*(CLOCK_|NULL|&|\))")
-    found = {str(p.relative_to(_SRC)) for p in _SRC.rglob("*.c")
+    found = {p.relative_to(_SRC).as_posix() for p in _SRC.rglob("*.c")
              if not {"sat", "compat"} & set(p.relative_to(_SRC).parts)
              and pat.search(p.read_text(encoding="utf-8", errors="replace"))}
     assert found <= set(_REPORTING), "new clock reads: %s" % sorted(found - set(_REPORTING))
