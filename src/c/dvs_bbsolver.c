@@ -4957,6 +4957,7 @@ static int _solve_with_sim(dvs_bbsolver_t *S) {
             }
         } else if (!answered) {
             winner = "sweep";
+            dvs_work_charge(work / 32);   /* about 0.6 ns a gate evaluation */
             rc = _sim_result(S, sim, arg.verdict);
         }
     }
@@ -5136,6 +5137,10 @@ int dvs_bbsolver_prepare(dvs_bbsolver_t *S, uint64_t seed) {
 
 int dvs_bbsolver_is_incremental(const dvs_bbsolver_t *S) {
     return (S && S->sat) ? dvs_sat_is_incremental(S->sat) : 0;
+}
+
+int dvs_bbsolver_gave_up(const dvs_bbsolver_t *S) {
+    return S && !S->too_deep && !S->had_unsupported && !S->had_error;
 }
 
 const char *dvs_bbsolver_unknown_reason(const dvs_bbsolver_t *S) {

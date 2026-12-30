@@ -30,7 +30,6 @@
  */
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
 #include "dv_solve.h"
 #include "dvs_capture.h"
 #include "dvs_problem.h"
@@ -43,6 +42,7 @@
 #include "dvs_narrow.h"
 #include "dvs_bv.h"
 #include "dvs_sv.h"
+#include "dvs_thread.h"
 
 struct dvs_handle_s {
     dvs_problem_t *p;          /* the copied image                          */
@@ -559,7 +559,9 @@ static int solve_once(dvs_handle_t *h, const dvs_ref_t *refs, uint64_t seed) {
     o.use_phase_save = 1;
     o.fair_pick = 1;
     o.canonical = (uint8_t)h->canonical;
+    const uint64_t w0 = dvs_ctx_work_base(h->ctx), c0 = h->ctx->conflict_count;
     dvs_result_t res = dvs_solver_solve(h->ctx, &o);
+    dvs_work_charge(dvs_ctx_work_since(h->ctx, w0, c0));
     if (res == DVS_SOLVE_UNSAT) return DVS_RANDOMIZE_UNSAT;
     /* The search's trail outgrew its memory cap: too large, not an error. */
     if (res == DVS_SOLVE_TIMEOUT && h->ctx->bail_reason == DVS_BAIL_TRAIL)
@@ -774,6 +776,8 @@ static int wide_try(dvs_handle_t *h, const uint8_t *keep, int excl, const fact_t
     if (again) dvs_bbsolver_set_resample(bb, 1);
     int rc = dvs_bbsolver_check(bb, seed);
     if (rc != DVS_BB_SAT) {
+        /* UNKNOWN is left to a search that stopped, which gave up */
+        if (rc == DVS_BB_UNKNOWN && !dvs_bbsolver_gave_up(bb)) rc = DVS_BB_ERROR;
         dvs_bbsolver_free(bb);
         free(q);
         return rc;
@@ -1310,10 +1314,11 @@ static int wide_solve(dvs_handle_t *h, const dvs_ref_t *refs, uint64_t seed) {
         }
     }
     if (h->wrc != DVS_BB_SAT && h->wrc != DVS_BB_UNSAT) {
+        const int gave_up = h->wrc == DVS_BB_UNKNOWN;
         wide_drop(h);
         h->wrc = 0;
         h->wkeep_ok = 0;
-        return DVS_RANDOMIZE_ERROR;
+        return gave_up ? DVS_RANDOMIZE_GAVE_UP : DVS_RANDOMIZE_ERROR;
     }
     memcpy(h->wkey, h->wcur, nk * sizeof *h->wkey);
     if (h->wrc == DVS_BB_UNSAT) return DVS_RANDOMIZE_UNSAT;
@@ -1754,6 +1759,10 @@ out:
     return rc;
 }
 
+/* What copying and compiling a problem costs, per byte of its image, beside
+ * the solve's own charge (measured: about 46 ns). */
+#define PROBE_WORK_PER_BYTE 2u
+
 /* The call c copies on a new handle of h's problem with only the
  * constraints c->keep marks, and variable `var` (UINT32_MAX: none) in
  * [lo, hi]. Nothing of the caller's is written. */
@@ -1783,6 +1792,7 @@ static int probe_in(const dvs_handle_t *h, call_copy_t *c, uint64_t seed, uint32
     free(p);
     if (!ph) return DVS_RANDOMIZE_ERROR;
     if (h->engine != DVS_ENGINE_AUTO) dvs_handle_set_engine(ph, h->engine);
+    dvs_work_charge(PROBE_WORK_PER_BYTE * (uint64_t)size);
     if (c->sizes) memcpy(c->sz, c->sizes, h->p->n_arrays * sizeof *c->sz);
     int rc = run(c->kind, ph, c->r, c->sizes ? c->sz : NULL,
                  c->kind == DVS_CAP_ARRAYS ? c->ar : NULL, NULL, seed);
@@ -1794,11 +1804,12 @@ static int probe(const dvs_handle_t *h, call_copy_t *c, uint64_t seed) {
     return probe_in(h, c, seed, UINT32_MAX, 0, 0);
 }
 
-static double now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
+/* A budget of `ms` as the work this thread may have done when it is spent; 0:
+ * no limit. Counted, not timed, so an explanation is the same on every run. */
+static uint64_t budget_end(uint32_t ms) {
+    return ms ? dvs_work_charged() + (uint64_t)ms * DVS_WORK_PER_MS : 0;
 }
+static int spent(uint64_t end) { return end && dvs_work_charged() > end; }
 
 int dvs_explain_unsat(dvs_handle_t *h, const dvs_ref_t *refs, const uint32_t *sizes,
                       const dvs_array_ref_t *arrays, uint64_t seed, uint32_t budget_ms,
@@ -1811,7 +1822,7 @@ int dvs_explain_unsat(dvs_handle_t *h, const dvs_ref_t *refs, const uint32_t *si
     int res = DVS_EXPLAIN_ERROR;
     uint8_t *used = calloc(h->n_user + 1, 1);  /* in a conflict found */
     if (!used) goto out;
-    const double deadline = budget_ms ? now_ms() + budget_ms : 0;
+    const uint64_t end = budget_end(budget_ms);
     dvs_capture_enter();  /* the probes' calls are not recorded */
     int rc = probe(h, &c, seed);
     if (rc != DVS_RANDOMIZE_UNSAT) {
@@ -1828,7 +1839,7 @@ int dvs_explain_unsat(dvs_handle_t *h, const dvs_ref_t *refs, const uint32_t *si
             int out_of_time = 0;
             for (uint32_t id = 1; id <= h->n_user; id++) {
                 if (!c.keep[id]) continue;
-                if (deadline && now_ms() > deadline) {
+                if (spent(end)) {
                     res = DVS_EXPLAIN_PARTIAL;
                     out_of_time = 1;
                     break;
@@ -1855,7 +1866,7 @@ int dvs_explain_unsat(dvs_handle_t *h, const dvs_ref_t *refs, const uint32_t *si
             }
             if (out_of_time) break;
             for (uint32_t id = 1; id <= h->n_user; id++) c.keep[id] = !used[id];
-            if ((deadline && now_ms() > deadline) || probe(h, &c, seed) != DVS_RANDOMIZE_UNSAT)
+            if (spent(end) || probe(h, &c, seed) != DVS_RANDOMIZE_UNSAT)
                 break;
         }
     }
@@ -1886,7 +1897,7 @@ int dvs_explain_range(dvs_handle_t *h, const dvs_ref_t *refs, const uint32_t *si
         if (ids[i] < 1 || ids[i] > h->n_user) goto out;
         c.keep[ids[i]] = 1;
     }
-    const double deadline = budget_ms ? now_ms() + budget_ms : 0;
+    const uint64_t end = budget_end(budget_ms);
     dvs_capture_enter();
     rc = probe(h, &c, seed);
     if (rc == DVS_RANDOMIZE_OK) {
@@ -1899,7 +1910,7 @@ int dvs_explain_range(dvs_handle_t *h, const dvs_ref_t *refs, const uint32_t *si
         const dvs_ref_t *rf = &c.r[var];
         const uint64_t found = (uint64_t)ref_read(rf, ref_bytes(rf)) - base;
         uint64_t least = found, from = 0;  /* none below `from`; `from` is exact once at least */
-        while (from < least && !(deadline && now_ms() > deadline)) {
+        while (from < least && !spent(end)) {
             const uint64_t mid = from + (least - from) / 2;
             int r = probe_in(h, &c, seed, var, (int64_t)(base + from), (int64_t)(base + mid));
             if (r == DVS_RANDOMIZE_OK)
@@ -1910,7 +1921,7 @@ int dvs_explain_range(dvs_handle_t *h, const dvs_ref_t *refs, const uint32_t *si
                 break;
         }
         uint64_t most = found, to = top;  /* none above `to`, exact once at most */
-        while (most < to && !(deadline && now_ms() > deadline)) {
+        while (most < to && !spent(end)) {
             const uint64_t mid = to - (to - most) / 2;
             int r = probe_in(h, &c, seed, var, (int64_t)(base + mid), (int64_t)(base + to));
             if (r == DVS_RANDOMIZE_OK)

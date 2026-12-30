@@ -800,7 +800,9 @@ enum {
  * numbered has none to remove: its calls are DVS_EXPLAIN_NOT_UNSAT unless
  * that holds.
  *
- * @param budget_ms  stop removing constraints after this long; 0: no limit.
+ * @param budget_ms  stop removing constraints after about this long; 0: no
+ *                   limit. Counted in work, not read off a clock, so the same
+ *                   call always gives the same answer.
  * @param ids        2 * dvs_handle_n_constraints(h) entries (NULL if none):
  *                   receives the ids of each conflict, ascending, with a 0
  *                   between two conflicts.
@@ -821,7 +823,8 @@ DVS_API int dvs_explain_unsat(dvs_handle_t *h, const dvs_ref_t *refs, const uint
  * up, the range is wider than that, but takes in every value that holds.
  * Nothing of the caller's is written.
  *
- * @param budget_ms  stop halving after this long; 0: no limit.
+ * @param budget_ms  stop halving after about this long, counted in work; 0: no
+ *                   limit.
  * @param lo, hi     receive the range on DVS_RANDOMIZE_OK.
  * @return  DVS_RANDOMIZE_OK; DVS_RANDOMIZE_UNSAT if the constraints cannot
  *          all hold; DVS_RANDOMIZE_ERROR for bad arguments, an id out of

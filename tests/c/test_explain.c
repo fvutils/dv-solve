@@ -3,13 +3,20 @@
  * set when only an all-different fails; a size call whose probes find sizes
  * too large; objects solved together; nothing written back; a call that
  * solves is not explained. dvs_explain_range: the range some constraints
- * allow a variable, unsigned and signed. Problems are EXPLICIT, as Verilator
- * builds them. */
+ * allow a variable, unsigned and signed. Values over 64 bits; a search that
+ * gives up; a budget. Problems are EXPLICIT, as Verilator builds them. */
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "dv_solve.h"
+
+#ifdef _WIN32
+#define SETENV(k, v) _putenv_s(k, v)
+#else
+#define SETENV(k, v) setenv(k, v, 1)
+#endif
 
 static int failures = 0;
 #define CHECK(c) do { if (!(c)) { \
@@ -257,6 +264,104 @@ static void check_parts(void) {
     dvs_handle_free(C);
 }
 
+/* x, y of 128 bits and z of 8. 1: x > 5 * 2^64; 2: z < 5; 3: x < 3 * 2^64;
+ * 4: z > 10; 5: x != 9 -> {2, 4} and {1, 3}, also beside a soft constraint
+ * and a dist, which are in no conflict. */
+static dvs_expr_t c128(uint64_t hi, uint64_t lo) {
+    const uint64_t l[2] = {lo, hi};
+    return dvs_builder_expr_const_wide(B, 2, l, 128, 0);
+}
+static dvs_ref_t ref128(uint32_t *addr) {
+    dvs_ref_t r = {0};
+    r.addr = addr;
+    r.width = 128;
+    r.layout = DVS_REF_WORDS;
+    return r;
+}
+static void check_wide(int with) {
+    begin();
+    dvs_builder_add_var(B, 0, 128, 0, 0, INT64_MAX);
+    dvs_builder_add_var(B, 1, 8, 0, 0, 255);
+    dvs_builder_add_constraint(B, bin(DVS_BIN_GT, var(0), c128(5, 0)));
+    dvs_builder_add_constraint(B, bin(DVS_BIN_LT, var(1), c8(5)));
+    dvs_builder_add_constraint(B, bin(DVS_BIN_LT, var(0), c128(3, 0)));
+    dvs_builder_add_constraint(B, bin(DVS_BIN_GT, var(1), c8(10)));
+    dvs_builder_add_constraint(B, bin(DVS_BIN_NEQ, var(0), c128(0, 9)));
+    if (with == 1) dvs_builder_add_soft_constraint(B, bin(DVS_BIN_EQ, var(1), c8(3)), 0);
+    if (with == 2) {
+        dvs_dist_entry_t e[2];
+        memset(e, 0, sizeof e);
+        e[0].hi = 4;
+        e[1].lo = 20;
+        e[1].hi = 30;
+        e[0].weight = e[1].weight = 1;
+        dvs_builder_add_dist(B, 1, 2, e);
+    }
+    dvs_handle_t *h = finish();
+    CHECK(h != NULL);
+    if (!h) return;
+    uint32_t x[4] = {1, 2, 3, 4}, ids[10], n = 0;
+    uint8_t z = 9;
+    dvs_ref_t refs[2] = {ref128(x), ref8(&z)};
+    CHECK(dvs_randomize(h, refs, NULL, 1) == DVS_RANDOMIZE_UNSAT);
+    CHECK(dvs_explain_unsat(h, refs, NULL, NULL, 1, 0, ids, &n) == DVS_EXPLAIN_MINIMAL);
+    CHECK(n == 5 && ids[0] == 2 && ids[1] == 4 && ids[2] == 0 && ids[3] == 1 && ids[4] == 3);
+    const uint32_t c4 = 4;
+    int64_t lo = 0, hi = 0;
+    CHECK(dvs_explain_range(h, refs, NULL, NULL, 1, 0, &c4, 1, 1, &lo, &hi) == DVS_RANDOMIZE_OK);
+    CHECK(lo == 11 && hi == 255);
+    CHECK(x[0] == 1 && x[3] == 4 && z == 9);
+    dvs_handle_free(h);
+}
+
+/* A search over 64 bits that stops at its limit gave up; it is no error. */
+static void check_wide_gave_up(void) {
+    begin();
+    dvs_builder_add_var(B, 0, 128, 0, 0, INT64_MAX);
+    dvs_builder_add_var(B, 1, 128, 0, 0, INT64_MAX);
+    /* x * y == 4294967291 * 4294967279, both factors over 1 and in 33 bits */
+    dvs_builder_add_constraint(B, bin(DVS_BIN_EQ, bin(DVS_BIN_MUL, var(0), var(1)),
+                                      c128(0, 4294967291ull * 4294967279ull)));
+    for (uint32_t v = 0; v < 2; v++) {
+        dvs_builder_add_constraint(B, bin(DVS_BIN_GT, var(v), c128(0, 1)));
+        dvs_builder_add_constraint(B, bin(DVS_BIN_LT, var(v), c128(0, 1ull << 33)));
+    }
+    dvs_handle_t *h = finish();
+    CHECK(h != NULL);
+    if (!h) return;
+    uint32_t x[4] = {0}, y[4] = {0};
+    dvs_ref_t refs[2] = {ref128(x), ref128(y)};
+    SETENV("DV_BB_MAX_CONFLICTS", "1");
+    CHECK(dvs_randomize(h, refs, NULL, 1) == DVS_RANDOMIZE_GAVE_UP);
+    SETENV("DV_BB_MAX_CONFLICTS", "");
+    dvs_handle_free(h);
+}
+
+/* x0 < x1 < ... < x59 < x0: more solves than 1 ms of work pays for, so the
+ * answer is partial, and the same each time. */
+static void check_budget(void) {
+    enum { N = 60 };
+    begin();
+    for (uint32_t i = 0; i < N; i++) dvs_builder_add_var(B, i, 8, 0, 0, 255);
+    for (uint32_t i = 0; i < N; i++)
+        dvs_builder_add_constraint(B, bin(DVS_BIN_LT, var(i), var((i + 1) % N)));
+    for (uint32_t i = 0; i < N; i++)
+        dvs_builder_add_constraint(B, bin(DVS_BIN_NEQ, var(i), c8(7)));
+    dvs_handle_t *h = finish();
+    CHECK(h != NULL);
+    if (!h) return;
+    uint8_t x[N] = {0};
+    dvs_ref_t refs[N];
+    for (uint32_t i = 0; i < N; i++) refs[i] = ref8(&x[i]);
+    uint32_t a[4 * N], b[4 * N], na = 0, nb = 0;
+    CHECK(dvs_explain_unsat(h, refs, NULL, NULL, 1, 1, a, &na) == DVS_EXPLAIN_PARTIAL);
+    CHECK(dvs_explain_unsat(h, refs, NULL, NULL, 1, 1, b, &nb) == DVS_EXPLAIN_PARTIAL);
+    CHECK(na > N && na == nb && !memcmp(a, b, na * sizeof *a));
+    CHECK(dvs_explain_unsat(h, refs, NULL, NULL, 1, 0, a, &na) == DVS_EXPLAIN_MINIMAL);
+    CHECK(na == N);
+    dvs_handle_free(h);
+}
+
 int main(void) {
     check_scalar();
     check_state();
@@ -265,6 +370,9 @@ int main(void) {
     check_size();
     check_unique();
     check_parts();
+    for (int with = 0; with < 3; with++) check_wide(with);
+    check_wide_gave_up();
+    check_budget();
     if (failures) {
         fprintf(stderr, "test_explain: %d failure(s)\n", failures);
         return 1;

@@ -1538,6 +1538,11 @@ Each constraint added with `dvs_builder_add_constraint` has an id: 1, 2, ... in
 the order it was added, across the top level and every foreach. An unsat core
 names the constraints by these ids.
 
+```{c:macro} DVS_HAS_EXPLAIN
+Defined when `dv_solve.h` has the functions of this section and
+{c:enumerator}`DVS_RANDOMIZE_GAVE_UP`.
+```
+
 ```{c:function} uint32_t dvs_handle_n_constraints(const dvs_handle_t *h)
 The number of constraints added with `dvs_builder_add_constraint`: their ids
 are 1 to this. 0 for an image built before constraints were numbered.
@@ -1580,7 +1585,9 @@ Soft constraints, distributions, all-differents and solve order are never in
 a conflict. No conflict with {c:enumerator}`DVS_EXPLAIN_MINIMAL` means those, or
 the STATE values alone, cannot hold.
 
-:param budget_ms: stop removing constraints after this long; 0: no limit.
+:param budget_ms: stop removing constraints after about this long; 0: no
+  limit. Counted in work, not read off a clock, so the same
+  call always gives the same answer.
 :param ids: 2 * {c:func}`dvs_handle_n_constraints` entries (`NULL` if none):
   receives the ids of each conflict, ascending, with a 0 between two
   conflicts.
@@ -1597,7 +1604,8 @@ variable that one reads. Found by halving, with `var` bounded in each solve.
 If the budget runs out, or a solve gives up, the range is wider than that,
 but takes in every value that holds. Nothing of the caller's is written.
 
-:param budget_ms: stop halving after this long; 0: no limit.
+:param budget_ms: stop halving after about this long, counted in work; 0: no
+  limit.
 :param lo: receives the least value on {c:enumerator}`DVS_RANDOMIZE_OK`.
 :param hi: receives the greatest.
 :returns: {c:enumerator}`DVS_RANDOMIZE_OK`; {c:enumerator}`DVS_RANDOMIZE_UNSAT`
