@@ -1031,67 +1031,69 @@ uint32_t prop_add_reification_eq_32(dvs_ctx_t *ctx, uint32_t guard_id,
 /* BitSlice_32:  r = a[hi_bit:lo_bit]                                 */
 /* ------------------------------------------------------------------ */
 
-/* Backward bit-slice support: for r == extract(a, hi, lo) with r fixed to a
- * single value v, the bits [lo,hi] of a must equal v. These helpers compute the
- * tightest bound on the operand a within [alo,ahi] consistent with that
- * (all-unsigned arithmetic). Without backward propagation the operand is left
- * free, and because a forward-only slice is not bounds-consistent the search's
- * domain-bisection can wrongly report UNSAT (BUG-2). Exhaustively validated
- * against brute force for widths <= 10 by tests/unit/test_bitslice_backward.py. */
+/* Bit-slice support: for r == a[hi:lo] with r in [rl,rh], the nearest values
+ * of a inside [alo,ahi] whose slice lies in that range (all-unsigned
+ * arithmetic). Values of a with equal bits above `hi` form a group, in which
+ * the slice is monotone, so the answer is in alo's (ahi's) group or the next.
+ * Waiting for r to be one value left a free where r had a few: `a[30:0] +
+ * b[30:0] in [K, K + 5]` with a fixed drew b from its whole range until the
+ * budget was gone. A slice that is not bounds-consistent can also make the
+ * search's domain bisection report a wrong UNSAT (BUG-2). Exhaustively checked
+ * by tests/c/test_prop_exhaustive.c and tests/unit/test_bitslice_backward.py. */
 
-/* Values of `a` whose slice [lo,hi]==v form, within each fixed setting of the
- * bits above `hi`, a contiguous run [group_base, group_base|lomask] where
- * group_base = (high_bits | (v<<lo)) and the free low bits [0,lo) vary. The
- * helpers below walk to the nearest such run. */
-
-/* Smallest a in [alo,ahi] whose slice [lo,hi] == v; *ok=0 if none exists. */
-static uint64_t _slice_min_ge(uint64_t alo, uint64_t ahi,
-                              uint32_t lo, uint32_t hi, uint64_t v, int *ok) {
-    uint32_t sw = hi - lo + 1;
-    uint64_t smask  = ((sw >= 64) ? ~(uint64_t)0 : (((uint64_t)1 << sw) - 1)) << lo;
-    uint64_t lomask = (lo == 0) ? 0 : (((uint64_t)1 << lo) - 1);
-    uint64_t himask = (hi + 1 >= 64) ? 0 : ~(((uint64_t)1 << (hi + 1)) - 1);
-    uint64_t tgt = (v << lo) & smask;
-    uint64_t base = (alo & himask) | tgt;   /* this group's run, low bits = 0 */
-    uint64_t run_hi = base | lomask;
-    uint64_t nlo;
-    if (base >= alo)          nlo = base;   /* whole run is >= alo */
-    else if (run_hi >= alo)   nlo = alo;    /* alo sits inside this run */
-    else {                                  /* run is below alo -> next group up */
-        if (hi + 1 >= 64) { *ok = 0; return 0; }
-        uint64_t nh = (alo >> (hi + 1)) + 1;
-        nlo = (nh << (hi + 1)) | tgt;
+/* Smallest a in [alo,ahi] with a[hi:lo] in [rl,rh]; *ok=0 if none exists. */
+static uint64_t _slice_min_ge(uint64_t alo, uint64_t ahi, uint32_t lo, uint32_t hi,
+                              uint64_t rl, uint64_t rh, int *ok) {
+    const uint32_t up = hi + 1;
+    const uint64_t s = (alo >> lo) & (~(uint64_t)0 >> (63 - (hi - lo)));
+    uint64_t g = up >= 64 ? 0 : alo >> up, x = alo;
+    *ok = 0;
+    if (s < rl || s > rh) {
+        if (s > rh && (up >= 64 || g++ == ~(uint64_t)0 >> up)) return 0;
+        x = (up >= 64 ? 0 : g << up) | (rl << lo);
     }
-    if (nlo > ahi) { *ok = 0; return 0; }
-    *ok = 1; return nlo;
+    *ok = x <= ahi;
+    return x;
 }
 
-/* Largest a in [alo,ahi] whose slice [lo,hi] == v; *ok=0 if none exists. */
-static uint64_t _slice_max_le(uint64_t alo, uint64_t ahi,
-                              uint32_t lo, uint32_t hi, uint64_t v, int *ok) {
-    uint32_t sw = hi - lo + 1;
-    uint64_t smask  = ((sw >= 64) ? ~(uint64_t)0 : (((uint64_t)1 << sw) - 1)) << lo;
-    uint64_t lomask = (lo == 0) ? 0 : (((uint64_t)1 << lo) - 1);
-    uint64_t himask = (hi + 1 >= 64) ? 0 : ~(((uint64_t)1 << (hi + 1)) - 1);
-    uint64_t tgt = (v << lo) & smask;
-    uint64_t base = (ahi & himask) | tgt;   /* this group's run, low bits = 0 */
-    uint64_t run_hi = base | lomask;
-    uint64_t nhi;
-    if (run_hi <= ahi)        nhi = run_hi;  /* whole run is <= ahi */
-    else if (base <= ahi)     nhi = ahi;     /* ahi sits inside this run */
-    else {                                   /* run is above ahi -> next group down */
-        uint64_t hh = (hi + 1 >= 64) ? 0 : (ahi >> (hi + 1));
-        if (hh == 0) { *ok = 0; return 0; }
-        hh -= 1;
-        nhi = (hh << (hi + 1)) | tgt | lomask;
+/* Largest a in [alo,ahi] with a[hi:lo] in [rl,rh]; *ok=0 if none exists. */
+static uint64_t _slice_max_le(uint64_t alo, uint64_t ahi, uint32_t lo, uint32_t hi,
+                              uint64_t rl, uint64_t rh, int *ok) {
+    const uint32_t up = hi + 1;
+    const uint64_t s = (ahi >> lo) & (~(uint64_t)0 >> (63 - (hi - lo)));
+    uint64_t g = up >= 64 ? 0 : ahi >> up, x = ahi;
+    *ok = 0;
+    if (s < rl || s > rh) {
+        if (s < rl && g-- == 0) return 0;
+        x = (up >= 64 ? 0 : g << up) | (rh << lo) | (((uint64_t)1 << lo) - 1);
     }
-    if (nhi < alo) { *ok = 0; return 0; }
-    *ok = 1; return nhi;
+    *ok = x >= alo;
+    return x;
 }
 
-/* Tighten operand `aid` from a singleton result `v` for slice [lo,hi]. Applies
+/* a's bounds as the unsigned numbers the slice is taken of. alo/ahi are raw
+ * 64-bit patterns: one of an unsigned 64-bit a above INT64_MAX reads as
+ * negative in int64 and is valid (rejecting it left `v[63:63] == 1` a wrong
+ * unsat, B6); any other negative bound is a real negative value. */
+static int _slice_range_ok(const Variable *av, int64_t alo, int64_t ahi) {
+    if (!(av->flags & VAR_SIGNED) && av->width >= 64) return (uint64_t)alo <= (uint64_t)ahi;
+    return alo >= 0 && alo <= ahi;
+}
+
+/* Tighten result `rid` of slice [lo,hi] from the operand's bounds, when all of
+ * [alo,ahi] agrees above `hi`: the slice is monotone there. */
+static PropResult _bit_slice_forward(dvs_ctx_t *ctx, uint32_t rid, const Variable *av,
+                                     uint32_t lo, uint32_t hi, int64_t alo, int64_t ahi) {
+    const uint64_t l = (uint64_t)alo, h = (uint64_t)ahi, m = ~(uint64_t)0 >> (63 - (hi - lo));
+    if (!_slice_range_ok(av, alo, ahi) || (hi < 63 && l >> (hi + 1) != h >> (hi + 1)))
+        return PROP_OK;
+    PropResult r = ctx_tighten_lb64(ctx, rid, (int64_t)((l >> lo) & m));
+    return r != PROP_OK ? r : ctx_tighten_ub64(ctx, rid, (int64_t)((h >> lo) & m));
+}
+
+/* Tighten operand `aid` from a result in [rl,rh] for slice [lo,hi]. Applies
  * only for a non-negative (unsigned-interpretable) operand interval, or to a
- * slice of the whole of a signed operand, which fixes it.
+ * slice of the whole of a signed operand, which a single value fixes.
  *
  * The `DV_NO_BITSLICE_BACKWARD` env var (read once) disables this backward
  * pruning, leaving the propagator forward-only. That is a *test knob*: with
@@ -1101,24 +1103,16 @@ static uint64_t _slice_max_le(uint64_t alo, uint64_t ahi,
  * correct solver returns the same SAT/UNSAT either way — only on how much work
  * the search does. Not for production use. */
 static PropResult _bit_slice_backward(dvs_ctx_t *ctx, uint32_t aid,
-                                      uint32_t lo, uint32_t hi, uint64_t v,
+                                      uint32_t lo, uint32_t hi, uint64_t rl, uint64_t rh,
                                       int64_t alo, int64_t ahi) {
     static int disabled = -1;
     if (disabled < 0) disabled = getenv("DV_NO_BITSLICE_BACKWARD") ? 1 : 0;
     if (disabled) return PROP_OK;
-    /* alo/ahi are raw 64-bit bound patterns. For an UNSIGNED width>=64 source a
-     * bound above INT64_MAX (e.g. a full-range hi = 2^64-1) reads as negative in
-     * int64 — that is a valid unsigned value, not a malformed bound. The slice
-     * math below is purely unsigned (_slice_min_ge/_max_le take uint64_t), so it
-     * is correct across the full range; only reject a genuinely inverted domain.
-     * For a signed source (or a narrow unsigned var with a negative *intermediate*
-     * bound) a negative pattern is real and the unsigned slice logic doesn't
-     * apply, so bail as before. Fixes B6: `((_ extract 63 63) v) == 1` on a
-     * 64-bit unsigned v used to bail here (ahi = -1) → v never forced to bit 63
-     * → wrong `unsat`. */
     const Variable *av = &ctx->vars[aid];
     PropResult r;
     if ((av->flags & VAR_SIGNED) && lo == 0 && hi + 1 == av->width) {
+        const uint64_t v = rl;
+        if (rl != rh) return PROP_OK;
         /* The whole of a signed operand, read unsigned: v is its two's
          * complement, so the operand is fixed, negative or not. */
         int64_t x = hi < 63 && ((v >> hi) & 1) ? (int64_t)(v - ((uint64_t)1 << (hi + 1)))
@@ -1126,15 +1120,10 @@ static PropResult _bit_slice_backward(dvs_ctx_t *ctx, uint32_t aid,
         if ((r = ctx_tighten_lb64(ctx, aid, x)) != PROP_OK) return r;
         return ctx_tighten_ub64(ctx, aid, x);
     }
-    int wide_unsigned = !(av->flags & VAR_SIGNED) && av->width >= 64;
-    if (wide_unsigned) {
-        if ((uint64_t)alo > (uint64_t)ahi) return PROP_OK;
-    } else {
-        if (alo < 0 || ahi < 0 || (uint64_t)alo > (uint64_t)ahi) return PROP_OK;
-    }
+    if (rl > rh || !_slice_range_ok(av, alo, ahi)) return PROP_OK;
     int ok1, ok2;
-    uint64_t nlo = _slice_min_ge((uint64_t)alo, (uint64_t)ahi, lo, hi, v, &ok1);
-    uint64_t nhi = _slice_max_le((uint64_t)alo, (uint64_t)ahi, lo, hi, v, &ok2);
+    uint64_t nlo = _slice_min_ge((uint64_t)alo, (uint64_t)ahi, lo, hi, rl, rh, &ok1);
+    uint64_t nhi = _slice_max_le((uint64_t)alo, (uint64_t)ahi, lo, hi, rl, rh, &ok2);
     if (!ok1 || !ok2) return PROP_CONFLICT;
     if ((r = ctx_tighten_lb64(ctx, aid, (int64_t)nlo)) != PROP_OK) return r;
     if ((r = ctx_tighten_ub64(ctx, aid, (int64_t)nhi)) != PROP_OK) return r;
@@ -1165,20 +1154,11 @@ static PropResult _fire_bit_slice_32(Propagator *self, dvs_ctx_t *ctx) {
         if ((res = ctx_tighten_ub32(ctx, rid, (int32_t)v)) != PROP_OK) return res;
         return PROP_ENTAILED;
     }
-    /* Backward: operand not singleton, but if the slice result is fixed, tighten
-     * the operand's bounds to values whose slice matches. Required for
-     * bounds-consistency and a complete search — see _bit_slice_backward /
-     * BUG-2 (the old forward-only version returned spurious UNSAT). */
-    {
-        int64_t rlo = var_lo64(ctx, &ctx->vars[rid]);
-        int64_t rhi = var_hi64(ctx, &ctx->vars[rid]);
-        if (rlo == rhi) {
-            res = _bit_slice_backward(ctx, aid, bself->lo_bit, bself->hi_bit,
-                                      (uint64_t)rlo, alo, ahi);
-            if (res != PROP_OK) return res;
-        }
-    }
-    return PROP_OK;
+    if ((res = _bit_slice_forward(ctx, rid, &ctx->vars[aid], bself->lo_bit, bself->hi_bit,
+                                  alo, ahi)) != PROP_OK) return res;
+    return _bit_slice_backward(ctx, aid, bself->lo_bit, bself->hi_bit,
+                               (uint64_t)var_lo64(ctx, &ctx->vars[rid]),
+                               (uint64_t)var_hi64(ctx, &ctx->vars[rid]), alo, ahi);
 }
 
 uint32_t prop_add_bit_slice_32(dvs_ctx_t *ctx, uint32_t r_id, uint32_t a_id,
@@ -3854,17 +3834,11 @@ static PropResult _fire_bit_slice_64(Propagator *self, dvs_ctx_t *ctx) {
             }
         }
     }
-    /* Backward bounds-consistency when the slice result is fixed (BUG-2). */
-    {
-        int64_t rlo = var_lo64(ctx, &ctx->vars[rid]);
-        int64_t rhi = var_hi64(ctx, &ctx->vars[rid]);
-        if (rlo == rhi) {
-            r = _bit_slice_backward(ctx, aid, bself->lo_bit, bself->hi_bit,
-                                    (uint64_t)rlo, alo, ahi);
-            if (r != PROP_OK) return r;
-        }
-    }
-    return PROP_OK;
+    if ((r = _bit_slice_forward(ctx, rid, &ctx->vars[aid], bself->lo_bit, bself->hi_bit,
+                                alo, ahi)) != PROP_OK) return r;
+    return _bit_slice_backward(ctx, aid, bself->lo_bit, bself->hi_bit,
+                               (uint64_t)var_lo64(ctx, &ctx->vars[rid]),
+                               (uint64_t)var_hi64(ctx, &ctx->vars[rid]), alo, ahi);
 }
 uint32_t prop_add_bit_slice_64(dvs_ctx_t *ctx, uint32_t r_id, uint32_t a_id,
                                 uint8_t hi_bit, uint8_t lo_bit, uint8_t priority) {
@@ -4813,7 +4787,7 @@ static PropResult _fire_lowslice_mod(Propagator *self, dvs_ctx_t *ctx) {
         if (t > j) t = j;
         uint64_t v = rlo & (((uint64_t)1 << t) - 1);
         if (t == j) return _tighten_u64(ctx, sid, v, v);
-        return _bit_slice_backward(ctx, sid, 0, t - 1, v, var_lo64(ctx, &ctx->vars[sid]),
+        return _bit_slice_backward(ctx, sid, 0, t - 1, v, v, var_lo64(ctx, &ctx->vars[sid]),
                                    var_hi64(ctx, &ctx->vars[sid]));
     }
     if (j >= 64 || blo <= ((uint64_t)1 << j))
@@ -4828,7 +4802,7 @@ static PropResult _fire_lowslice_mod(Propagator *self, dvs_ctx_t *ctx) {
     }
     int64_t slo = var_lo64(ctx, &ctx->vars[sid]);
     if (slo == var_hi64(ctx, &ctx->vars[sid])
-            && (res = _bit_slice_backward(ctx, rid, 0, j - 1, (uint64_t)slo,
+            && (res = _bit_slice_backward(ctx, rid, 0, j - 1, (uint64_t)slo, (uint64_t)slo,
                                           (int64_t)rlo, (int64_t)rhi)) != PROP_OK)
         return res;
     return PROP_OK;

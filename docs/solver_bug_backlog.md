@@ -1484,11 +1484,17 @@ variable, a guarded `sum` whose range has no int64 spelling (full unsigned
 64-bit summands), a guarded `array_select` of over 64 elements or of mixed
 signedness, and a guarded `reach`.
 
-CDCL gives up after seconds (its work budget) on some tight ranges over an add
-whose terms are slices, e.g. `u40[30:0] + u40[30:0] in [2^31+5, 2^31+10]`, at any
-width; bit-blast solves these fast. The call used to fail (`GAVE_UP`). A handle
-on the automatic engine now solves it on bit-blast, and stays there, so only the
-first call is slow. Still open: why bounds do not get through the slice.
+A tight range over an add or subtract of slices, e.g. `u40[30:0] + u40[30:0] in
+[2^31+5, 2^31+10]`, ran CDCL out of its budget (seconds, then `GAVE_UP`). The
+slice propagator narrowed its operand only once the slice had a single value;
+with one operand decided the other slice had six, so the search guessed the
+operand from 2^40 values, one conflict a guess. It now passes the slice's whole
+range to the nearest operand values that fit, and the operand's bounds to the
+slice once the bits above it are settled (10 s -> 26 us a call).
+
+What still gives up is mostly a product that wraps (`a * b` mod 2^W in a tight
+range). A handle on the automatic engine then solves it on bit-blast, and stays
+there: the first call takes about 5 s, later ones milliseconds.
 
 Comparing the new forms with brute force found four older wrong answers, all in
 plain hard constraints too. All four are in `main` at `daec069` (0.11.0) as well. Regression for all: `tests/unit/test_cdcl_guarded_forms.py`.

@@ -300,24 +300,85 @@ def test_narrowed_operator_in_a_tight_range(name, tmp_path, monkeypatch):
 
 
 def test_give_up_is_handed_to_bitblast():
-    """CDCL runs out of its budget here (bounds do not pass the slices); the
-    call failed. Now bit-blast decides it, on this and every later call."""
+    """CDCL runs out of its budget on x[28:0] * x[30:0] mod 2^33 in a tight
+    range; the call failed. Now bit-blast decides it, for good."""
     b = SolveProblemBuilder()
-    for i in range(3):
-        _add(b, i, 40)
+    _add(b, 0, 32)
+    _add(b, 1, 4)
 
-    def term(i):
-        return b.expr_extend(b.expr_extract(b.expr_var(i), 30, 0), 31, 32, False)
+    def low(k):
+        return b.expr_extend(b.expr_extract(b.expr_var(0), k - 1, 0), k, 33, False)
 
-    lo, hi = (1 << 31) + 5, (1 << 31) + 10
-    e = b.expr_binary(BIN_ADD, term(0), term(1))
-    b.add_constraint(b.expr_binary(BIN_GTE, e, b.expr_const(lo, False, 32)))
-    b.add_constraint(b.expr_binary(BIN_LTE, e, b.expr_const(hi, False, 32)))
-    b.add_soft_constraint(b.expr_binary(BIN_EQ, b.expr_extract(b.expr_var(2), 3, 0),
-                                        b.expr_const(5, False, 4)), 1)
-    h = SolveHandle(b.finalize_bytes(), vars=[(40, False)] * 3)
-    m = (1 << 31) - 1
+    lo, hi = 5797792794, 5797792814
+    e = b.expr_binary(BIN_MUL, low(29), low(31))
+    b.add_constraint(b.expr_binary(BIN_GTE, e, b.expr_const(lo, False, 33)))
+    b.add_constraint(b.expr_binary(BIN_LTE, e, b.expr_const(hi, False, 33)))
+    b.add_soft_constraint(b.expr_binary(BIN_EQ, b.expr_var(1), b.expr_const(5, False, 4)), 1)
+    h = SolveHandle(b.finalize_bytes(), vars=[(32, False), (4, False)])
     for seed in range(1, 6):
         rc, v, _ = h.randomize(seed)
         assert rc == RANDOMIZE_OK
-        assert lo <= (v[0] & m) + (v[1] & m) <= hi and v[2] & 15 == 5
+        x = v[0]
+        p = (x & ((1 << 29) - 1)) * (x & ((1 << 31) - 1))
+        assert lo <= p & ((1 << 33) - 1) <= hi and v[1] == 5
+        # The CDCL context is gone: else the problem no longer tests this
+        assert h._lib.dvs_handle_engine(h._h) != 1   # DVS_ENGINE_CDCL
+
+
+# ---------------------------------------------------------------------------
+# A slice's range reaches its operand, not only a single value of it
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("w,hi,lo", [(16, 11, 0), (32, 30, 0), (40, 30, 0), (40, 35, 5), (64, 62, 0)])
+@pytest.mark.parametrize("op", [BIN_ADD, BIN_SUB])
+def test_tight_range_over_two_slices_stays_on_cdcl(w, hi, lo, op):
+    """With a decided, b's slice has a few values left; b's bounds did not
+    move until it had one, so b was guessed until the budget was gone."""
+    k = hi - lo + 1
+    W = k + 1
+    rng = (1 << k) + 5 if op == BIN_ADD else 1 << (k - 2)
+    b = SolveProblemBuilder()
+    for i in range(2):
+        _add(b, i, w)
+    x, y = (b.expr_extend(b.expr_extract(b.expr_var(i), hi, lo), k, W, False) for i in range(2))
+    e = b.expr_binary(op, x, y)
+    b.add_constraint(b.expr_binary(BIN_GTE, e, b.expr_const(_i64(rng), False, W)))
+    b.add_constraint(b.expr_binary(BIN_LTE, e, b.expr_const(_i64(rng + 5), False, W)))
+    ctx = SolveCtx(b.finalize()[0])
+    for seed in range(1, 11):
+        # few conflicts: more would hand the problem to bit-blast
+        assert ctx.solve(seed=seed, use_lcg=True, max_conflicts=100, max_restarts=10) == 0
+        assert ctx.engine == "cdcl"
+        s = [_pat(ctx.get_value(i), w) >> lo & ((1 << k) - 1) for i in range(2)]
+        assert rng <= (s[0] + s[1] if op == BIN_ADD else s[0] - s[1]) <= rng + 5
+
+
+def test_slice_ranges_against_brute_force():
+    """r1 <= a[h1:l1] <= r2 and the same of a second slice, over a's window."""
+    rng = random.Random(7)
+    for case in range(1500):
+        w = rng.randint(1, 7)
+        lo, hi = sorted(rng.randrange(1 << w) for _ in range(2))
+        b = SolveProblemBuilder()
+        b.add_var(0, w, False, lo, hi)
+        cons = []
+        for _ in range(2):
+            l, h = sorted(rng.randrange(w) for _ in range(2))
+            r1, r2 = sorted(rng.randrange(1 << (h - l + 1)) for _ in range(2))
+            cons.append((h, l, r1, r2))
+            x = b.expr_extract(b.expr_var(0), h, l)
+            b.add_constraint(b.expr_binary(BIN_GTE, x, b.expr_const(r1, False, h - l + 1)))
+            b.add_constraint(b.expr_binary(BIN_LTE, x, b.expr_const(r2, False, h - l + 1)))
+
+        def ok(a):
+            return all(r1 <= a >> l & ((1 << (h - l + 1)) - 1) <= r2 for h, l, r1, r2 in cons)
+
+        sols = {a for a in range(lo, hi + 1) if ok(a)}
+        what = (case, w, lo, hi, cons)
+        try:
+            ctx = SolveCtx(b.finalize()[0])
+            rc = ctx.solve(seed=case + 1)
+        except CompileUnsatError:
+            rc = 1
+        assert rc == (0 if sols else 1), what
+        assert rc or ctx.get_value(0) in sols, what
