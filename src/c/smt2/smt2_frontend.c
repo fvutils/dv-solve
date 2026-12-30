@@ -4255,8 +4255,8 @@ static int _collect_bit1_conjuncts(Smt2Frontend *fe, const Sexpr *s,
 /** Add `ref` as a user-level (constraint_id=1) top-level constraint. */
 static void _add_user_constraint(Smt2Frontend *fe, dvs_expr_t ref) {
     /* Tag user-level asserts with constraint_id=1 so the model-validation
-     * pass can distinguish them from internal aux constraints (which are
-     * left at id=0). Internal aux constraints can be temporarily out of
+     * pass can distinguish them from internal aux constraints (which keep
+     * the builder's add-order id). Internal aux constraints can be temporarily out of
      * sync with their associated aux var without affecting the user-
      * visible result; flagging them in the validator produces noise. */
     dvs_expr_t cref = dvs_builder_add_constraint(fe->builder, ref);

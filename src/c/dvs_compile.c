@@ -2927,18 +2927,18 @@ static uint32_t _bool_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref
         cmp_vid = _resolve(ctx, cmp_vid);
         uint32_t cv_w = ctx->vars[cmp_vid].width;
 
-        /* Compile-time fold of an inequality that is trivially true/false at the
-         * var's UNSIGNED range boundary [0, 2^w-1]. Critical for `var >= 0`
-         * (always true for an unsigned var): the inequality path below reifies
-         * `var >= c` as NOT(var <= c-1); for c==0 that threshold is -1, which as
-         * an unsigned bound wraps to 2^w-1, making `var <= -1` always true and
-         * wrongly inverting the guard to false. Folding first avoids that. */
-        if (eff != DVS_BIN_EQ && eff != DVS_BIN_NEQ &&
-            !(ctx->vars[cmp_vid].flags & VAR_SIGNED)) {
-            int64_t vmax = (cv_w < 64) ? (int64_t)(((uint64_t)1 << cv_w) - 1)
-                                       : INT64_MAX;
+        /* Compile-time fold of an inequality that is trivially true/false at an
+         * end of the var's range: [0, 2^w-1] unsigned, [-2^(w-1), 2^(w-1)-1]
+         * signed. Critical for `var >= 0` (always true for an unsigned var): the
+         * inequality path below reifies `var >= c` as NOT(var <= c-1); for c==0
+         * that threshold is -1, which as an unsigned bound wraps to 2^w-1, making
+         * `var <= -1` always true and wrongly inverting the guard to false. For a
+         * signed var, `var >= min` (a dist range from its lowest value) needs
+         * min-1, which no w-bit constant holds, so the guard did not compile. */
+        if (eff != DVS_BIN_EQ && eff != DVS_BIN_NEQ) {
+            const int sgn = (ctx->vars[cmp_vid].flags & VAR_SIGNED) != 0;
             int fold = -1;  /* -1 none, 0 false, 1 true */
-            if (cv_w >= 64) {
+            if (cv_w >= 64 && !sgn) {
                 /* A 64-bit unsigned var: the constant is a 64-bit PATTERN, and
                  * one >= 2^63 is negative as int64. Read as signed, `0 <= K`
                  * folded to false (B64). Compare as unsigned; the only
@@ -2951,13 +2951,18 @@ static uint32_t _bool_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref
                 case DVS_BIN_GTE: fold = (u == 0) ? 1 : -1; break;
                 default: break;
                 }
-            } else
-            switch (eff) {
-            case DVS_BIN_LT:  fold = (cmp_cv <= 0) ? 0 : (cmp_cv >  vmax ? 1 : -1); break;
-            case DVS_BIN_LTE: fold = (cmp_cv <  0) ? 0 : (cmp_cv >= vmax ? 1 : -1); break;
-            case DVS_BIN_GT:  fold = (cmp_cv <  0) ? 1 : (cmp_cv >= vmax ? 0 : -1); break;
-            case DVS_BIN_GTE: fold = (cmp_cv <= 0) ? 1 : (cmp_cv >  vmax ? 0 : -1); break;
-            default: break;
+            } else {
+                const int64_t vmax
+                    = cv_w >= 64 ? INT64_MAX
+                                 : (int64_t)(((uint64_t)1 << (sgn ? cv_w - 1 : cv_w)) - 1);
+                const int64_t vmin = sgn ? -vmax - 1 : 0;
+                switch (eff) {
+                case DVS_BIN_LT:  fold = (cmp_cv <= vmin) ? 0 : (cmp_cv >  vmax ? 1 : -1); break;
+                case DVS_BIN_LTE: fold = (cmp_cv <  vmin) ? 0 : (cmp_cv >= vmax ? 1 : -1); break;
+                case DVS_BIN_GT:  fold = (cmp_cv <  vmin) ? 1 : (cmp_cv >= vmax ? 0 : -1); break;
+                case DVS_BIN_GTE: fold = (cmp_cv <= vmin) ? 1 : (cmp_cv >  vmax ? 0 : -1); break;
+                default: break;
+                }
             }
             if (fold >= 0) {
                 if (!dvs_ctx_room(ctx, 2)) return EXPR_NULL;

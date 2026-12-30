@@ -116,7 +116,7 @@ int dvs_solver_instantiate(dvs_ctx_t *ctx, uint32_t tid, uint32_t *presence,
         r = vs->next;
     }
     uint32_t n_prios = 0;
-    if (dvs_tmpl_assemble(b, p, map, NULL, 0, &n_prios, NULL) != 0) goto out;
+    if (dvs_tmpl_assemble(b, p, map, NULL, 0, 0, &n_prios, NULL) != 0) goto out;
     rc = _add_built(ctx, b, e);
     if (rc == 0) {
         if (presence) *presence = e;

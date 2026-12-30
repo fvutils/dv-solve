@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "dv_solve.h"
+#include "dvs_builder.h"
 #include "dvs_problem.h"
 #include "dvs_stackinfo.h"
 #include "dvs_tmpl.h"
@@ -350,6 +351,7 @@ static int per_elem(const ImportSpec *im) {
 static int assemble(shape_t *sh, const walk_t *w) {
     const uint32_t n = w->n;
     uint32_t *moff = malloc((n + 1) * sizeof *moff), *aoff = malloc((n + 1) * sizeof *aoff);
+    uint32_t *coff = malloc((n + 1) * sizeof *coff);
     uint32_t *map = NULL, *amap = NULL, *order = NULL, na = 0;
     uint8_t *srand = NULL;
     const ArraySpec **aspec = NULL;
@@ -357,12 +359,14 @@ static int assemble(shape_t *sh, const walk_t *w) {
     asm_t c = {w, NULL, NULL, NULL, NULL, NULL, 0, 0, 0};
     const dvs_asm_slots_t sa = {&c, asm_length, asm_live, asm_var};
     int rc = DVS_RANDOMIZE_ERROR;
-    if (!moff || !aoff) goto out;
-    /* Each part's variable ids, in a map of its own, and its arrays. */
-    moff[0] = aoff[0] = 0;
+    if (!moff || !aoff || !coff) goto out;
+    /* Each part's variable ids, in a map of its own, its arrays, and its
+     * constraint ids, after those of the parts before it in the walk. */
+    moff[0] = aoff[0] = coff[0] = 0;
     for (uint32_t i = 0; i < n; i++) {
         moff[i + 1] = moff[i] + image_of(w->p[i].part)->n_vars;
         aoff[i + 1] = aoff[i] + image_of(w->p[i].part)->n_arrays;
+        coff[i + 1] = coff[i] + image_of(w->p[i].part)->next_constraint_id;
     }
     map = malloc((moff[n] ? moff[n] : 1) * sizeof *map);
     c.spec = calloc(moff[n] ? moff[n] : 1, sizeof *c.spec);
@@ -452,12 +456,13 @@ static int assemble(shape_t *sh, const walk_t *w) {
         uint32_t np;
         if ((c.i = order[k]) == NONE) continue;
         if (dvs_tmpl_assemble(c.b, image_of(w->p[c.i].part), map + moff[c.i], amap + aoff[c.i], prio,
-                              &np, &sa))
+                              coff[c.i], &np, &sa))
             goto out;
         prio += np;
     }
     for (uint32_t k = 0; k < na; k++)
         if (srand[k] && dvs_builder_set_array_size_random(c.b, k)) goto out;
+    c.b->next_constraint_id = coff[n];
     size_t sz = 0;
     dvs_problem_t *img = dvs_builder_finalize(c.b, &sz);
     if (!img) goto out;
@@ -474,6 +479,7 @@ out:
     dvs_builder_destroy(c.b);
     free(moff);
     free(aoff);
+    free(coff);
     free(map);
     free(amap);
     free(aspec);
@@ -636,7 +642,61 @@ static int solve(dvs_handle_t *h, const dvs_ref_t *refs, dvs_array_ref_t *const 
     return rc;
 }
 
-static int parts_call(dvs_part_t *root, uint64_t seed, int sizes) {
+/* An explanation asked of a parts call (dvs_explain_unsat_parts). */
+typedef struct {
+    uint32_t       budget_ms;
+    dvs_part_id_t *ids;
+    uint32_t       cap, n_ids;
+    int            res;
+} explain_t;
+
+/* Explain the failed solve of `h`, the problem of the `n_parts` parts `pt`,
+ * whose constraint ids follow on in that order, as solve() runs it. */
+static void explain(explain_t *ex, dvs_handle_t *h, dvs_part_t *const *pt, uint32_t n_parts,
+                    const dvs_ref_t *refs, dvs_array_ref_t *const *arr, uint32_t n, int sizes,
+                    uint64_t seed) {
+    const uint32_t n_c = dvs_handle_n_constraints(h);
+    dvs_array_ref_t *a = malloc((n ? n : 1) * sizeof *a);
+    uint32_t *sz = malloc((n ? n : 1) * sizeof *sz);
+    uint32_t *g = malloc((2 * n_c ? 2 * n_c : 1) * sizeof *g);
+    uint32_t n_g = 0;
+    ex->res = DVS_EXPLAIN_ERROR;
+    if (a && sz && g) {
+        for (uint32_t k = 0; k < n; k++) {
+            a[k] = *arr[k];
+            sz[k] = arr[k]->n_elems;
+        }
+        ex->res = dvs_explain_unsat(h, refs, sizes ? sz : NULL, sizes ? NULL : a, seed,
+                                    ex->budget_ms, g, &n_g);
+    }
+    /* Ids are ascending in each conflict: each is that of the part whose
+     * range holds it. A 0 between two conflicts is {NULL, 0}. */
+    uint32_t i = 0, base = 0;
+    for (uint32_t k = 0; k < n_g; k++) {
+        if (!g[k]) {
+            i = base = 0;
+            if (ex->n_ids == ex->cap) {
+                ex->res = DVS_EXPLAIN_ERROR;
+                break;
+            }
+            ex->ids[ex->n_ids++] = (dvs_part_id_t){NULL, 0};
+            continue;
+        }
+        while (i < n_parts && g[k] > base + image_of(pt[i])->next_constraint_id)
+            base += image_of(pt[i++])->next_constraint_id;
+        if (i == n_parts || ex->n_ids == ex->cap) {
+            ex->res = DVS_EXPLAIN_ERROR;
+            break;
+        }
+        ex->ids[ex->n_ids++] = (dvs_part_id_t){pt[i], g[k] - base};
+    }
+    free(a);
+    free(sz);
+    free(g);
+}
+
+/* A parts call; with `ex`, its explanation instead, nothing solved. */
+static int parts_run(dvs_part_t *root, uint64_t seed, int sizes, explain_t *ex) {
     if (!root || !root->handle) return DVS_RANDOMIZE_ERROR;
     dvs_handle_t *rh = root->handle;
     dvs_array_ref_t **arr = NULL, *copy = NULL;
@@ -651,7 +711,12 @@ static int parts_call(dvs_part_t *root, uint64_t seed, int sizes) {
         uint32_t n = image_of(root)->n_arrays;
         if ((arr = malloc((n ? n : 1) * sizeof *arr))) {
             for (uint32_t a = 0; a < n; a++) arr[a] = &root->arrays[a];
-            rc = solve(rh, root->refs, arr, n, sizes, seed);
+            if (ex) {
+                explain(ex, rh, &root, 1, root->refs, arr, n, sizes, seed);
+                rc = DVS_RANDOMIZE_OK;
+            } else {
+                rc = solve(rh, root->refs, arr, n, sizes, seed);
+            }
         }
         free(arr);
         return rc;
@@ -742,9 +807,18 @@ static int parts_call(dvs_part_t *root, uint64_t seed, int sizes) {
         copy[k] = (dvs_array_ref_t){zeros, arr[k]->n_elems, 0};
         arr[k] = &copy[k];
     }
-    rc = any_null && reads_null(sh, refs, nul, anul)
-             ? DVS_RANDOMIZE_NULL
-             : solve(sh->h, refs, arr, sh->n_arrays, sizes, seed);
+    if (any_null && reads_null(sh, refs, nul, anul)) {
+        rc = DVS_RANDOMIZE_NULL;
+    } else if (ex) {
+        dvs_part_t **pt = malloc((w.n ? w.n : 1) * sizeof *pt);
+        if (!pt) goto out;
+        for (uint32_t i = 0; i < w.n; i++) pt[i] = w.p[i].part;
+        explain(ex, sh->h, pt, w.n, refs, arr, sh->n_arrays, sizes, seed);
+        free(pt);
+        rc = DVS_RANDOMIZE_OK;
+    } else {
+        rc = solve(sh->h, refs, arr, sh->n_arrays, sizes, seed);
+    }
     for (uint32_t k = 0; k < sh->n_arrays; k++)
         if (sh->arr[k].kind == A_SLOT)
             w.p[sh->arr[k].part].part->arrays[sh->arr[k].id].n_elems = copy[k].n_elems;
@@ -758,6 +832,10 @@ out:
     free(nul);
     free(anul);
     return rc;
+}
+
+static int parts_call(dvs_part_t *root, uint64_t seed, int sizes) {
+    return parts_run(root, seed, sizes, NULL);
 }
 
 /* parts_call, recorded in a capture (DVS_CAPTURE) when its root's handle is
@@ -776,4 +854,18 @@ int dvs_randomize_parts(dvs_part_t *root, uint64_t seed) {
 
 int dvs_randomize_parts_sizes(dvs_part_t *root, uint64_t seed) {
     return parts_api(root, seed, 1);
+}
+
+int dvs_explain_unsat_parts(dvs_part_t *root, int sizes, uint64_t seed, uint32_t budget_ms,
+                            dvs_part_id_t *ids, uint32_t cap, uint32_t *n_ids) {
+    if (n_ids) *n_ids = 0;
+    if (!n_ids || (cap && !ids)) return DVS_EXPLAIN_ERROR;
+    explain_t ex = {budget_ms, ids, cap, 0, DVS_EXPLAIN_ERROR};
+    dvs_capture_enter();  /* not recorded */
+    int rc = parts_run(root, seed, sizes, &ex);
+    dvs_capture_leave();
+    if (rc == DVS_RANDOMIZE_NULL) return DVS_EXPLAIN_NOT_UNSAT;
+    if (rc != DVS_RANDOMIZE_OK) return DVS_EXPLAIN_ERROR;
+    *n_ids = ex.n_ids;
+    return ex.res;
 }

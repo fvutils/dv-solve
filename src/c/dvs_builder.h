@@ -48,6 +48,7 @@ struct dvs_builder_s {
     uint32_t      n_vars;
     uint32_t      n_constraints;
     uint32_t      n_sources;
+    uint32_t      next_constraint_id; /* constraints added, in all lists */
     dvs_expr_t       vars_head;
     dvs_expr_t       constraints_head;
     dvs_expr_t       sources_head;
@@ -107,10 +108,12 @@ dvs_problem_t *dvs_builder_finalize_append(dvs_builder_t *b, dvs_problem_t *prev
 
 /**
  * A position in the builder's item lists (vars, constraints, sources,
- * all-different groups, softs, dists), taken with dvs_builder_mark().
+ * all-different groups, softs, dists), taken with dvs_builder_mark(), and
+ * its constraint numbering.
  */
 typedef struct {
     uint32_t n_vars, n_constraints, n_sources, n_alldiffs, n_softs, n_dists;
+    uint32_t next_constraint_id;
 } dvs_builder_mark_t;
 
 /** Record the current end of every item list. */

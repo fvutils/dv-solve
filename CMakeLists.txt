@@ -767,6 +767,21 @@ target_link_libraries(test_add_var_ids PRIVATE dv_solve)
 target_include_directories(test_add_var_ids PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
 add_test(NAME test_add_var_ids COMMAND test_add_var_ids)
 
+add_executable(test_constraint_ids tests/c/test_constraint_ids.c)
+target_link_libraries(test_constraint_ids PRIVATE dv_solve)
+target_include_directories(test_constraint_ids PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
+add_test(NAME test_constraint_ids COMMAND test_constraint_ids)
+
+add_executable(test_explain tests/c/test_explain.c)
+target_link_libraries(test_explain PRIVATE dv_solve)
+target_include_directories(test_explain PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
+add_test(NAME test_explain COMMAND test_explain)
+
+add_executable(test_signed_fold tests/c/test_signed_fold.c)
+target_link_libraries(test_signed_fold PRIVATE dv_solve)
+target_include_directories(test_signed_fold PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)
+add_test(NAME test_signed_fold COMMAND test_signed_fold)
+
 add_executable(test_growable_tables tests/c/test_growable_tables.c)
 target_link_libraries(test_growable_tables PRIVATE dv_solve)
 target_include_directories(test_growable_tables PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/c)

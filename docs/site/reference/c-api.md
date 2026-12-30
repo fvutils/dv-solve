@@ -1411,7 +1411,7 @@ No solution exists with these STATE values.
 ```
 
 ```{c:enumerator} DVS_RANDOMIZE_ERROR
-An unsupported ref or `modes`, a compile error, or the search gave up.
+An unsupported ref or `modes`, or a compile error.
 ```
 
 ```{c:enumerator} DVS_RANDOMIZE_TOO_LARGE
@@ -1430,6 +1430,11 @@ handle, and no guard of STATE values rules the read out.
 ```{c:enumerator} DVS_RANDOMIZE_ORDER_CYCLE
 The solve-before edges ({c:func}`dvs_builder_add_before`) order the variables
 of this call's sizes in a cycle.
+```
+
+```{c:enumerator} DVS_RANDOMIZE_GAVE_UP
+The search ran out of its budget: it found no solution, and did not show that
+none exists.
 ```
 
 ```{c:function} int dvs_randomize(dvs_handle_t *h, const dvs_ref_t *refs, const uint32_t *modes, uint64_t seed)
@@ -1527,6 +1532,80 @@ again costs no compile.
   {c:enumerator}`DVS_RANDOMIZE_TOO_LARGE`.
 ```
 
+### Explaining a failed call
+
+Each constraint added with `dvs_builder_add_constraint` has an id: 1, 2, ... in
+the order it was added, across the top level and every foreach. An unsat core
+names the constraints by these ids.
+
+```{c:function} uint32_t dvs_handle_n_constraints(const dvs_handle_t *h)
+The number of constraints added with `dvs_builder_add_constraint`: their ids
+are 1 to this. 0 for an image built before constraints were numbered.
+```
+
+```{c:enumerator} DVS_EXPLAIN_MINIMAL
+Each conflict returned cannot hold, and without any one of its constraints the
+rest of it can. Without all of them, the call solves.
+```
+
+```{c:enumerator} DVS_EXPLAIN_PARTIAL
+Each conflict returned cannot hold, but may not be minimal, or there may be
+more: the budget ran out, or a probe gave up.
+```
+
+```{c:enumerator} DVS_EXPLAIN_NOT_UNSAT
+The call is not unsatisfiable: it solves, or the search gives up.
+```
+
+```{c:enumerator} DVS_EXPLAIN_ERROR
+Bad arguments, or a part with slots (use {c:func}`dvs_explain_unsat_parts`).
+```
+
+```{c:function} int dvs_explain_unsat(dvs_handle_t *h, const dvs_ref_t *refs, const uint32_t *sizes, const dvs_array_ref_t *arrays, uint64_t seed, uint32_t budget_ms, uint32_t *ids, uint32_t *n_ids)
+Explain a call that returned {c:enumerator}`DVS_RANDOMIZE_UNSAT`: find the
+conflicts, sets of the caller's constraints that cannot all hold with these
+STATE values. The problem is solved again without each constraint in turn,
+each time on a new handle and through the same call, so it works for every
+engine. A constraint stays in the conflict if the rest can hold without it,
+or if that could not be decided; a solve that returns
+{c:enumerator}`DVS_RANDOMIZE_TOO_LARGE` found sizes, so counts as one that
+holds. Once a conflict is found, its constraints are set aside and the next
+is looked for among the rest, while those still cannot all hold: conflicts
+share no constraint, and each must be resolved for the call to solve. Pass what the failed call was given: `sizes` for
+{c:func}`dvs_randomize_sizes`, `arrays` for {c:func}`dvs_randomize_arrays`,
+neither for {c:func}`dvs_randomize`. Nothing is written through `refs`,
+`sizes` or `arrays`, and the handle is not changed.
+
+Soft constraints, distributions, all-differents and solve order are never in
+a conflict. No conflict with {c:enumerator}`DVS_EXPLAIN_MINIMAL` means those, or
+the STATE values alone, cannot hold.
+
+:param budget_ms: stop removing constraints after this long; 0: no limit.
+:param ids: 2 * {c:func}`dvs_handle_n_constraints` entries (`NULL` if none):
+  receives the ids of each conflict, ascending, with a 0 between two
+  conflicts.
+:param n_ids: receives how many entries.
+:returns: a `DVS_EXPLAIN_*` value.
+```
+
+```{c:function} int dvs_explain_range(dvs_handle_t *h, const dvs_ref_t *refs, const uint32_t *sizes, const dvs_array_ref_t *arrays, uint64_t seed, uint32_t budget_ms, const uint32_t *ids, uint32_t n_ids, uint32_t var, int64_t *lo, int64_t *hi)
+Of a call {c:func}`dvs_explain_unsat` explains, given the same arguments: the
+least and greatest values of RAND variable `var` with which the constraints
+`ids` names can all hold, the caller's other constraints left out. For a
+conflict less one of its constraints, this is what the rest of it needs of a
+variable that one reads. Found by halving, with `var` bounded in each solve.
+If the budget runs out, or a solve gives up, the range is wider than that,
+but takes in every value that holds. Nothing of the caller's is written.
+
+:param budget_ms: stop halving after this long; 0: no limit.
+:param lo: receives the least value on {c:enumerator}`DVS_RANDOMIZE_OK`.
+:param hi: receives the greatest.
+:returns: {c:enumerator}`DVS_RANDOMIZE_OK`; {c:enumerator}`DVS_RANDOMIZE_UNSAT`
+  if the constraints cannot all hold; {c:enumerator}`DVS_RANDOMIZE_ERROR` for
+  bad arguments, an id out of range, or a `var` that is not a RAND variable of
+  up to 64 bits (63 unsigned); else what the first solve returned.
+```
+
 ### Several objects
 
 ```{c:function} uint32_t dvs_handle_n_slots(const dvs_handle_t *h)
@@ -1611,6 +1690,27 @@ The random sizes of a {c:func}`dvs_randomize_parts` call, solved first, as
 {c:func}`dvs_randomize_sizes` solves them: each such size replaces its array's
 `n_elems`. The caller then gives each array its size and calls
 {c:func}`dvs_randomize_parts`. A foreach over a slot array is not part of it.
+```
+
+```{c:struct} dvs_part_id_t
+A constraint of a part: `part`, its object, and `id`, its id there
+({c:func}`dvs_handle_n_constraints`).
+```
+
+```{c:function} int dvs_explain_unsat_parts(dvs_part_t *root, int sizes, uint64_t seed, uint32_t budget_ms, dvs_part_id_t *ids, uint32_t cap, uint32_t *n_ids)
+Explain a {c:func}`dvs_randomize_parts` call (`sizes` 0), or a
+{c:func}`dvs_randomize_parts_sizes` call (`sizes` 1), that returned
+{c:enumerator}`DVS_RANDOMIZE_UNSAT`, as {c:func}`dvs_explain_unsat` explains a
+call of one object: the conflicts among the constraints of the objects solved
+together, each constraint as its part and its id there, with `{NULL, 0}`
+between two conflicts; in a conflict, by part in the order the objects are
+reached and by id within a part. Pass what the failed call was given; nothing
+is written through it.
+
+:param cap: entries of `ids`: at least twice the constraints of every part
+  reached; fewer is {c:enumerator}`DVS_EXPLAIN_ERROR`.
+:returns: a `DVS_EXPLAIN_*` value; {c:enumerator}`DVS_EXPLAIN_NOT_UNSAT` also
+  when the call fails with {c:enumerator}`DVS_RANDOMIZE_NULL`.
 ```
 
 ## Oracle check
