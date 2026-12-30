@@ -4,7 +4,8 @@
  * too large; objects solved together; nothing written back; a call that
  * solves is not explained. dvs_explain_range: the range some constraints
  * allow a variable, unsigned and signed. Values over 64 bits; a search that
- * gives up; a budget. Problems are EXPLICIT, as Verilator builds them. */
+ * gives up; a budget; a reach constraint and a chain the compiler turns into
+ * one. Problems are EXPLICIT, as Verilator builds them. */
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -362,6 +363,71 @@ static void check_budget(void) {
     dvs_handle_free(h);
 }
 
+/* A walk 0 -> 1 -> 2 -> 3 -> 0 over x0..x3, labels all 0. 1: the walk;
+ * 2: x0 == 0; 3: x1 < 200; 4: x3 == 1 -> {1, 2, 4}; 1 and 2 allow x3 only 3. */
+static void check_reach(void) {
+    begin();
+    for (uint32_t v = 0; v < 7; v++) dvs_builder_add_var(B, v, 8, 0, 0, 255);
+    dvs_expr_t layers[4], labels[3];
+    for (uint32_t v = 0; v < 4; v++) layers[v] = var(v);
+    for (uint32_t v = 0; v < 3; v++) labels[v] = var(4 + v);
+    const int64_t states[4] = {0, 1, 2, 3}, edge_labels[4] = {0, 0, 0, 0};
+    const uint32_t from[4] = {0, 1, 2, 3}, to[4] = {1, 2, 3, 0};
+    dvs_builder_add_constraint(B, dvs_builder_expr_reach(B, 4, 1, layers, labels, 4, states, 4,
+                                                         from, edge_labels, to));
+    dvs_builder_add_constraint(B, bin(DVS_BIN_EQ, var(0), c8(0)));
+    dvs_builder_add_constraint(B, bin(DVS_BIN_LT, var(1), c8(200)));
+    dvs_builder_add_constraint(B, bin(DVS_BIN_EQ, var(3), c8(1)));
+    dvs_handle_t *h = finish();
+    CHECK(h != NULL);
+    if (!h) return;
+    uint8_t x[7] = {9, 9, 9, 9, 9, 9, 9};
+    dvs_ref_t refs[7];
+    for (uint32_t v = 0; v < 7; v++) refs[v] = ref8(&x[v]);
+    uint32_t ids[8], n = 0;
+    CHECK(dvs_randomize(h, refs, NULL, 1) == DVS_RANDOMIZE_UNSAT);
+    CHECK(dvs_explain_unsat(h, refs, NULL, NULL, 1, 0, ids, &n) == DVS_EXPLAIN_MINIMAL);
+    CHECK(n == 3 && ids[0] == 1 && ids[1] == 2 && ids[2] == 4);
+    const uint32_t c12[] = {1, 2};
+    int64_t lo = 0, hi = 0;
+    CHECK(dvs_explain_range(h, refs, NULL, NULL, 1, 0, c12, 2, 3, &lo, &hi) == DVS_RANDOMIZE_OK);
+    CHECK(lo == 3 && hi == 3);
+    dvs_handle_free(h);
+}
+
+/* x[k+1] is x[k] + 1 mod 8, as eight implications in one constraint per step
+ * (ids 1..6), which the compiler joins into one reach; 7: x0 == 0;
+ * 8: x3 < 200; 9: x6 == 1 -> every constraint but 8. */
+static void check_chain(void) {
+    enum { STEPS = 6 };
+    begin();
+    for (uint32_t v = 0; v <= STEPS; v++) dvs_builder_add_var(B, v, 8, 0, 0, 7);
+    for (uint32_t k = 0; k < STEPS; k++) {
+        dvs_expr_t all = 0;
+        for (int64_t v = 0; v < 8; v++) {
+            dvs_expr_t arm = bin(DVS_BIN_OR, bin(DVS_BIN_NEQ, var(k), c8(v)),
+                                 bin(DVS_BIN_EQ, var(k + 1), c8((v + 1) % 8)));
+            all = v ? bin(DVS_BIN_AND, all, arm) : arm;
+        }
+        dvs_builder_add_constraint(B, all);
+    }
+    dvs_builder_add_constraint(B, bin(DVS_BIN_EQ, var(0), c8(0)));
+    dvs_builder_add_constraint(B, bin(DVS_BIN_LT, var(3), c8(200)));
+    dvs_builder_add_constraint(B, bin(DVS_BIN_EQ, var(STEPS), c8(1)));
+    dvs_handle_t *h = finish();
+    CHECK(h != NULL);
+    if (!h) return;
+    uint8_t x[STEPS + 1] = {0};
+    dvs_ref_t refs[STEPS + 1];
+    for (uint32_t v = 0; v <= STEPS; v++) refs[v] = ref8(&x[v]);
+    uint32_t ids[16], n = 0;
+    CHECK(dvs_randomize(h, refs, NULL, 1) == DVS_RANDOMIZE_UNSAT);
+    CHECK(dvs_explain_unsat(h, refs, NULL, NULL, 1, 0, ids, &n) == DVS_EXPLAIN_MINIMAL);
+    CHECK(n == STEPS + 2);
+    for (uint32_t i = 0; i < n; i++) CHECK(ids[i] == (i < 7 ? i + 1 : 9));
+    dvs_handle_free(h);
+}
+
 int main(void) {
     check_scalar();
     check_state();
@@ -373,6 +439,8 @@ int main(void) {
     for (int with = 0; with < 3; with++) check_wide(with);
     check_wide_gave_up();
     check_budget();
+    check_reach();
+    check_chain();
     if (failures) {
         fprintf(stderr, "test_explain: %d failure(s)\n", failures);
         return 1;
