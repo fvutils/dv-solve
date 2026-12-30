@@ -528,6 +528,9 @@ static int solve_once(dvs_handle_t *h, const dvs_ref_t *refs, uint64_t seed) {
             && h->engine != DVS_ENGINE_CDCL)
         return RANDOMIZE_PINNED;
     if (h->compile_rc != DVS_COMPILE_OK) return DVS_RANDOMIZE_ERROR;
+    /* A dist with a guard, bound or weight CDCL cannot evaluate (one over 64
+     * bits) goes the same way. */
+    const int unread_rc = h->engine != DVS_ENGINE_CDCL ? RANDOMIZE_PINNED : DVS_RANDOMIZE_ERROR;
 
     if (!h->pins && h->n_vars) h->pins = malloc(2 * (size_t)h->n_vars * sizeof *h->pins);
     h->n_pins = 0;
@@ -544,6 +547,7 @@ static int solve_once(dvs_handle_t *h, const dvs_ref_t *refs, uint64_t seed) {
     }
     /* The compile's problem keeps the offsets of h->p (dvs_sv.c copies). */
     dvs_solver_eval_dists(h->ctx, h->p);
+    if (h->ctx->dist_unread) return unread_rc;
 
     /* The front end's options (smt2_frontend.c, _cmd_check_sat_body), but
      * the search takes max_conflicts as its restart unit: at 10000 a solve
@@ -562,6 +566,7 @@ static int solve_once(dvs_handle_t *h, const dvs_ref_t *refs, uint64_t seed) {
     const uint64_t w0 = dvs_ctx_work_base(h->ctx), c0 = h->ctx->conflict_count;
     dvs_result_t res = dvs_solver_solve(h->ctx, &o);
     dvs_work_charge(dvs_ctx_work_since(h->ctx, w0, c0));
+    if (h->ctx->dist_unread) return unread_rc;   /* one read during the search */
     if (res == DVS_SOLVE_UNSAT) return DVS_RANDOMIZE_UNSAT;
     /* The search's trail outgrew its memory cap: too large, not an error. */
     if (res == DVS_SOLVE_TIMEOUT && h->ctx->bail_reason == DVS_BAIL_TRAIL)

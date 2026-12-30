@@ -1523,6 +1523,14 @@ In `u64 -> y == 5` the upper bound 2^64-1 is stored as -1, so it passed the
 unsigned x never equals, so `_fire_bounds_ne_64` (rightly) excluded nothing.
 Fix: K takes x's own width and signedness.
 
+### B145 — a `dist` entry with a bound or weight over 64 bits was never drawn (wrong distribution) (FIXED 2026-12-30)
+With every variable at most 64 bits the problem stays on CDCL, which cut the
+values of `add_dist_ex` entries to 64 bits: a bound of 2^79 read as 0, so the
+range was empty, and a weight of 2^63 or more (also a 64-bit one) as negative.
+A guard over 128 bits read as off. Weights now saturate; a bound or guard CDCL
+cannot evaluate hands the problem to bit-blast (`dist_unread`).
+`tests/unit/test_dist_wide_entries.py`. Found by Verilator's `t_dvs_wide_draws`.
+
 ### 2026-10-10 — translator stack work (B112–B114, uncommitted)
 
 Found while reducing the SMT-LIB2 translator's stack per level and moving its

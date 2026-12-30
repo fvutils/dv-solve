@@ -10581,21 +10581,27 @@ static void _dist_eval(dvs_ctx_t *ctx, const dvs_problem_t *sp, const DistDyn *d
         return;
     }
     int on = 1;
-    if (ds->guard != EXPR_NULL && (dvs_expr_truth(ctx, sp, ds->guard, &on) || !on))
+    if (ds->guard != EXPR_NULL && dvs_expr_truth(ctx, sp, ds->guard, &on)) {
+        ctx->dist_unread = 1;
         return;
+    }
+    if (!on) return;
     DistMeta *dm = (DistMeta *)dvs_spool_ptr(&ctx->pool, d->dm);
     DistMetaEntry *dme = (DistMetaEntry *)(dm + 1);
     const dvs_dist_entry_ex_t *e = (const dvs_dist_entry_ex_t *)(ds + 1);
     int any = 0;
     for (uint32_t i = 0; i < ds->n_entries; i++) {
-        int64_t lo = 0, hi = 0, w = 0;
-        /* An entry that cannot be evaluated is never drawn. */
-        if (dvs_expr_value(ctx, sp, e[i].lo, &lo) || dvs_expr_value(ctx, sp, e[i].hi, &hi)
-                || dvs_expr_value(ctx, sp, e[i].weight, &w) || w < 0)
+        int64_t lo = 0, hi = 0;
+        uint32_t w = 0;
+        if (dvs_expr_weight(ctx, sp, e[i].weight, &w)
+                || (w && (dvs_expr_bound(ctx, sp, e[i].lo, &lo)
+                          || dvs_expr_bound(ctx, sp, e[i].hi, &hi)))) {
+            ctx->dist_unread = 1;
             w = 0;
+        }
         dme[i].lo = lo;
         dme[i].hi = hi;
-        dme[i].weight = w > (int64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)w;
+        dme[i].weight = w;
         dme[i].is_per_value = e[i].is_per_value;
         any |= w != 0;
     }
@@ -10609,6 +10615,7 @@ static int _dist_is_late(const dvs_ctx_t *ctx, uint32_t var) {
 void dvs_solver_eval_dists(dvs_ctx_t *ctx, const dvs_problem_t *sp) {
     if (!ctx || !ctx->n_dist_dyn) return;
     ctx->dist_sp = sp;
+    ctx->dist_unread = 0;
     const DistDyn *dd = (const DistDyn *)dvs_spool_ptr(&ctx->pool, ctx->dist_dyn);
     for (uint32_t k = 0; k < ctx->n_dist_dyn; k++) ctx->dist_offsets[dd[k].var] = 0;
     /* Newest first: the first added record that holds is written last. The

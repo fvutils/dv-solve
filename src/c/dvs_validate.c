@@ -691,6 +691,27 @@ int dvs_expr_value(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref
     return 0;
 }
 
+int dvs_expr_bound(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+                   int64_t *v) {
+    int skip = 0;
+    VTy t = _vtype(ctx, sp, ref, &skip);
+    if (skip || t.w > V_MAXW) return -1;
+    VI x = _ev(ctx, sp, ref, t.w, t.s, &skip);
+    *v = (int64_t)(uint64_t)(VU)x;
+    return skip || (t.w > 64 && (x < 0 || x > INT64_MAX)) ? -1 : 0;
+}
+
+int dvs_expr_weight(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+                    uint32_t *v) {
+    int skip = 0;
+    VTy t = _vtype(ctx, sp, ref, &skip);
+    if (skip || t.w > V_MAXW) return -1;
+    VI x = _ev(ctx, sp, ref, t.w, t.s, &skip);
+    if (skip) return -1;
+    *v = t.s && x < 0 ? 0 : (VU)x > UINT32_MAX ? UINT32_MAX : (uint32_t)(VU)x;
+    return 0;
+}
+
 int dvs_expr_truth(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
                    int *v) {
     int skip = 0;

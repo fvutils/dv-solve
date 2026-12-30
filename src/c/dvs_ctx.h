@@ -505,6 +505,8 @@ typedef struct dvs_ctx_s {
      * newest first, as DistDyn[n_dist_dyn] at this pool offset; set into
      * dist_offsets by dvs_solver_eval_dists. */
     uint32_t           dist_dyn, n_dist_dyn;
+    int                dist_unread;   /* one could not be evaluated: the draw
+                                       * does not follow it */
     /* [var_order_n] 1: a var whose distribution reads RAND variables, set
      * by dvs_dist_refresh() when the search decides it; NULL: none. Such a
      * problem has var_order (the read variables are in earlier stages). */
