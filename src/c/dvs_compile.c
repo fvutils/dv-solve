@@ -9679,11 +9679,9 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
                      * with _compile_constraint and gated only its new
                      * propagators: compile-time tightenings and merges made
                      * the soft constraint hard (B53). A body that cannot be
-                     * compiled gated is left out, as before, except a reach
-                     * (dvs_reach_post declines refs over 63 bits): that one
-                     * is counted, so the soft is not lost silently. */
-                    if (_compile_gated_constraint(ctx, sp, ss->root, avar_id) == 0 &&
-                        *(const ExprKind *)dvs_pool_ptr(&sp->pool, ss->root) == EXPR_REACH) {
+                     * compiled gated (a reach over refs wider than 63 bits
+                     * among them) is counted, not dropped. */
+                    if (_compile_gated_constraint(ctx, sp, ss->root, avar_id) == 0) {
                         n_uncompiled++;
                         _log_uncompiled(ctx, sp, ss->root);
                     }
