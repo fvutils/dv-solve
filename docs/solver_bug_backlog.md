@@ -1492,6 +1492,12 @@ operand from 2^40 values, one conflict a guess. It now passes the slice's whole
 range to the nearest operand values that fit, and the operand's bounds to the
 slice once the bits above it are settled (10 s -> 26 us a call).
 
+The same expression written twice (`x * y >= lo; x * y <= hi`) compiled to two
+unrelated values, neither seeing the other's bound. Equal expressions now
+compile once (`_node_first`): over 3 s -> 3-50 ms on such products, and 7% fewer
+instructions over the 100 simbench captures (`arith.shift_width` 330x fewer; at
+worst 8% more, on small dist problems).
+
 What still gives up is mostly a product that wraps (`a * b` mod 2^W in a tight
 range). A handle on the automatic engine then solves it on bit-blast, and stays
 there: the first call takes about 5 s, later ones milliseconds.

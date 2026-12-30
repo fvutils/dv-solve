@@ -134,7 +134,7 @@ static void _rel_note_arm(dvs_ctx_t *ctx, uint32_t disj, uint32_t arm, uint32_t 
  * where a restore may have removed the variables. Best effort: without
  * memory a node just compiles again. Failures are not kept. */
 typedef struct DvsNodeMemo { uint64_t key; uint32_t val; } DvsNodeMemo;
-enum { NODE_VALUE = 1, NODE_BOOL, NODE_WIDTH, NODE_SIGNED };
+enum { NODE_VALUE = 1, NODE_BOOL, NODE_WIDTH, NODE_SIGNED, NODE_FIRST };
 #define NODE_ARG_MAX 0x0fffffffu
 
 static uint64_t _node_key(dvs_expr_t ref, int what, uint32_t arg) {
@@ -179,6 +179,118 @@ static void _node_forget(dvs_ctx_t *ctx) {
     free(ctx->node_memo);
     ctx->node_memo = NULL;
     ctx->node_memo_cap = ctx->n_node_memo = 0;
+    free(ctx->node_seen);
+    ctx->node_seen = NULL;
+    ctx->node_seen_cap = ctx->n_node_seen = 0;
+}
+
+static inline uint32_t _resolve(const dvs_ctx_t *ctx, uint32_t vid);
+
+/* ---- Equal operands ----
+ * Constraints have no way to name a subexpression, so `x * y >= lo; x * y <=
+ * hi` holds two nodes for one value. Compiled apart, neither product sees the
+ * bound on the other, and the search ran out of its budget. The nodes seen in
+ * a compile are kept by content, operands by their own first equal, and equal
+ * ones share a memo entry. */
+typedef struct DvsNodeSeen { uint32_t w[6]; dvs_expr_t ref; } DvsNodeSeen;   /* w[0] 0: free */
+
+static uint32_t _seen_slot(const DvsNodeSeen *t, uint32_t cap, const uint32_t *w) {
+    uint64_t h = 0;
+    for (int i = 0; i < 6; i++) h = (h ^ w[i]) * 0x9E3779B97F4A7C15ULL, h ^= h >> 32;
+    uint32_t i = (uint32_t)h & (cap - 1);
+    while (t[i].w[0] && memcmp(t[i].w, w, sizeof t[i].w) != 0) i = (i + 1) & (cap - 1);
+    return i;
+}
+
+/* The first node of this compile equal to `ref`, or `ref` itself: also for a
+ * kind not compared here, and without memory or stack. */
+static dvs_expr_t _node_first(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref) {
+    uint32_t first;
+    if (ref == EXPR_NULL || dvs_stack_low(&ctx->stack_guard)) return ref;
+    if (_node_get(ctx, _node_key(ref, NODE_FIRST, 0), &first)) return first;
+    const void *n = dvs_pool_ptr(&sp->pool, ref);
+    const ExprKind k = *(const ExprKind *)n;
+    uint32_t w[6] = { (uint32_t)k + 1 };
+    switch (k) {
+    case EXPR_VAR: w[1] = _resolve(ctx, ((const ExprVar *)n)->var_id); break;
+    case EXPR_CONST: {
+        const ExprConst *e = (const ExprConst *)n;
+        w[1] = e->width; w[2] = e->is_signed;
+        w[3] = (uint32_t)e->value; w[4] = (uint32_t)((uint64_t)e->value >> 32);
+        break;
+    }
+    case EXPR_BINARY: {
+        const ExprBinary *e = (const ExprBinary *)n;
+        w[1] = e->op; w[2] = _node_first(ctx, sp, e->lhs); w[3] = _node_first(ctx, sp, e->rhs);
+        break;
+    }
+    case EXPR_UNARY: {
+        const ExprUnary *e = (const ExprUnary *)n;
+        w[1] = e->op; w[2] = _node_first(ctx, sp, e->operand);
+        break;
+    }
+    case EXPR_ITE: {
+        const ExprITE *e = (const ExprITE *)n;
+        w[1] = _node_first(ctx, sp, e->cond);
+        w[2] = _node_first(ctx, sp, e->then_e); w[3] = _node_first(ctx, sp, e->else_e);
+        break;
+    }
+    case EXPR_IN_RANGE: {
+        const ExprInRange *e = (const ExprInRange *)n;
+        w[1] = _node_first(ctx, sp, e->value);
+        w[2] = _node_first(ctx, sp, e->lo); w[3] = _node_first(ctx, sp, e->hi);
+        break;
+    }
+    case EXPR_EXTEND:
+    case EXPR_SV_CAST: {   /* one layout */
+        const ExprSvCast *e = (const ExprSvCast *)n;
+        w[1] = e->sign_extend; w[2] = k == EXPR_SV_CAST ? e->dst_signed : 0;
+        w[3] = e->from_bits; w[4] = e->to_bits; w[5] = _node_first(ctx, sp, e->operand);
+        break;
+    }
+    case EXPR_CAST: {
+        const ExprCast *e = (const ExprCast *)n;
+        w[1] = e->to_bits; w[2] = e->to_signed; w[3] = _node_first(ctx, sp, e->operand);
+        break;
+    }
+    case EXPR_EXTRACT: {
+        const ExprExtract *e = (const ExprExtract *)n;
+        w[1] = e->hi_bit; w[2] = e->lo_bit; w[3] = _node_first(ctx, sp, e->operand);
+        break;
+    }
+    case EXPR_CONCAT: {
+        const ExprConcat *e = (const ExprConcat *)n;
+        w[1] = e->lo_width; w[2] = _node_first(ctx, sp, e->hi); w[3] = _node_first(ctx, sp, e->lo);
+        break;
+    }
+    default: return ref;
+    }
+    if (2 * (ctx->n_node_seen + 1) > ctx->node_seen_cap) {
+        const uint32_t cap = ctx->node_seen_cap ? 2 * ctx->node_seen_cap : 64;
+        DvsNodeSeen *t = cap ? (DvsNodeSeen *)calloc(cap, sizeof *t) : NULL;
+        if (!t) return ref;
+        for (uint32_t i = 0; i < ctx->node_seen_cap; i++)
+            if (ctx->node_seen[i].w[0])
+                t[_seen_slot(t, cap, ctx->node_seen[i].w)] = ctx->node_seen[i];
+        free(ctx->node_seen);
+        ctx->node_seen = t;
+        ctx->node_seen_cap = cap;
+    }
+    DvsNodeSeen *m = &ctx->node_seen[_seen_slot(ctx->node_seen, ctx->node_seen_cap, w)];
+    if (!m->w[0]) {
+        memcpy(m->w, w, sizeof m->w);
+        m->ref = ref;
+        ctx->n_node_seen++;
+    }
+    _node_put(ctx, _node_key(ref, NODE_FIRST, 0), m->ref);
+    return m->ref;
+}
+
+/* The memo entry (what, arg) of ref, or of a node equal to it. */
+static int _node_get_equal(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref, int what,
+                           uint32_t arg, uint32_t *val) {
+    return _node_get(ctx, _node_key(ref, what, arg), val)
+           || _node_get(ctx, _node_key(_node_first(ctx, sp, ref), what, arg), val);
 }
 
 /* A variable or constant: cheaper to compile than to look up. */
@@ -2685,11 +2797,11 @@ static uint32_t _bool_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref) 
     if (ref == EXPR_NULL) return EXPR_NULL;
     int leaf = _node_is_leaf(sp, ref);
     uint32_t g;
-    if (!leaf && _node_get(ctx, _node_key(ref, NODE_BOOL, 0), &g)) return g;
+    if (!leaf && _node_get_equal(ctx, sp, ref, NODE_BOOL, 0, &g)) return g;
     g = _bool_to_var_x(ctx, sp, ref);
     if (g != EXPR_NULL) {
         _rel_note(ctx, sp, ref, g);
-        if (!leaf) _node_put(ctx, _node_key(ref, NODE_BOOL, 0), g);
+        if (!leaf) _node_put(ctx, _node_key(_node_first(ctx, sp, ref), NODE_BOOL, 0), g);
     }
     return g;
 }
@@ -6631,9 +6743,9 @@ static uint32_t _value_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp,
     if (ref == EXPR_NULL) return EXPR_NULL;
     uint32_t r;
     if (width > NODE_ARG_MAX || _node_is_leaf(sp, ref)) return _value_to_var_x(ctx, sp, ref, width);
-    if (_node_get(ctx, _node_key(ref, NODE_VALUE, width), &r)) return r;
+    if (_node_get_equal(ctx, sp, ref, NODE_VALUE, width, &r)) return r;
     r = _value_to_var_x(ctx, sp, ref, width);
-    if (r != EXPR_NULL) _node_put(ctx, _node_key(ref, NODE_VALUE, width), r);
+    if (r != EXPR_NULL) _node_put(ctx, _node_key(_node_first(ctx, sp, ref), NODE_VALUE, width), r);
     return r;
 }
 

@@ -358,6 +358,10 @@ typedef struct dvs_ctx_s {
     struct DvsNodeMemo *node_memo;
     uint32_t           node_memo_cap;
     uint32_t           n_node_memo;
+    /* Its nodes by content: equal ones share a memo entry (_node_first). */
+    struct DvsNodeSeen *node_seen;
+    uint32_t           node_seen_cap;
+    uint32_t           n_node_seen;
     DvsExtMemo        *ext_memo;
     uint32_t           n_ext_memo;
     uint32_t           ext_memo_cap;
