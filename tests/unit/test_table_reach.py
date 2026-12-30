@@ -211,7 +211,7 @@ def _chain_models_sub(form, on, start=CH_S, end=CH_E):
     """Models in a fresh process: DVS_TABLE_REACH is read once per process."""
     env = dict(os.environ, DVS_TABLE_REACH="1" if on else "0", DV_LOG="1")
     env["PYTHONPATH"] = os.pathsep.join(
-        [os.path.dirname(os.path.abspath(__file__)), env.get("PYTHONPATH", "")])
+        [os.path.dirname(os.path.abspath(__file__)), *filter(None, sys.path)])
     code = ("import test_table_reach as t; "
             "print(t._chain_models(%r, %d, %d))" % (form, start, end))
     p = subprocess.run([sys.executable, "-c", code], env=env,
