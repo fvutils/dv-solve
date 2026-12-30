@@ -3923,9 +3923,46 @@ static int _select_table(dvs_ctx_t *ctx, uint32_t r_id, uint32_t idx_id,
     return rc;
 }
 
+/* A table with more rows than this must have at least one row in
+ * _ITE_SPARSE set by an arm. Each row costs compile time, and more on every
+ * propagation; a sparse table says little that the plain ITE does not. */
+#define _ITE_ROWS_FREE 1024u
+#define _ITE_SPARSE    16u
+
+/* Apply every hard top-level `v op c` (an order against a constant) now. The
+ * walk goes newest constraint first, so a bound written before the lookups it
+ * limits is not in the domains yet when _ite_table sizes a table. The walk
+ * applies each again, which changes nothing, and reports any conflict.
+ * Unsigned vars and non-negative constants only: their order needs no
+ * context. Once per compile, and only when a table looks large. */
+static void _early_bounds(dvs_ctx_t *ctx, dvs_problem_t *sp) {
+    if (ctx->early_bounds || !ctx->p2_on) return;
+    ctx->early_bounds = 1;
+    for (dvs_expr_t c = sp->constraints_head; c != EXPR_NULL; ) {
+        const ConstraintSpec *cs = (const ConstraintSpec *)dvs_pool_ptr(&sp->pool, c);
+        c = cs->next;
+        const ExprBinary *b = (const ExprBinary *)dvs_pool_ptr(&sp->pool, cs->root);
+        if (b->kind != EXPR_BINARY) continue;
+        if (b->op != DVS_BIN_LT && b->op != DVS_BIN_LTE &&
+            b->op != DVS_BIN_GT && b->op != DVS_BIN_GTE) continue;
+        uint32_t v; int64_t k; int flip = 0;
+        if (!(_is_var(sp, b->lhs, &v) && _is_const(sp, b->rhs, &k))) {
+            if (!(_is_const(sp, b->lhs, &k) && _is_var(sp, b->rhs, &v))) continue;
+            flip = 1;
+        }
+        v = _resolve(ctx, v);
+        if (k < 0 || v >= ctx->n_vars) continue;
+        const Variable *x = &ctx->vars[v];
+        if (x->width == 0 || x->width > 63 || VAR_IS_TIER2(x->flags) ||
+            (x->flags & VAR_SIGNED)) continue;
+        if (_compile_var_const_cmp(ctx, b->op, v, k, flip) < 0) return;
+    }
+}
+
 /* `ite(h == k0, x0, ite(h == k1, x1, ... xd))` over one var h, each x a
  * constant or pinned var: a fresh var r = the table over h's whole domain
- * (keys absent from the chain take xd). EXPR_NULL when it does not fit. */
+ * (keys absent from the chain take xd). EXPR_NULL when it does not fit, or
+ * the domain is large and few of its values have an arm. */
 static uint32_t _ite_table(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
                            uint32_t width) {
     if (!_table_reach_on()) return EXPR_NULL;
@@ -3953,8 +3990,13 @@ static uint32_t _ite_table(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
     const Variable *hx = &ctx->vars[h];
     if (hx->width == 0 || hx->width > 63 || VAR_IS_TIER2(hx->flags)) return EXPR_NULL;
     int64_t lo = var_lo64(ctx, hx), hi = var_hi64(ctx, hx);
+    if (hi >= lo && (uint64_t)(hi - lo) >= _ITE_ROWS_FREE) {
+        _early_bounds(ctx, sp);
+        lo = var_lo64(ctx, hx); hi = var_hi64(ctx, hx);
+    }
     if (hi < lo || (uint64_t)(hi - lo) >= (1u << 16)) return EXPR_NULL;
     uint32_t m = (uint32_t)(hi - lo) + 1;
+    if (m > _ITE_ROWS_FREE && m / _ITE_SPARSE > depth) return EXPR_NULL;
     size_t sz = 2u * (size_t)m * sizeof(int64_t);
     int64_t *keys = (int64_t *)DVS_ALLOC(ctx->alloc, sz);
     if (!keys) return EXPR_NULL;
@@ -4037,6 +4079,7 @@ static int _has_clauses(dvs_problem_t *sp, uint32_t k, int or_only) {
 
 /* Pin facts for the walk: pin_has[v] for each hard top-level `v == c`. */
 static void _pin_facts(dvs_ctx_t *ctx, dvs_problem_t *sp) {
+    ctx->early_bounds = 0;
     dvs_pin_facts_free(ctx);
     uint32_t n = ctx->n_vars;
     if (!_table_reach_on() || n == 0) return;

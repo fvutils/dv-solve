@@ -417,6 +417,7 @@ typedef struct dvs_ctx_s {
     int64_t           *pin_val;
     uint8_t           *pin_has;
     uint32_t           pin_n;
+    uint8_t            early_bounds;  /* _early_bounds has run in this walk */
     uint64_t           mul_count_max; /* largest leftover-product count
                                        * seen (_mul_count_accept); kept
                                        * across solves of the problem    */

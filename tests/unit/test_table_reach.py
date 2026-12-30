@@ -7,7 +7,7 @@ import pytest
 
 from dv_solve.builder import SolveProblemBuilder
 from dv_solve.ctx import SolveCtx
-from dv_solve.problem import BIN_EQ, BIN_NEQ
+from dv_solve.problem import BIN_EQ, BIN_GT, BIN_GTE, BIN_LT, BIN_LTE, BIN_NEQ
 
 N = 100                                   # > 64: past the old select cap
 TABLE = [(7 * i + 3) % 41 for i in range(N)]
@@ -257,3 +257,85 @@ def test_wide_chain_reach_keeps_models(form, w, base, posts, monkeypatch, capfd)
         elif posts:
             assert posted
         assert got == want
+
+
+# ---- ITE lookups whose index is limited by a constraint, not its domain ----
+
+ARMS = [4, 0, 2, 9, 4, 7]                 # row 6 and up: the default, 99
+
+
+def _bounded(w, bounds, fix=None, n_look=1, signed=False):
+    """h (var 0) is `w` bits wide; `bounds` are (op, const) or (const, op) on
+    it, added before the lookups. Vars 1..n_look = the lookups."""
+    b = SolveProblemBuilder()
+    V, C = b.expr_var, b.expr_const
+    lo, hi = (-(1 << (w - 1)), (1 << (w - 1)) - 1) if signed else (0, (1 << w) - 1)
+    b.add_var(0, w, signed, lo, hi)
+    for j in range(n_look):
+        b.add_var(1 + j, 8, False, 0, 255)
+    for x, y in bounds:
+        b.add_constraint(b.expr_binary(x, V(0), C(y)) if isinstance(x, _Op)
+                         else b.expr_binary(y, C(x), V(0)))
+    for j in range(n_look):
+        e = C(99)
+        for i in range(len(ARMS) - 1, -1, -1):
+            e = b.expr_ite(b.expr_binary(BIN_EQ, V(0), C(i)), C(ARMS[i] + j), e)
+        b.add_constraint(b.expr_binary(BIN_EQ, V(1 + j), e))
+    if fix is not None:
+        b.add_constraint(b.expr_binary(BIN_EQ, V(1), C(fix)))
+    return b.finalize()[0]
+
+
+class _Op(int):
+    pass
+
+
+LTE, LT, GTE, GT = map(_Op, (BIN_LTE, BIN_LT, BIN_GTE, BIN_GT))
+
+
+def _want(h):
+    return ARMS[h] if 0 <= h < len(ARMS) else 99
+
+
+@pytest.mark.parametrize("w", [12, 16, 32, 48])
+@pytest.mark.parametrize("bounds,rows", [
+    ([(LTE, 6)], range(0, 7)),
+    ([(LT, 6), (GT, 1)], range(2, 6)),
+    ([(6, BIN_GTE), (2, BIN_LTE)], range(2, 7)),     # 6 >= h, 2 <= h
+    ([(7, BIN_GT), (GTE, 3)], range(3, 7)),
+])
+def test_index_bounded_by_a_constraint(w, bounds, rows):
+    ctx = SolveCtx(_bounded(w, bounds))
+    seen = set()
+    for seed in range(60):
+        assert ctx.solve(seed=seed) == 0
+        h = ctx.get_value(0)
+        assert h in rows and ctx.get_value(1) == _want(h)
+        seen.add(h)
+    assert seen == set(rows)
+    hs = {h for h in rows if _want(h) == 4}
+    ctx = SolveCtx(_bounded(w, bounds, fix=4))
+    if not hs:
+        assert ctx.solve(seed=1) != 0
+        return
+    for seed in range(10):
+        assert ctx.solve(seed=seed) == 0 and ctx.get_value(0) in hs
+
+
+@pytest.mark.parametrize("w", [12, 16, 32])
+@pytest.mark.parametrize("signed", [False, True])
+def test_index_without_bounds(w, signed):
+    for fix in (None, 9, 99):
+        ctx = SolveCtx(_bounded(w, [], fix=fix, signed=signed))
+        for seed in range(20):
+            assert ctx.solve(seed=seed) == 0
+            r = ctx.get_value(1)
+            h = ctx.get_value(0)
+            assert r == _want(h) and fix in (None, r)
+
+
+def test_contradicting_bounds_are_unsat():
+    with pytest.raises(Exception, match="(?i)unsat|empty"):
+        ctx = SolveCtx(_bounded(16, [(LTE, 6), (GTE, 9)]))
+        assert ctx.solve(seed=1) != 0
+        raise RuntimeError("unsat at solve")
