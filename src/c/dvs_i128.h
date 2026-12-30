@@ -139,6 +139,9 @@ typedef __int128 dvs_i128;
 static inline dvs_i128 dvs_i128_from_i64(int64_t v)  { return (dvs_i128)v; }
 static inline dvs_i128 dvs_i128_from_u64(uint64_t v) { return (dvs_i128)v; }
 static inline int dvs_i128_lt(dvs_i128 a, dvs_i128 b) { return a < b; }
+static inline dvs_i128 dvs_i128_add(dvs_i128 a, dvs_i128 b) { return a + b; }
+static inline dvs_i128 dvs_i128_sub(dvs_i128 a, dvs_i128 b) { return a - b; }
+static inline uint64_t dvs_i128_low(dvs_i128 a) { return (uint64_t)a; }
 #else
 typedef struct { int64_t hi; uint64_t lo; } dvs_i128;
 static inline dvs_i128 dvs_i128_from_i64(int64_t v) {
@@ -150,6 +153,19 @@ static inline dvs_i128 dvs_i128_from_u64(uint64_t v) {
 static inline int dvs_i128_lt(dvs_i128 a, dvs_i128 b) {
     return a.hi != b.hi ? a.hi < b.hi : a.lo < b.lo;
 }
+static inline dvs_i128 dvs_i128_add(dvs_i128 a, dvs_i128 b) {
+    dvs_i128 r;
+    r.lo = a.lo + b.lo;
+    r.hi = (int64_t)((uint64_t)a.hi + (uint64_t)b.hi + (r.lo < a.lo));
+    return r;
+}
+static inline dvs_i128 dvs_i128_sub(dvs_i128 a, dvs_i128 b) {
+    dvs_i128 r;
+    r.lo = a.lo - b.lo;
+    r.hi = (int64_t)((uint64_t)a.hi - (uint64_t)b.hi - (a.lo < b.lo));
+    return r;
+}
+static inline uint64_t dvs_i128_low(dvs_i128 a) { return a.lo; }
 #endif
 
 static inline int dvs_i128_le(dvs_i128 a, dvs_i128 b) { return !dvs_i128_lt(b, a); }

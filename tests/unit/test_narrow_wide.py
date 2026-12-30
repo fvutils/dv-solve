@@ -24,8 +24,8 @@ from dv_solve.builder import SolveProblemBuilder
 from dv_solve.handle import RANDOMIZE_OK, RANDOMIZE_UNSAT, SolveHandle
 from dv_solve.problem import (BIN_ADD, BIN_AND, BIN_ASHR, BIN_BAND, BIN_BOR, BIN_BXOR,
                               BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE, BIN_LSHIFT, BIN_LT,
-                              BIN_LTE, BIN_MUL, BIN_NEQ, BIN_OR, BIN_RSHIFT, BIN_SUB,
-                              UN_INVERT, UN_NEG, UN_NOT, VAR_RAND, VAR_RANDC,
+                              BIN_LTE, BIN_MOD, BIN_MUL, BIN_NEQ, BIN_OR, BIN_RSHIFT,
+                              BIN_SUB, UN_INVERT, UN_NEG, UN_NOT, VAR_RAND, VAR_RANDC,
                               VAR_STATE)
 
 _FULL = (1 << 63) - 1   # the declared range of a variable of 64 bits or more
@@ -211,15 +211,15 @@ def test_foreach_wide_elements_scalar_operator_soft():
 # ---------------------------------------------------------------------------
 
 def _unnarrowable(b, kind):
-    """A 96-bit operator whose result does not fit 63 bits (a product of two
-    40-bit values), or a division over 64 bits."""
+    """A 96-bit operator whose result does not fit 64 bits (a product of two
+    40-bit values), or a division by a variable."""
     b.add_var(0, 40, False, 0, _mask(40))
     b.add_var(1, 40, False, 0, _mask(40))
     x, y = _zext(b, b.expr_var(0), 40, 96), _zext(b, b.expr_var(1), 40, 96)
     if kind == "mul":
         e = b.expr_binary(BIN_MUL, x, y)
         return b.expr_binary(BIN_GT, e, _c(b, 1 << 70, 96))
-    e = b.expr_binary(BIN_DIV, x, _c(b, 3, 96))
+    e = b.expr_binary(BIN_DIV, x, b.expr_binary(BIN_BOR, y, _c(b, 1, 96)))
     return b.expr_binary(BIN_EQ, e, _c(b, 12345, 96))
 
 
@@ -237,7 +237,7 @@ def test_unnarrowable_with_soft_solves_on_bitblast(kind):
         rc, v, _ = h.randomize(seed)
         assert rc == RANDOMIZE_OK
         # The first soft constraint cannot hold; the second one can.
-        assert v[0] * v[1] > 1 << 70 if kind == "mul" else v[0] // 3 == 12345
+        assert v[0] * v[1] > 1 << 70 if kind == "mul" else v[0] // (v[1] | 1) == 12345
         assert v[0] != 77 and v[1] & 0xFF == 0x5A
 
 
@@ -263,7 +263,7 @@ def test_unnarrowable_with_state_solves_on_bitblast(kind):
         if kind == "mul":
             assert v[0] * v[1] > 1 << 70 and v[0] & 0xFF == s
         else:
-            assert v[0] // 3 == 12345
+            assert v[0] // (v[1] | 1) == 12345
 
 
 def test_soft_with_wide_var():
@@ -370,6 +370,23 @@ class _Gen:
             op = r.choice([BIN_LSHIFT, BIN_ASHR] + ([] if S else [BIN_RSHIFT]))
             k = r.choice([0, 1, 3, 8, 31, 32, 63, 64, W - 1, W, W + 3])
             x, fx = self.val(W, S, d - 1)
+            if W > 64 and op != BIN_LSHIFT and r.random() < 0.5:
+                # By a variable amount
+                kn, fk = self.leaf(r.choice([3, 7, 8, 32, 70]), False)
+                fn = ((lambda e: fx(e) >> fk(e)) if op == BIN_RSHIFT or not S
+                      else (lambda e: (_sx(fx(e), W) >> fk(e)) & m))
+                return b.expr_binary(op, x, kn), fn
+            if W > 64 and r.random() < 0.4:
+                # By a constant that is not 0
+                op = r.choice([BIN_DIV, BIN_MOD])
+                q = r.choice([1, 3, 10, 256, (1 << 40) + 1, (1 << 64) - 1, m >> 1])
+                kn = b.expr_const_wide(q, W, S)
+
+                def fn(e):
+                    v = _sx(fx(e), W) if S else fx(e)
+                    z = abs(v) // q if op == BIN_DIV else abs(v) % q
+                    return (-z if v < 0 else z) & m
+                return b.expr_binary(op, x, kn), fn
             if op == BIN_LSHIFT:
                 fn = lambda e: (fx(e) << k) & m
             elif op == BIN_RSHIFT or not S:

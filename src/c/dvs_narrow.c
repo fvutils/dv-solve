@@ -14,8 +14,9 @@
  * signedness. A narrow result is made of the segments: a slice is the
  * concatenation of the segment bits it covers; + - * are done at the width
  * their operands' ranges need (when their values are narrow: a narrow node
- * zero- or sign-extended, or a constant); a comparison is done at 64 bits or
- * less when both values are narrow, else slice by slice from the top.
+ * zero- or sign-extended, or a constant), / % by a constant and right shifts
+ * of a narrow value at its own width; a comparison is done at 64 bits or less
+ * when both values are narrow, else slice by slice from the top.
  */
 #include <stdarg.h>
 #include <stdio.h>
@@ -428,7 +429,8 @@ static int as_int(Nw *N, const Segs *A, Int *o) {
     int all_const = 1;
     for (uint32_t i = 0; i < A->n; i++) all_const &= A->s[i].k == SG_CONST;
     if (all_const) {
-        /* Bits 63 and up all 0: an unsigned value; all 1: a negative int64. */
+        /* Bits 64 and up all 0: an unsigned value; 63 and up all 1: a
+         * negative int64. */
         int b63 = 0, hi0 = 1, hi1 = 1;
         uint64_t v = 0;
         uint32_t at = 0;
@@ -443,9 +445,8 @@ static int as_int(Nw *N, const Segs *A, Int *o) {
         }
         o->is_const = 1;
         if (A->W <= 64) { hi0 = 1; hi1 = 0; b63 = 0; }
-        if (hi0 && !b63) {
+        if (hi0) {
             o->cv = v;
-            o->w = A->W < 64 ? A->W : 64;
             uint32_t bl = bitlen(v);
             o->w = bl ? bl : 1;
             o->s = 0;
@@ -548,9 +549,10 @@ static void seg_arith(Nw *N, uint32_t op, const Segs *A, const Segs *B, uint32_t
         break;
     default: fail(N, W); return;
     }
-    /* An unsigned 64-bit value can pass 2^63, which the engines' int64
-     * storage reads as negative: stop at 63 bits unsigned. */
-    if (r > (rs ? 64u : 63u) || r > W) { fail(N, W); return; }
+    /* A wider + or - could be done in pieces with a carry, but bounds do not
+     * pass through the carries: the search gave up on `a + b in [2^64 + 5,
+     * 2^64 + 10]`, which bit-blast solves in 0.2 ms. */
+    if (r > 64 || r > W) { fail(N, W); return; }
     if (a.is_const && b.is_const) {
         /* Exact in 64 bits: the result fits r <= 64 bits. */
         uint64_t va = a.cv, vb = b.cv;
@@ -564,6 +566,31 @@ static void seg_arith(Nw *N, uint32_t op, const Segs *A, const Segs *B, uint32_t
     dvs_expr_t x = mk_bin(N, op, int_at(N, &a, r, rs), int_at(N, &b, r, rs));
     sg_node(N, out, x, r);
     sg_ext(N, out, W, rs);
+}
+
+/* `A / k` or `A % k`, k a nonzero constant (x / 0 has no value to keep), both
+ * unsigned: neither result is wider than A. */
+static void seg_div(Nw *N, uint32_t op, const Segs *A, const Segs *B, uint32_t W, Segs *out) {
+    Int a, b;
+    if (!as_int(N, A, &a) || !as_int(N, B, &b) || a.s || b.s || !b.is_const || !b.cv) {
+        fail(N, W);
+        return;
+    }
+    const uint32_t w = a.w > b.w ? a.w : b.w;
+    sg_node(N, out, mk_bin(N, op, int_at(N, &a, w, 0), int_at(N, &b, w, 0)), w);
+    sg_ext(N, out, W, 0);
+}
+
+/* `A >> amt` or, when `arith`, `A >>> amt` by a variable amount: a narrow
+ * value's result is no wider than it. */
+static void seg_shr(Nw *N, int arith, const Segs *A, dvs_expr_t amt, uint32_t W, Segs *out) {
+    Int a, k;
+    Segs K = { 0 };
+    selfseg(N, amt, &K);
+    if (!as_int(N, A, &a) || !as_int(N, &K, &k) || k.s || (a.s && !arith)) { fail(N, W); return; }
+    sg_node(N, out, mk_bin(N, a.s ? DVS_BIN_ASHR : DVS_BIN_RSHIFT, int_at(N, &a, a.w, a.s),
+                           int_at(N, &k, k.w, 0)), a.w);
+    sg_ext(N, out, W, a.s);
 }
 
 /* `& | ^` piece by piece. */
@@ -637,19 +664,28 @@ static void seg_of(Nw *N, dvs_expr_t r, uint32_t W, uint8_t S, Segs *out) {
             leave(N);
             return;
         }
-        if (b.op == DVS_BIN_DIV || b.op == DVS_BIN_MOD) { fail(N, W); leave(N); return; }
+        if (b.op == DVS_BIN_DIV || b.op == DVS_BIN_MOD) {
+            Segs A = { 0 }, B = { 0 };
+            seg_of(N, b.lhs, W, S, &A);
+            seg_of(N, b.rhs, W, S, &B);
+            if (!N->err) seg_div(N, b.op, &A, &B, W, out);
+            leave(N);
+            return;
+        }
         if (is_shift(b.op)) {
             /* >> of a signed value: SV elaboration makes it logical, but an
              * EXPLICIT problem's engines read it as they please; left as is. */
             uint32_t k;
-            if ((b.op == DVS_BIN_RSHIFT && S) || !shift_amount(N, b.rhs, &k)) {
+            const int fixed = shift_amount(N, b.rhs, &k);
+            if ((b.op == DVS_BIN_RSHIFT && S) || (!fixed && b.op == DVS_BIN_LSHIFT)) {
                 fail(N, W);
                 leave(N);
                 return;
             }
             Segs A = { 0 };
             seg_of(N, b.lhs, W, S, &A);
-            if (N->err) { leave(N); return; }
+            if (!N->err && !fixed) seg_shr(N, b.op == DVS_BIN_ASHR && S, &A, b.rhs, W, out);
+            if (N->err || !fixed) { leave(N); return; }
             if (k > W) k = W;
             if (b.op == DVS_BIN_LSHIFT) {
                 sg_fill(N, out, k, 0, EXPR_NULL, 0);
@@ -853,7 +889,8 @@ static Val const_val(const Segs *A, int sgn) {
         if (!hi0) v.big = 1;
         return v;
     }
-    if ((b63 && hi1) || (!b63 && hi0)) { v.neg = b63; return v; }
+    if (at > 64 ? hi0 : !b63) return v;      /* not negative: any 64 bits */
+    if (b63 && hi1) { v.neg = 1; return v; }
     v.big = top ? -1 : 1;
     return v;
 }
@@ -880,8 +917,7 @@ static uint32_t flip_cmp(uint32_t op) {
  * outside it, else compared at x's own type. 0 when it does not apply. */
 static int cmp_const(Nw *N, uint32_t op, const Int *x, const Segs *K, uint8_t S, Bo *out) {
     int eq = op == DVS_BIN_EQ || op == DVS_BIN_NEQ;
-    /* A narrow unsigned 64-bit value can pass 2^63 (see seg_arith). */
-    if (x->is_const || (!x->s && x->w > 63) || (!eq && !S && x->s)) return 0;
+    if (x->is_const || (!eq && !S && x->s)) return 0;
     Val c = const_val(K, eq ? x->s : S);
     Val lo = { 0, 0, 0 }, hi = { 0, 0, mask(x->w) };
     if (x->s) {
@@ -920,14 +956,12 @@ static Bo cmp_segs(Nw *N, uint32_t op, const Segs *A, const Segs *B, uint8_t S) 
             return r;
     }
     if (as_int(N, A, &a) && as_int(N, B, &b) && (eq || S || (!a.s && !b.s))) {
-        /* Two narrow values: their own comparison, at 64 bits or less. An
-         * unsigned 64-bit pair is compared slice by slice instead: the
-         * engines read a value over 2^63 as negative. */
+        /* Two narrow values: their own comparison, at 64 bits or less. */
         uint32_t cw;
         uint8_t cs;
         if (!a.s && !b.s) { cw = a.w > b.w ? a.w : b.w; cs = 0; }
         else { cw = sw_of(&a) > sw_of(&b) ? sw_of(&a) : sw_of(&b); cs = 1; }
-        if (cw <= (cs ? 64u : 63u)) {
+        if (cw <= 64) {
             if (a.is_const && b.is_const) {
                 Seg x = { SG_CONST, cw, 0, EXPR_NULL, 0 }, y = x;
                 uint64_t va = a.cv, vb = b.cv;

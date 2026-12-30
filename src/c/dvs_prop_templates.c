@@ -5528,43 +5528,61 @@ uint32_t prop_add_all_different(dvs_ctx_t *ctx, uint32_t n_vars,
 /* SumEq_32: result == summand[0] + summand[1] + ... + summand[N-1]   */
 /* ------------------------------------------------------------------ */
 
+/* v's bound `b` as an integer: an unsigned 64-bit one is stored as a pattern. */
+static int _sum_u64(const Variable *v) { return !(v->flags & VAR_SIGNED) && v->width >= 64; }
+static dvs_i128 _sum_val(const Variable *v, int64_t b) {
+    return _sum_u64(v) ? dvs_i128_from_u64((uint64_t)b) : dvs_i128_from_i64(b);
+}
+
+/* v in [lo, hi]. A bound that is news to v and has no int64 spelling there is
+ * past the end of its domain. */
+static PropResult _sum_tighten(dvs_ctx_t *ctx, uint32_t vid, dvs_i128 lo, dvs_i128 hi) {
+    const Variable *v = &ctx->vars[vid];
+    const dvs_i128 max = _sum_u64(v) ? dvs_i128_from_u64(UINT64_MAX) : dvs_i128_from_i64(INT64_MAX);
+    const dvs_i128 min = dvs_i128_from_i64(_sum_u64(v) ? 0 : INT64_MIN);
+    PropResult r;
+    if (dvs_i128_lt(_sum_val(v, var_lo64(ctx, v)), lo)) {
+        if (dvs_i128_lt(max, lo)) return PROP_CONFLICT;
+        if ((r = ctx_tighten_lb64(ctx, vid, (int64_t)dvs_i128_low(lo))) != PROP_OK) return r;
+    }
+    if (dvs_i128_lt(hi, _sum_val(v, var_hi64(ctx, v)))) {
+        if (dvs_i128_lt(hi, min)) return PROP_CONFLICT;
+        if ((r = ctx_tighten_ub64(ctx, vid, (int64_t)dvs_i128_low(hi))) != PROP_OK) return r;
+    }
+    return PROP_OK;
+}
+
+/* An exact integer sum, in 128 bits: unsigned 64-bit bounds and their sums
+ * pass int64, where a summand's negative lower bound (`r.lo - others.hi`) read
+ * as a huge one refuted `100 == u64 + u8`. */
 static PropResult _fire_sum_eq_32(Propagator *self, dvs_ctx_t *ctx) {
     SumEq_32_t *s = (SumEq_32_t *)self;
     uint32_t n = s->n_vars;  /* total watches: [0]=result, [1..n-1]=summands */
     uint32_t rid = s->var_ids[0];
 
-    /* Compute sum of lower bounds and sum of upper bounds.
-     * Use var_lo64/var_hi64 to correctly handle tier-0 (32-bit signed/unsigned)
-     * and tier-1 (32-bit unsigned promoted to 64-bit) variable storage. */
-    int64_t sum_lo = 0, sum_hi = 0;
+    dvs_i128 sum_lo = dvs_i128_from_i64(0), sum_hi = sum_lo;
     for (uint32_t i = 1; i < n; i++) {
-        sum_lo += var_lo64(ctx, &ctx->vars[s->var_ids[i]]);
-        sum_hi += var_hi64(ctx, &ctx->vars[s->var_ids[i]]);
+        const Variable *v = &ctx->vars[s->var_ids[i]];
+        sum_lo = dvs_i128_add(sum_lo, _sum_val(v, var_lo64(ctx, v)));
+        sum_hi = dvs_i128_add(sum_hi, _sum_val(v, var_hi64(ctx, v)));
     }
 
     /* Forward: tighten result bounds */
-    PropResult r;
-    if ((r = ctx_tighten_lb64(ctx, rid, sum_lo)) != PROP_OK) return r;
-    if ((r = ctx_tighten_ub64(ctx, rid, sum_hi)) != PROP_OK) return r;
+    PropResult r = _sum_tighten(ctx, rid, sum_lo, sum_hi);
+    if (r != PROP_OK) return r;
 
     /* Backward: for each summand i, tighten using
      *   xi_lo >= result_lo - sum_of_others_hi
      *   xi_hi <= result_hi - sum_of_others_lo */
-    int64_t r_lo = var_lo64(ctx, &ctx->vars[rid]);
-    int64_t r_hi = var_hi64(ctx, &ctx->vars[rid]);
-
+    const Variable *rv = &ctx->vars[rid];
+    dvs_i128 r_lo = _sum_val(rv, var_lo64(ctx, rv)), r_hi = _sum_val(rv, var_hi64(ctx, rv));
     for (uint32_t i = 1; i < n; i++) {
-        /* sum of all OTHER summands' bounds */
-        int64_t vi_lo = var_lo64(ctx, &ctx->vars[s->var_ids[i]]);
-        int64_t vi_hi = var_hi64(ctx, &ctx->vars[s->var_ids[i]]);
-        int64_t others_lo = sum_lo - vi_lo;
-        int64_t others_hi = sum_hi - vi_hi;
-
-        int64_t new_lo = r_lo - others_hi;
-        int64_t new_hi = r_hi - others_lo;
-
-        if ((r = ctx_tighten_lb64(ctx, s->var_ids[i], new_lo)) != PROP_OK) return r;
-        if ((r = ctx_tighten_ub64(ctx, s->var_ids[i], new_hi)) != PROP_OK) return r;
+        const Variable *v = &ctx->vars[s->var_ids[i]];
+        dvs_i128 others_lo = dvs_i128_sub(sum_lo, _sum_val(v, var_lo64(ctx, v)));
+        dvs_i128 others_hi = dvs_i128_sub(sum_hi, _sum_val(v, var_hi64(ctx, v)));
+        r = _sum_tighten(ctx, s->var_ids[i], dvs_i128_sub(r_lo, others_hi),
+                         dvs_i128_sub(r_hi, others_lo));
+        if (r != PROP_OK) return r;
     }
 
     return PROP_OK;

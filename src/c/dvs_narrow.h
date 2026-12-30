@@ -18,8 +18,9 @@ extern "C" {
  * A value over 64 bits is taken apart into slices of at most 64 bits (of
  * variables, constants and narrow subexpressions); zero and sign extensions,
  * concatenations, slices, casts, bitwise operators and shifts by a constant
- * move the slices, and + - * whose result provably fits 63 bits unsigned (64
- * signed) are done at that width. A comparison of two such values compares
+ * move the slices; + - * whose result provably fits 64 bits are done at that
+ * width, and / % by a nonzero constant and right shifts, of a value that fits
+ * 64 bits, at its width. A comparison of two such values compares
  * them at 64 bits or less, or slice by slice (lexicographically, the top
  * slice signed in a signed context). Each rewrite is an equivalence under
  * the SV rules (dvs_sv.h), and its nodes are in EXPLICIT form, so it means

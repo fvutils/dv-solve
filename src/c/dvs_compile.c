@@ -206,6 +206,9 @@ static int _is_const(dvs_problem_t *sp, dvs_expr_t r, int64_t *out_val) {
     return 1;
 }
 
+static int _init_aux_tiered(dvs_ctx_t *ctx, Variable *v, uint32_t width,
+                            uint8_t flags, int64_t lo, int64_t hi);
+
 /*
  * Handle a var-const or const-var comparison by tightening bounds
  * directly at compile time (no propagator needed; constant bounds).
@@ -252,13 +255,14 @@ static int _compile_var_const_cmp(dvs_ctx_t *ctx, dvs_binop_t op,
             }
         }
         /* General case: create a const-var and add an NE propagator. The
-         * constant is held at its own value (a tier-0 int32 slot would
-         * truncate an unsigned 32-bit constant >= 2^31). */
+         * constant lies in the var's domain, so it takes the var's own type:
+         * as a signed value, an unsigned 64-bit one >= 2^63 was a number the
+         * var never has, and was not excluded. */
         if (dvs_ctx_room(ctx, 1)) {
             uint32_t cv_id = ctx->n_vars;
-            if (_init_const_singleton(ctx, &ctx->vars[cv_id], cv,
-                    ctx->vars[vid].flags & VAR_SIGNED,
-                    ctx->vars[vid].width) != 0)
+            if (_init_aux_tiered(ctx, &ctx->vars[cv_id], ctx->vars[vid].width,
+                                 (uint8_t)(VAR_AUX | (ctx->vars[vid].flags & VAR_SIGNED)),
+                                 cv, cv) != 0)
                 return 0;
             ctx->n_vars = cv_id + 1;
             if (ctx->watcher_heads) ctx->watcher_heads[cv_id] = EXPR_NULL;
@@ -706,6 +710,7 @@ static int _split_cmp_bool(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref, ui
 static int _is_split_var(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t r);
 static uint32_t _bool_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref);
 static uint32_t _invert_guard(dvs_ctx_t *ctx, uint32_t g);
+static uint32_t _nonzero_guard(dvs_ctx_t *ctx, uint32_t vid);
 static int _split_cmp_bool(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
                            uint32_t *g);
 
@@ -2689,6 +2694,109 @@ static uint32_t _bool_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref) 
     return g;
 }
 
+/* `vid` as a truth value: itself when its domain is inside [0,1] (domains only
+ * narrow, so it stays there), else a guard g <-> vid != 0. An unsigned 64-bit
+ * upper bound of 2^63 or more is stored negative: not inside. */
+static uint32_t _nonzero_guard(dvs_ctx_t *ctx, uint32_t vid) {
+    const Variable *v = &ctx->vars[vid];
+    const int64_t hi = var_hi64(ctx, v);
+    if (var_lo64(ctx, v) >= 0 && hi >= 0 && hi <= 1) return vid;
+    uint32_t v_w = v->width;
+    uint8_t  v_sf = v->flags & VAR_SIGNED;
+    if (!dvs_ctx_room(ctx, 1)) return EXPR_NULL;      /* may move vars */
+    uint32_t z = ctx->n_vars;
+    if (_init_aux_tiered(ctx, &ctx->vars[z], v_w, (uint8_t)(VAR_AUX | v_sf), 0, 0) != 0)
+        return EXPR_NULL;
+    ctx->n_vars = z + 1;
+    if (ctx->watcher_heads) ctx->watcher_heads[z] = EXPR_NULL;
+    uint32_t g = _new_guard(ctx);
+    if (g == EXPR_NULL) return EXPR_NULL;
+    if (_var_needs_wide(ctx, vid) || _var_needs_wide(ctx, z))
+        prop_add_reification_eq_64(ctx, g, vid, z, 0);
+    else
+        prop_add_reification_eq_32(ctx, g, vid, z, 0);
+    return _invert_guard(ctx, g);
+}
+
+/* A constraint `result == f(operands)` (sum, countones, clog2) or an array
+ * select, reified as g <-> it. f is total, so it gets a variable t of its own,
+ * t == f(operands) always, and g <-> result == t: what g is says nothing about
+ * the operands but through t. A select has no value for an index out of range,
+ * where it is false: g <-> OR over i of (index == i && result == base[i]).
+ * The operands are variables, as in _compile_constraint. */
+static uint32_t _result_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref) {
+    const void *n = dvs_pool_ptr(&sp->pool, ref);
+    const ExprKind k = *(const ExprKind *)n;
+    uint32_t x;
+    if (k == EXPR_ARRAY_SELECT) {
+        ExprArraySelect as = *(const ExprArraySelect *)n;
+        uint32_t r = _value_to_var(ctx, sp, as.result, 0);
+        if (r == EXPR_NULL || !_is_var(sp, as.index, &x) || as.n_elems > 64) return EXPR_NULL;
+        x = _resolve(ctx, x);
+        uint32_t acc = _const_guard(ctx, 0);
+        for (uint32_t i = 0; i < as.n_elems && acc != EXPR_NULL; i++) {
+            if (as.base_var_id + i >= ctx->n_vars_capacity) return EXPR_NULL;
+            uint32_t el = _resolve(ctx, as.base_var_id + i);
+            /* Of different signedness, the engines differ on what is equal */
+            if ((ctx->vars[el].flags ^ ctx->vars[r].flags) & VAR_SIGNED) return EXPR_NULL;
+            uint32_t c = _adjacent_const_var(ctx, x, i, 0);
+            if (c == EXPR_NULL) return EXPR_NULL;
+            acc = _or_guards(ctx, acc, _and_guards(ctx, _reify_cmp_var_var(ctx, DVS_BIN_EQ, x, c),
+                                                   _reify_cmp_var_var(ctx, DVS_BIN_EQ, r, el)));
+        }
+        return acc;
+    }
+    const dvs_expr_t result = k == EXPR_SUM         ? ((const ExprSum *)n)->result
+                              : k == EXPR_COUNTONES ? ((const ExprCountones *)n)->result
+                                                    : ((const ExprClog2 *)n)->result;
+    const uint32_t ns = k == EXPR_SUM ? ((const ExprSum *)n)->n_vars : 1;
+    uint32_t r = _value_to_var(ctx, sp, result, 0);
+    if (r == EXPR_NULL || ns == 0) return EXPR_NULL;
+    uint32_t *ids = (uint32_t *)DVS_ALLOC(ctx->alloc, (size_t)ns * sizeof *ids);
+    if (!ids) return EXPR_NULL;
+    const dvs_expr_t *xs = k == EXPR_SUM
+                               ? (const dvs_expr_t *)((const ExprSum *)n + 1)
+                               : k == EXPR_COUNTONES ? &((const ExprCountones *)n)->operand
+                                                     : &((const ExprClog2 *)n)->operand;
+    int64_t lo = 0, hi = k == EXPR_SUM ? 0 : 64;
+    int ok = 1;
+    for (uint32_t i = 0; i < ns && ok; i++) {
+        int64_t l, h;
+        ok = _is_var(sp, xs[i], &ids[i]);
+        if (!ok) break;
+        ids[i] = _resolve(ctx, ids[i]);
+        if (k == EXPR_SUM)
+            ok = _rng64(ctx, ids[i], &l, &h) && !dvs_add_i64_ovf(lo, l, &lo)
+                 && !dvs_add_i64_ovf(hi, h, &hi);
+        else
+            ok = ctx->vars[ids[i]].width <= 64;
+    }
+    /* t is read in r's order beside it: r's signedness, or signed beside a
+     * narrower unsigned r, whose values int64 also holds. */
+    const int r_u64 = !(ctx->vars[r].flags & VAR_SIGNED) && ctx->vars[r].width >= 64;
+    const int t_sgn = lo < 0 || (ctx->vars[r].flags & VAR_SIGNED);
+    if (t_sgn && r_u64) ok = 0;
+    uint32_t t = EXPR_NULL, g = EXPR_NULL;
+    if (ok && dvs_ctx_room(ctx, 1)) {
+        t = ctx->n_vars;
+        if (_init_aux_tiered(ctx, &ctx->vars[t], 64, (uint8_t)(VAR_AUX | (t_sgn ? VAR_SIGNED : 0)),
+                             lo, hi) != 0) {
+            t = EXPR_NULL;
+        } else {
+            ctx->n_vars = t + 1;
+            if (ctx->watcher_heads) ctx->watcher_heads[t] = EXPR_NULL;
+        }
+    }
+    if (t != EXPR_NULL) {
+        uint32_t p = k == EXPR_SUM         ? prop_add_sum_eq_32(ctx, t, ns, ids, 0)
+                     : k == EXPR_COUNTONES ? prop_add_countones_32(ctx, t, ids[0], 0)
+                                           : prop_add_clog2_32(ctx, t, ids[0], 0);
+        if (p != EXPR_NULL) g = _reify_cmp_var_var(ctx, DVS_BIN_EQ, r, t);
+    }
+    DVS_RELEASE(ctx->alloc, ids, (size_t)ns * sizeof *ids);
+    return g;
+}
+
 static uint32_t _bool_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref) {
     if (ref == EXPR_NULL || dvs_stack_low(&ctx->stack_guard)) return EXPR_NULL;
     ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, ref);
@@ -2702,25 +2810,8 @@ static uint32_t _bool_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref
         /* A guard is 0/1. A variable whose domain is wider is true when
          * nonzero, so it gets a guard `g <-> v != 0`. Returned as is, a 2-bit
          * v = 2 made `!v` (1 - g) come out -1 and `!v || a` wrong-unsat
-         * (B98). Domains only narrow, so one inside [0,1] now stays there. */
-        const Variable *v = &ctx->vars[vid];
-        if (var_lo64(ctx, v) >= 0 && var_hi64(ctx, v) <= 1) return vid;
-        uint32_t v_w = v->width;
-        uint8_t  v_sf = v->flags & VAR_SIGNED;
-        if (!dvs_ctx_room(ctx, 1)) return EXPR_NULL;      /* may move vars */
-        uint32_t z = ctx->n_vars;
-        if (_init_aux_tiered(ctx, &ctx->vars[z], v_w,
-                             (uint8_t)(VAR_AUX | v_sf), 0, 0) != 0)
-            return EXPR_NULL;
-        ctx->n_vars = z + 1;
-        if (ctx->watcher_heads) ctx->watcher_heads[z] = EXPR_NULL;
-        uint32_t g = _new_guard(ctx);
-        if (g == EXPR_NULL) return EXPR_NULL;
-        if (_var_needs_wide(ctx, vid) || _var_needs_wide(ctx, z))
-            prop_add_reification_eq_64(ctx, g, vid, z, 0);
-        else
-            prop_add_reification_eq_32(ctx, g, vid, z, 0);
-        return _invert_guard(ctx, g);
+         * (B98). */
+        return _nonzero_guard(ctx, vid);
     }
     if (k == EXPR_CONST) {
         if (!dvs_ctx_room(ctx, 1)) return EXPR_NULL;
@@ -2753,8 +2844,12 @@ static uint32_t _bool_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref
             prop_add_bounds_add_32(ctx, one_id, not_gid, inner, 0);
             return not_gid;
         }
-        return EXPR_NULL;
+        goto value;
     }
+
+    if (k == EXPR_REACH) return EXPR_NULL;
+    if (k == EXPR_SUM || k == EXPR_COUNTONES || k == EXPR_CLOG2 || k == EXPR_ARRAY_SELECT)
+        return _result_to_var(ctx, sp, ref);
 
     /* G8: membership as a REIFIABLE LEAF, not just a constraint root.
      *
@@ -2840,12 +2935,12 @@ static uint32_t _bool_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref
      * constraint went uncompiled, every seeded solve was downgraded to
      * `unknown` by validation, and --mode=verilator fell back to bit-blast
      * re-diversification, which nearly never moved off one model. Only 1-bit
-     * branches: a wider ite has no truth value to reify. */
+     * branches: a wider ite is true when its value is not 0. */
     if (k == EXPR_ITE) {
         ExprITE *ei = (ExprITE *)dvs_pool_ptr(&sp->pool, ref);
         if (_expr_width(ctx, sp, ei->then_e, 0) > 1 ||
             _expr_width(ctx, sp, ei->else_e, 0) > 1)
-            return EXPR_NULL;
+            goto value;
         uint32_t gc = _bool_to_var(ctx, sp, ei->cond);
         if (gc == EXPR_NULL) return EXPR_NULL;
         uint32_t ga = _bool_to_var(ctx, sp, ei->then_e);
@@ -2858,7 +2953,7 @@ static uint32_t _bool_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref
         return g;
     }
 
-    if (k != EXPR_BINARY) return EXPR_NULL;
+    if (k != EXPR_BINARY) goto value;
 
     ExprBinary *eb = (ExprBinary *)dvs_pool_ptr(&sp->pool, ref);
 
@@ -3080,10 +3175,15 @@ static uint32_t _bool_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref
         return _reify_cmp_var_var(ctx, eb->op, a_id, b_id);
     }
     default:
+        /* _value_to_var sends these back here */
+        if (_is_bool_op(eb->op)) return EXPR_NULL;
         break;
     }
 
-    return EXPR_NULL;
+value: ;
+    /* A value, not a truth: true when it is not 0. */
+    uint32_t v = _value_to_var(ctx, sp, ref, 0);
+    return v == EXPR_NULL ? EXPR_NULL : _nonzero_guard(ctx, v);
 }
 
 /* Recursively materialise an expression as a solver variable.
@@ -6145,8 +6245,9 @@ static uint32_t _value_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp,
         int cond_ok = 0;
 
         if (_is_var(sp, ite->cond, &cond_id)) {
-            cond_id = _resolve(ctx, cond_id);
-            cond_ok = 1;
+            /* true when not 0: the propagator reads a 0/1 guard */
+            cond_id = _nonzero_guard(ctx, _resolve(ctx, cond_id));
+            cond_ok = cond_id != EXPR_NULL;
         } else {
             /* Try the general Boolean materialiser first (handles AND/OR/
              * NOT and nested comparisons). Fall back to the legacy
@@ -7629,10 +7730,8 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
          * the propagators applied whichever way the condition went (B53). */
         uint32_t g;
         if (cond_is_var) {
-            g = _resolve(ctx, cond_var_id);
-            /* A var condition is a Bool; anything wider would need g != 0. */
-            if (var_lo64(ctx, &ctx->vars[g]) < 0 || var_hi64(ctx, &ctx->vars[g]) > 1)
-                return 0;
+            g = _nonzero_guard(ctx, _resolve(ctx, cond_var_id));
+            if (g == EXPR_NULL) return 0;
         } else {
             g = _bool_to_var(ctx, sp, ite->cond);
             if (g == EXPR_NULL) return 0;
@@ -7876,7 +7975,10 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
                 int cond_ok = _is_var(sp, ite->cond, &cond_id);
                 int then_ok = _is_var(sp, ite->then_e, &a_id);
                 int else_ok = _is_var(sp, ite->else_e, &b_id);
-                if (cond_ok) cond_id = _resolve(ctx, cond_id);
+                if (cond_ok) {
+                    cond_id = _nonzero_guard(ctx, _resolve(ctx, cond_id));
+                    cond_ok = cond_id != EXPR_NULL;
+                }
                 if (then_ok) a_id    = _resolve(ctx, a_id);
                 if (else_ok) b_id    = _resolve(ctx, b_id);
 

@@ -1595,7 +1595,12 @@ static int randomize(dvs_handle_t *h, const dvs_ref_t *refs, const uint32_t *mod
 
     for (int attempt = 0;; attempt++) {
         int rc = solve_once(h, refs, seed);
-        if (rc == RANDOMIZE_PINNED) {
+        /* A search that ran out of its budget goes the same way: bit-blast
+         * may decide it. For good, as the next call would likely spend the
+         * budget (seconds) again. */
+        if (rc == RANDOMIZE_PINNED
+                || (rc == DVS_RANDOMIZE_GAVE_UP && h->engine == DVS_ENGINE_AUTO
+                    && dvs_solver_engine(h->ctx) == DVS_ENGINE_CDCL)) {
             /* From now on every call: the context goes. */
             dvs_solver_free(h->ctx);
             h->ctx = NULL;

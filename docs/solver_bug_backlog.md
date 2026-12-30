@@ -1470,6 +1470,47 @@ fsm impl 0.012/0.005/0.005 vs 0.006/0.006/0.004 s; hdr case s1 0.057 vs
 turned into loops, the rest bounded and listed. Results:
 `bench/seqgen/RESULTS.md` "Batch 3".
 
+### 2026-12-30 — why CDCL refused soft constraints (B141–B144)
+
+A soft (or guarded) constraint compiles as a 0/1 variable g <-> constraint
+(`_bool_to_var`). What it refused, for variables of 64 bits or less, was never a
+limit of CDCL, only a missing case: `sum`, `countones`, `clog2` and
+`array_select` had no reified form, nor had an `ite`/value over 32 bits used as
+a condition. All compile now. Over 64 bits, `dvs_narrow.c` now also takes
+`+ - *` up to a full 64-bit result (was 63 unsigned), `/ %` by a nonzero
+constant, and right shifts by a variable amount. Still refused, so solved on
+bit-blast: results that need more than 64 bits, `/ %` over 64 bits by a
+variable, a guarded `sum` whose range has no int64 spelling (full unsigned
+64-bit summands), a guarded `array_select` of over 64 elements or of mixed
+signedness, and a guarded `reach`.
+
+CDCL gives up after seconds (its work budget) on some tight ranges over an add
+whose terms are slices, e.g. `u40[30:0] + u40[30:0] in [2^31+5, 2^31+10]`, at any
+width; bit-blast solves these fast. The call used to fail (`GAVE_UP`). A handle
+on the automatic engine now solves it on bit-blast, and stays there, so only the
+first call is slow. Still open: why bounds do not get through the slice.
+
+Comparing the new forms with brute force found four older wrong answers, all in
+plain hard constraints too. All four are in `main` at `daec069` (0.11.0) as well. Regression for all: `tests/unit/test_cdcl_guarded_forms.py`.
+
+### B141 — a negative `ite` condition read as false (wrong model) (FIXED 2026-12-30)
+`x == (c ? 5 : 9)` with a signed 4-bit c = -1 gave 9: the condition variable was
+used as a 0/1 guard whenever its upper bound was at most 1. Fix: `_nonzero_guard`
+uses it directly only when its domain lies in [0,1], else reifies `c != 0`.
+
+### B142 — `sum` with an unsigned 64-bit term (wrong unsat) (FIXED 2026-12-30)
+`100 == u64 + u8` was unsat: `_fire_sum_eq_32` computed bounds in int64, so
+100 - 255 read as a huge unsigned lower bound. Fix: 128-bit bounds.
+
+### B143 — an unsigned 64-bit value used as a condition (wrong model) (FIXED 2026-12-30)
+In `u64 -> y == 5` the upper bound 2^64-1 is stored as -1, so it passed the
+"at most 1" test and the variable was taken for a 0/1 guard. Same fix as B141.
+
+### B144 — unsigned 64-bit `x != K`, K >= 2^63, not enforced (wrong model) (FIXED 2026-12-30)
+`_compile_var_const_cmp` held K in a signed constant, a negative number that an
+unsigned x never equals, so `_fire_bounds_ne_64` (rightly) excluded nothing.
+Fix: K takes x's own width and signedness.
+
 ### 2026-10-10 — translator stack work (B112–B114, uncommitted)
 
 Found while reducing the SMT-LIB2 translator's stack per level and moving its
