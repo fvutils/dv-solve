@@ -1,7 +1,7 @@
 # dv-solve 0.11.0: release notes for the maintainer
 
 Written 2026-12-23, updated 2026-12-30. On top of a326dba (0.10.0). The solver work
-is on `main`, up to daec069. Nothing is tagged or published yet.
+is on `main`, up to daec069. The tag `v0.11.0` publishes it (see "Releasing").
 
 "0.10.0" below is a clean build of a326dba, and "0.11.0" is this work. Both
 are Release builds, timed on the same host with one process running at a time.
@@ -11,7 +11,9 @@ are Release builds, timed on the same host with one process running at a time.
 - Long sequences of dependent steps (routes through a mesh, state machines,
   header chains) solve much faster. Several cases that gave up or were killed
   now finish in under 0.1 s of solving. Recognising the chains costs some
-  compile time (see "Compile time").
+  compile time (see "Compile time"). **This is for problems built through the
+  dv-solve API. It has not been seen for constraints that come from Verilator**
+  (see "Through Verilator").
 - Ordinary problems run at the same speed as in 0.10.0, except for the small
   slowdowns under "Remaining slowdowns".
 - On problems with variables over 32 bits, solving is about 9% faster on
@@ -48,10 +50,26 @@ are Release builds, timed on the same host with one process running at a time.
   on an Intel Mac stays on 0.10.0, and asking for 0.11.0 finds nothing to install.
   Wheels remain for macOS arm64, Linux x86_64 and aarch64, and Windows x64.
 
+## Through Verilator
+
+Eight SystemVerilog chain benches (FSM, header stack, table and mesh walks) run at
+about the same speed on 0.10.0 and 0.11.0 through `dv-solve-smt2`, with
+`+verilator+rand+sampler+solver` on. Nothing got slower, but the chain gains do not
+show:
+
+- Verilator declares an array logic, and dv-solve sends that to its bit-blast engine.
+  The chain recognition is in the CDCL engine's compile step.
+- Forcing CDCL (`--engine=cdcl`) gives no clear gain either. Why has not been traced.
+- On one of the benches (a 24-step header stack) the answers barely vary: 3 distinct in
+  20 calls, of 57599 solutions. 0.10.0 does the same.
+
+The benches and the figures are on the branch `simbench-chains`, in
+`docs/perf/simbench_chains_2026-12-30.md`.
+
 ## Releasing
 
-The solver work reached `main` at daec069 through GitHub pull request 10. Only the
-tag is left. It publishes to PyPI and cannot be undone:
+The solver work reached `main` at daec069 through GitHub pull request 10. The tag
+publishes to PyPI and cannot be undone:
 
 ```sh
 cd /packets/fvutils/dv-solve-mesh
