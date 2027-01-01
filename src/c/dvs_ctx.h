@@ -456,6 +456,8 @@ typedef struct dvs_ctx_s {
     uint8_t            guard_ix_dirty;
     uint8_t            guard_ix_orphans;
     uint64_t           guard_ix_scan;
+    uint64_t           guard_visits;  /* guard entries looked at by wakes and
+                                       * index builds so far (for tests)    */
     uint32_t          *prop_constraint_id; /* constraint_id for each propagator */
     PropQueue          queue;         /* 16-level priority queue       */
     uint64_t           unassigned_mask; /* bit i set = var i unassigned */
@@ -854,6 +856,10 @@ uint32_t  dvs_ctx_decision_level(const dvs_ctx_t *ctx);
 
 /** Return the total trail entry count. */
 uint64_t  dvs_ctx_trail_count(const dvs_ctx_t *ctx);
+
+/** Return how many guard entries wakes and guard index builds have looked at
+ * since the context was made (for tests: a work count, not a time). */
+uint64_t  dvs_ctx_guard_visits(const dvs_ctx_t *ctx);
 
 /** Return the constraint_id for propagator prop_idx, or 0 if unknown/out-of-range. */
 uint32_t  dvs_prop_constraint_id(const dvs_ctx_t *ctx, uint32_t prop_idx);

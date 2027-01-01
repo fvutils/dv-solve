@@ -13,7 +13,7 @@ and dropped again by the restore.
 """
 from __future__ import annotations
 
-import time
+import ctypes
 
 from dv_solve.builder import SolveProblemBuilder
 from dv_solve.problem import BIN_EQ, BIN_LT
@@ -40,23 +40,30 @@ def _select(n):
     return buf
 
 
-def test_large_select_is_not_quadratic():
-    n = 4000
+def _guard_visits(n):
+    """Guard entries looked at to compile _select(n) and solve it three times,
+    index builds included: a count, so the same on any machine."""
     ctx = SolveCtx(_select(n))
+    visits = ctx._lib.dvs_ctx_guard_visits
+    visits.restype = ctypes.c_uint64
+    visits.argtypes = [ctypes.c_void_p]
     try:
-        ctx.reset()
-        assert ctx.solve(seed=1, fair_pick=True) == SOLVE_OK
-        t = time.perf_counter()
-        for seed in (2, 3):
+        for seed in (1, 2, 3):
             ctx.reset()
             assert ctx.solve(seed=seed, fair_pick=True) == SOLVE_OK
             i = ctx.get_value(n)
             assert 0 <= i < n and ctx.get_value(i) == 7
-        per = (time.perf_counter() - t) / 2
-        # About 0.08 s with the index; the scan took 1.2 s here.
-        assert per < 0.5, per
+        return visits(ctx._ctx)
     finally:
         ctx.destroy()
+
+
+def test_large_select_is_not_quadratic():
+    small, large = _guard_visits(1000), _guard_visits(4000)
+    assert small > 0    # the count is live
+    # 4x the elements: about 4x the work with the index, 16x or more with
+    # the scan.
+    assert large < 8 * small, (small, large)
 
 
 def _small(n):
