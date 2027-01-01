@@ -40,7 +40,7 @@ on:
         description: "Comma-separated variant ids (default: the kind's set)"
         default: ""
       tier:
-        description: "Bench tier (smoke, standard, stress; empty: all 100)"
+        description: "Bench tier (smoke, standard, stress; empty: all)"
         default: ""
 
 concurrency:

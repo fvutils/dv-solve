@@ -23,7 +23,6 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
@@ -100,18 +99,15 @@ def test_b21_collisions_occur_as_iid_sampling_predicts() -> None:
         "no repeats in 64 draws from 250 values -- samples are not independent"
 
 
-def test_b18_seeded_solve_on_holed_domain_is_fast() -> None:
-    """A seeded solve must not blow the CDCL time budget on a holed domain.
+def test_b18_seeded_solve_on_holed_domain_is_cheap() -> None:
+    """A seeded solve must not blow the CDCL budget on a holed domain.
 
     Was: 5 s -> `unknown`, because the phase-saved value sat in the gap and was
-    re-picked every restart. Should be milliseconds. Generous bound so this
-    fails on the pathology, not on a slow machine.
+    re-picked every restart. The limit counts work, not time (dvs_ctx_work):
+    0.02 is 1.05 million units on any machine, 1000 times what this needs.
     """
-    t0 = time.perf_counter()
-    vals = _draw(_HOLED, [5], timeout=60)
-    dt = time.perf_counter() - t0
+    vals = _draw(_HOLED, [5], env={"DV_CDCL_TIME_LIMIT": "0.02"})
     assert vals, "seeded solve on a holed domain returned no model (B18)"
-    assert dt < 5.0, f"seeded holed-domain solve took {dt:.1f}s (B18 pathology)"
 
 
 def test_b18_samples_land_only_in_legal_bands() -> None:

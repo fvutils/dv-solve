@@ -40,7 +40,6 @@ import os
 import re
 import shutil
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
@@ -50,6 +49,9 @@ _DV = _REPO / "build" / "dv-solve-smt2"
 _FIX = _REPO / "tests" / "formal" / "smt2" / "verilator"
 _VBV = "(define-fun __Vbv ((b Bool)) (_ BitVec 1) (ite b #b1 #b0))"
 _PURE = {"DV_NO_BITBLAST": "1", "DV_CDCL_TIME_LIMIT": "10000"}
+# The limit counts work, not time (dvs_ctx_work): "0.02" is 1.05 million units
+# on any machine, and a search that needs more answers `unknown`.
+_CHEAP = {"DV_CDCL_TIME_LIMIT": "0.02"}
 _LIT = re.compile(r"#[bx][0-9a-fA-F]+")
 
 
@@ -59,20 +61,18 @@ def _need_binary():
         pytest.skip("dv-solve-smt2 binary not built")
 
 
-def _run(body: str, get: str = "z", width: int = 32, timeout: int = 30):
+def _run(body: str, get: str = "z", width: int = 32, env=None):
     script = (f"(set-logic QF_BV)\n{_VBV}\n"
               f"(declare-fun z () (_ BitVec {width}))\n"
               f"(assert {body})\n(check-sat)\n(get-value ({get}))\n(exit)\n")
-    t0 = time.perf_counter()
     p = subprocess.run([str(_DV), "--interactive", "--engine=cdcl"],
                        input=script, capture_output=True, text=True,
-                       timeout=timeout, env={**os.environ, **_PURE})
-    dt = time.perf_counter() - t0
+                       timeout=120, env={**os.environ, **_PURE, **(env or {})})
     verdict = next((l.strip() for l in p.stdout.splitlines()
                     if l.strip() in ("sat", "unsat", "unknown")), "none")
     vals = [int(m[2:], 2) if m[1] == "b" else int(m[2:], 16)
             for m in _LIT.findall(p.stdout)]
-    return verdict, vals, dt
+    return verdict, vals
 
 
 def _inside(vals, width=32, const_left=False, mask=False):
@@ -88,18 +88,16 @@ def _inside(vals, width=32, const_left=False, mask=False):
 @pytest.mark.parametrize("k", [2, 3, 4, 5, 8])
 @pytest.mark.parametrize("const_left", [False, True], ids=["var-left", "const-left"])
 @pytest.mark.parametrize("mask", [False, True], ids=["bare", "masked"])
-def test_reified_inside_set_solves_fast(k, const_left, mask) -> None:
-    """The `inside` idiom must produce an in-set model, quickly.
+def test_reified_inside_set_solves_cheaply(k, const_left, mask) -> None:
+    """The `inside` idiom must produce an in-set model, cheaply.
 
     Before the rewrite this was a 32-bit domain the search enumerated: 10 s to
-    `unknown`. A generous 5 s bound still separates the two regimes by 3 orders
-    of magnitude, so this is not a flaky timing assertion.
+    `unknown`. Now it takes under 1/1000 of the work allowed here.
     """
     members = [3 + i for i in range(k)]
-    verdict, vals, dt = _run(_inside(members, const_left=const_left, mask=mask))
-    assert verdict == "sat", f"expected sat, got {verdict}"
+    verdict, vals = _run(_inside(members, const_left=const_left, mask=mask), env=_CHEAP)
+    assert verdict == "sat", f"got {verdict} -- is the disjunction restricting the domain?"
     assert vals and vals[0] in members, f"model {vals[:1]} not in {members}"
-    assert dt < 5.0, f"{dt:.2f}s -- the disjunction is not restricting the domain"
 
 
 def test_reified_or_is_not_treated_as_exact() -> None:
@@ -110,7 +108,7 @@ def test_reified_or_is_not_treated_as_exact() -> None:
     """
     members = [2, 40]
     for _ in range(12):
-        verdict, vals, _ = _run(_inside(members))
+        verdict, vals = _run(_inside(members))
         assert verdict == "sat"
         assert vals[0] in members, f"{vals[0]} is in the hull but not the set"
 
@@ -164,7 +162,7 @@ def test_reified_conjunction_restricts_the_domain(label, body) -> None:
     the missing restriction was survivable there (256 values). The regression
     guard for that is test_sysfunc_fixture_still_solves_on_cdcl.
     """
-    verdict, _, _ = _run(body, timeout=20)
+    verdict, _ = _run(body)
     assert verdict == "sat", f"{label}: got {verdict}"
 
 
@@ -178,9 +176,9 @@ def test_conjunction_with_derived_operand() -> None:
     variable that has taken part in conflicts (dvs_search.c, _bound_decision):
     a failure then teaches a range, not one value.
     """
-    verdict, _, _ = _run(
+    verdict, _ = _run(
         "(= #b1 (bvand (__Vbv (not (= z #x00000000)))"
-        " (__Vbv (= (bvand z (bvsub z #x00000001)) #x00000000))))", timeout=20)
+        " (__Vbv (= (bvand z (bvsub z #x00000001)) #x00000000))))")
     assert verdict == "sat", f"got {verdict}"
 
 
