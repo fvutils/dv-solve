@@ -369,6 +369,10 @@ The time is the best of the passes over every call in the file. Each call that
 does not reproduce its captured result counts as a check error.
 `n` is the number of timed calls.
 
+A capture holds problem images, so it stops loading when dv-solve's image format
+changes ("image rejected"): `tools/upgrade_capture.py` rewrites the kept ones, and
+says how to record them again when a sampler change gives other values.
+
 From a run to a bench (`R` is `dvs_capture_replay` from the dv-solve build
 directory; use one that reads the capture's format, `DVSCAP2` for parts calls):
 

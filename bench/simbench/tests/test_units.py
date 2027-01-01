@@ -495,5 +495,8 @@ def test_capture_bench(tmp_path):
     if not real or not os.access(real, os.X_OK):
         pytest.skip("dvs_capture_replay not built")
     cfg = Config(id="c", simulator="verilator", tool="verilator", native_replay=real)
-    r = capture_bench(cfg, bench, str(tmp_path / "real"), passes=1).result
-    assert r.ok and r.n == 1494
+    # If a capture is rejected (the image format changed) or differs (the
+    # sampler changed), see tools/upgrade_capture.py.
+    for name, n in (("illegal_instr_h15", 1494), ("illegal_instr_h36", 96)):
+        r = capture_bench(cfg, caps["riscv." + name], str(tmp_path / name), passes=1).result
+        assert r.ok and r.n == n, name
