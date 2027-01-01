@@ -13,6 +13,8 @@
  * countones / clog2, a division by zero, or a type wider than 64 bits are
  * skipped (skip flag) rather than misreported.
  */
+#include <stdlib.h>
+#include <string.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -163,6 +165,7 @@ static const DvsWideSplit *_split_of(const dvs_ctx_t *ctx, uint32_t id) {
 static VTy _vtype(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
                   int *skip) {
     VTy t = { 1, 0 };
+    ((dvs_ctx_t *)ctx)->ev_steps++;
     if (ref == EXPR_NULL || _deep(ctx)) { *skip = 1; return t; }
     ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, ref);
     switch (k) {
@@ -352,9 +355,59 @@ static int _cmp(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_binop_t op,
     }
 }
 
+static int _vtype_var_signed(const dvs_ctx_t *ctx, uint32_t vid) {
+    return !_split_of(ctx, vid) && (ctx->vars[vid].flags & VAR_SIGNED);
+}
+
+/* A var's model value in its own type (exact), as get-value reads it. */
+static VI _var_own(const dvs_ctx_t *ctx, uint32_t vid, int *skip) {
+    if (vid >= ctx->n_vars) { *skip = 1; return 0; }
+    if (ctx->ev_vids) {
+        /* An override (dvs_expr_truth_at): the given values, in the var's
+         * own type; a var without one is not judged. */
+        uint32_t i0 = 0, i1 = ctx->ev_n;
+        if (ctx->ev_map) {
+            if (!ctx->ev_map[vid]) { *skip = 1; return 0; }
+            i0 = ctx->ev_map[vid] - 1; i1 = i0 + 1;
+        }
+        for (uint32_t i = i0; i < i1 && i < ctx->ev_n; i++) {
+            if (ctx->ev_vids[i] != vid) continue;
+            const DvsWideSplit *ows = _split_of(ctx, vid);
+            uint32_t w = ows ? ows->width : ctx->vars[vid].width;
+            if (w > 64) { *skip = 1; return 0; }
+            uint8_t s = ows ? 0 : ((ctx->vars[vid].flags & VAR_SIGNED) ? 1 : 0);
+            return _wrap((VU)(uint64_t)ctx->ev_vals[i], w, s);
+        }
+        *skip = 1; return 0;
+    }
+    const DvsWideSplit *ws = _split_of(ctx, vid);
+    if (ws) {
+        /* Unsigned; read from the limbs, as get-value does. */
+        if (ws->width > V_MAXW || ws->n_limbs > 2) { *skip = 1; return 0; }
+        uint64_t lw[2] = { 0, 0 };
+        if (dvs_solver_get_value_wide(ctx, vid, lw, ws->n_limbs) != 0) {
+            *skip = 1; return 0;
+        }
+        VU u = 0;
+        for (uint32_t i = ws->n_limbs; i-- > 0; )
+            u = ((u << 32) << 32) | lw[i];
+        return _wrap(u, ws->width, 0);
+    }
+    const Variable *dv = &ctx->vars[vid];
+    if (dv->width > 64) { *skip = 1; return 0; }
+    uint8_t vs = (dv->flags & VAR_SIGNED) ? 1 : 0;
+    /* The model's value on either engine (dvs_engine.h). */
+    int64_t v = dvs_solver_get_value(ctx, vid);
+    /* An unsigned 64-bit var's bound is its bit pattern. */
+    VI own = vs ? (VI)v : (VI)(VU)(uint64_t)v;
+    own = _wrap((VU)own, dv->width, vs);
+    return own;
+}
+
 static VI _ev(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
               uint32_t W, uint8_t S, int *skip) {
     if (*skip) return 0;
+    ((dvs_ctx_t *)ctx)->ev_steps++;
     if (ref == EXPR_NULL || W > V_MAXW || _deep(ctx)) { *skip = 1; return 0; }
     VU M = _mask_for(W);
     ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, ref);
@@ -383,28 +436,8 @@ static VI _ev(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
     }
     case EXPR_VAR: {
         ExprVar *ev = (ExprVar *)dvs_pool_ptr(&sp->pool, ref);
-        if (ev->var_id >= ctx->n_vars) { *skip = 1; return 0; }
-        const DvsWideSplit *ws = _split_of(ctx, ev->var_id);
-        if (ws) {
-            /* Unsigned; read from the limbs, as get-value does. */
-            if (ws->width > V_MAXW || ws->n_limbs > 2) { *skip = 1; return 0; }
-            uint64_t lw[2] = { 0, 0 };
-            if (dvs_solver_get_value_wide(ctx, ev->var_id, lw, ws->n_limbs) != 0) {
-                *skip = 1; return 0;
-            }
-            VU u = 0;
-            for (uint32_t i = ws->n_limbs; i-- > 0; )
-                u = ((u << 32) << 32) | lw[i];
-            return _wrap((VU)_wrap(u, ws->width, 0), W, S);
-        }
-        const Variable *dv = &ctx->vars[ev->var_id];
-        if (dv->width > 64) { *skip = 1; return 0; }
-        uint8_t vs = (dv->flags & VAR_SIGNED) ? 1 : 0;
-        /* The model's value on either engine (dvs_engine.h). */
-        int64_t v = dvs_solver_get_value(ctx, ev->var_id);
-        /* An unsigned 64-bit var's bound is its bit pattern. */
-        VI own = vs ? (VI)v : (VI)(VU)(uint64_t)v;
-        own = _wrap((VU)own, dv->width, vs);
+        VI own = _var_own(ctx, ev->var_id, skip);
+        if (*skip) return 0;
         return _wrap((VU)own, W, S);
     }
     case EXPR_BINARY: {
@@ -582,11 +615,65 @@ static VI _ev(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
         }
         return 0;
     }
+    case EXPR_REACH: {
+        /* Every step k is some edge: layer k is its source state, label k its
+         * label, layer k+1 its target; values compare as int64 (as bb_reach). */
+        const ExprReach *er = (const ExprReach *)dvs_pool_ptr(&sp->pool, ref);
+        const uint32_t L = er->n_layers, F = er->n_fields, E = er->n_edges;
+        const uint64_t nr = dvs_reach_n_refs(er);
+        const dvs_expr_t *refs = dvs_reach_refs(er);
+        const int64_t *st = dvs_reach_states(er), *lab = dvs_reach_labels(er);
+        const uint32_t *from = dvs_reach_from(er), *to = dvs_reach_to(er);
+        if (nr > (1u << 22)) { *skip = 1; return 0; }
+        int64_t *x = (int64_t *)malloc((size_t)nr * sizeof *x);
+        if (!x) { *skip = 1; return 0; }
+        for (uint64_t i = 0; i < nr && !*skip; i++) {
+            VTy t = _vtype(ctx, sp, refs[i], skip);
+            if (*skip) break;
+            if (t.w > 64) { *skip = 1; break; }
+            x[i] = (int64_t)(uint64_t)(VU)_ev(ctx, sp, refs[i], t.w, t.s, skip);
+        }
+        int ok = !*skip;
+        for (uint32_t k = 0; ok && k + 1 < L; k++) {
+            const int64_t *a = x + (uint64_t)k * F, *b = a + F;
+            int64_t lk = x[(uint64_t)L * F + k];
+            int found = 0;
+            for (uint32_t e = 0; e < E && !found; e++) {
+                if (lab[e] != lk) continue;
+                const int64_t *sf = st + (uint64_t)from[e] * F, *stt = st + (uint64_t)to[e] * F;
+                found = !memcmp(a, sf, (size_t)F * 8u) && !memcmp(b, stt, (size_t)F * 8u);
+            }
+            ok = found;
+        }
+        free(x);
+        return *skip ? 0 : ok;
+    }
+    case EXPR_ARRAY_SELECT: {
+        /* r == base[idx]. An out-of-range index, or a result and element of
+         * different signedness that differ, is not judged (skip). */
+        const ExprArraySelect *as =
+            (const ExprArraySelect *)dvs_pool_ptr(&sp->pool, ref);
+        VTy it = _vtype(ctx, sp, as->index, skip);
+        if (*skip || it.w > V_MAXW) { *skip = 1; return 0; }
+        VI idx = _ev(ctx, sp, as->index, it.w, it.s, skip);
+        if (*skip) return 0;
+        if (idx < 0 || idx >= (VI)as->n_elems) { *skip = 1; return 0; }
+        const ExprVar *rv = (const ExprVar *)dvs_pool_ptr(&sp->pool, as->result);
+        if (rv->kind != EXPR_VAR) { *skip = 1; return 0; }
+        uint32_t eid = as->base_var_id + (uint32_t)idx;
+        VI r = _var_own(ctx, rv->var_id, skip);
+        VI e = _var_own(ctx, eid, skip);
+        if (*skip) return 0;
+        if (r == e) return 1;
+        if (_vtype_var_signed(ctx, rv->var_id) != _vtype_var_signed(ctx, eid)) {
+            *skip = 1; return 0;
+        }
+        return 0;
+    }
     /* Constructs we don't evaluate: skip rather than misreport. */
     case EXPR_SUM:
     case EXPR_COUNTONES:
     case EXPR_CLOG2:
-    case EXPR_ARRAY_SELECT:
     default:
         *skip = 1;
         return 0;
@@ -609,6 +696,104 @@ int dvs_expr_truth(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref
     int skip = 0;
     *v = _truth(ctx, sp, ref, &skip);
     return skip ? -1 : 0;
+}
+
+int dvs_expr_truth_at(dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+                      const uint32_t *vids, const int64_t *vals, uint32_t n) {
+    const uint32_t *ov = ctx->ev_vids;
+    const int64_t  *oa = ctx->ev_vals;
+    uint32_t        on = ctx->ev_n;
+    static const uint32_t none = 0;
+    ctx->ev_vids = vids ? vids : &none;     /* n == 0: every var skips */
+    ctx->ev_vals = vals;
+    ctx->ev_n    = vids ? n : 0;
+    int skip = 0;
+    int t = _truth(ctx, sp, ref, &skip);
+    ctx->ev_vids = ov; ctx->ev_vals = oa; ctx->ev_n = on;
+    return skip ? -1 : t;
+}
+
+/* Kleene truth under a partial assignment: 0, 1, or 2 (unknown: it reads a
+ * var without a value, or a node the evaluator skips). Connectives and a
+ * boolean ITE decide when the known parts do; anything else is _truth. */
+static int _t3(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+               dvs_expr_t *res) {
+    /* *res: when 2, the smallest sub-tree with the same value under any
+     * extension of the assignment (a decided ITE's branch, the undecided
+     * side of a connective whose other side does not decide it) */
+    *res = ref;
+    ((dvs_ctx_t *)ctx)->ev_steps++;
+    if (ref == EXPR_NULL || _deep(ctx)) return 2;
+    ExprKind k = *(ExprKind *)dvs_pool_ptr(&sp->pool, ref);
+    if (k == EXPR_BINARY) {
+        const ExprBinary *eb = (const ExprBinary *)dvs_pool_ptr(&sp->pool, ref);
+        if (eb->op == DVS_BIN_AND || eb->op == DVS_BIN_OR) {
+            int dec = eb->op == DVS_BIN_OR;          /* the value that decides */
+            dvs_expr_t ra, rb;
+            int a = _t3(ctx, sp, eb->lhs, &ra);
+            if (a == dec) return dec;
+            int b = _t3(ctx, sp, eb->rhs, &rb);
+            if (b == dec) return dec;
+            if (a == 2 && b != 2) *res = ra;
+            else if (b == 2 && a != 2) *res = rb;
+            return (a == 2 || b == 2) ? 2 : !dec;
+        }
+    } else if (k == EXPR_UNARY) {
+        const ExprUnary *eu = (const ExprUnary *)dvs_pool_ptr(&sp->pool, ref);
+        if (eu->op == DVS_UN_NOT) {
+            dvs_expr_t ra;
+            int a = _t3(ctx, sp, eu->operand, &ra);
+            return a == 2 ? 2 : !a;
+        }
+    } else if (k == EXPR_ITE) {
+        const ExprITE *ei = (const ExprITE *)dvs_pool_ptr(&sp->pool, ref);
+        dvs_expr_t rc, ra;
+        int c = _t3(ctx, sp, ei->cond, &rc);
+        if (c != 2) return _t3(ctx, sp, c ? ei->then_e : ei->else_e, res);
+        int a = _t3(ctx, sp, ei->then_e, &ra);
+        if (a == 2) return 2;
+        return _t3(ctx, sp, ei->else_e, &ra) == a ? a : 2;
+    }
+    int skip = 0;
+    int t = _truth(ctx, sp, ref, &skip);
+    return skip ? 2 : t;
+}
+
+int dvs_expr_truth3_at(dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+                       const uint32_t *vids, const int64_t *vals, uint32_t n) {
+    return dvs_expr_truth3r_at(ctx, sp, ref, vids, vals, n, NULL);
+}
+
+int dvs_expr_truth3r_at(dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+                        const uint32_t *vids, const int64_t *vals, uint32_t n,
+                        dvs_expr_t *res) {
+    const uint32_t *ov = ctx->ev_vids;
+    const int64_t  *oa = ctx->ev_vals;
+    uint32_t        on = ctx->ev_n;
+    static const uint32_t none = 0;
+    ctx->ev_vids = vids ? vids : &none;
+    ctx->ev_vals = vals;
+    ctx->ev_n    = vids ? n : 0;
+    dvs_expr_t r;
+    int t = _t3(ctx, sp, ref, &r);
+    if (res) *res = t == 2 ? r : ref;
+    ctx->ev_vids = ov; ctx->ev_vals = oa; ctx->ev_n = on;
+    return t;
+}
+
+int dvs_expr_value_at(dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+                      const uint32_t *vids, const int64_t *vals, uint32_t n,
+                      int64_t *v) {
+    const uint32_t *ov = ctx->ev_vids;
+    const int64_t  *oa = ctx->ev_vals;
+    uint32_t        on = ctx->ev_n;
+    static const uint32_t none = 0;
+    ctx->ev_vids = vids ? vids : &none;
+    ctx->ev_vals = vals;
+    ctx->ev_n    = vids ? n : 0;
+    int rc = dvs_expr_value(ctx, sp, ref, v);
+    ctx->ev_vids = ov; ctx->ev_vals = oa; ctx->ev_n = on;
+    return rc;
 }
 
 /* Compact expression-tree dumper for diagnostics: a single-line

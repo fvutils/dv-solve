@@ -905,6 +905,32 @@ dvs_expr_t dvs_builder_expr_sum(dvs_builder_t *b, dvs_expr_t result,
     return ref;
 }
 
+dvs_expr_t dvs_builder_expr_reach(dvs_builder_t *b, uint32_t n_layers,
+                                  uint32_t n_fields, const dvs_expr_t *layer_refs,
+                                  const dvs_expr_t *label_refs, uint32_t n_states,
+                                  const int64_t *states, uint32_t n_edges,
+                                  const uint32_t *from, const int64_t *labels,
+                                  const uint32_t *to) {
+    if (n_layers < 2 || !n_fields || !n_states || !n_edges) return EXPR_NULL;
+    ExprReach h = { EXPR_REACH, n_layers, n_fields, n_states, n_edges, 0 };
+    uint64_t size = dvs_reach_size(&h);
+    if (size > 0x7FFFFFFFu) return EXPR_NULL;
+    dvs_expr_t ref = dvs_builder_alloc(b, (uint32_t)size, DVS_IMAGE_ALIGN);
+    if (ref == EXPR_NULL) return EXPR_NULL;
+    uint32_t local = ref - POOL_HEADER_SZ - b->current->base_offset;
+    ExprReach *n = (ExprReach *)_block_ptr_at(b->current, local);
+    memset(n, 0, (size_t)size);
+    *n = h;
+    dvs_expr_t *r = (dvs_expr_t *)(n + 1);
+    memcpy(r, layer_refs, (size_t)n_layers * n_fields * sizeof *r);
+    memcpy(r + (size_t)n_layers * n_fields, label_refs, (size_t)(n_layers - 1) * sizeof *r);
+    memcpy((void *)dvs_reach_states(n), states, (size_t)n_states * n_fields * sizeof(int64_t));
+    memcpy((void *)dvs_reach_labels(n), labels, (size_t)n_edges * sizeof(int64_t));
+    memcpy((void *)dvs_reach_from(n), from, (size_t)n_edges * sizeof(uint32_t));
+    memcpy((void *)dvs_reach_to(n), to, (size_t)n_edges * sizeof(uint32_t));
+    return ref;
+}
+
 dvs_expr_t dvs_builder_expr_countones(dvs_builder_t *b, dvs_expr_t result,
                                 dvs_expr_t operand) {
     dvs_expr_t ref = dvs_builder_alloc(b, (uint32_t)sizeof(ExprCountones),

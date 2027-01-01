@@ -434,6 +434,27 @@ static void _wexpr(wr_t *w, dvs_expr_t r, uint32_t depth) {
         for (uint32_t i = 0; i < e->n_vars; i++) _wkid(w, t[i], depth);
         break;
     }
+    case EXPR_REACH: {
+        /* (reach L F [refs..] [state fields..] [from label to ..]) */
+        const ExprReach *e = n;
+        const dvs_expr_t *t = dvs_reach_refs(e);
+        const int64_t *st = dvs_reach_states(e), *lb = dvs_reach_labels(e);
+        const uint32_t *fr = dvs_reach_from(e), *to = dvs_reach_to(e);
+        sb_puts(o, "(reach "); sb_u64(o, e->n_layers); sb_ch(o, ' '); sb_u64(o, e->n_fields);
+        sb_puts(o, " [");
+        for (uint64_t i = 0; i < dvs_reach_n_refs(e); i++) _wkid(w, t[i], depth);
+        sb_puts(o, " ] [");
+        for (uint64_t i = 0; i < (uint64_t)e->n_states * e->n_fields; i++) {
+            sb_ch(o, ' '); sb_i64(o, st[i]);
+        }
+        sb_puts(o, " ] [");
+        for (uint32_t i = 0; i < e->n_edges; i++) {
+            sb_ch(o, ' '); sb_u64(o, fr[i]); sb_ch(o, ' '); sb_i64(o, lb[i]);
+            sb_ch(o, ' '); sb_u64(o, to[i]);
+        }
+        sb_puts(o, " ]");
+        break;
+    }
     case EXPR_COUNTONES: {
         const ExprCountones *e = n;
         sb_puts(o, "($countones");
@@ -1438,6 +1459,56 @@ static dvs_expr_t _pform(ps_t *P, const tok_t *h, uint32_t depth) {
         uint32_t n = (uint32_t)(P->n_stk - base);
         r = c0 == 'i' ? dvs_builder_expr_in_set(b, v, n, P->stk + base)
                       : dvs_builder_expr_sum(b, v, n, P->stk + base);
+        P->n_stk = base;
+    } else if (_is(h, "reach")) {
+        /* The int64s go on the stack as two words each, low first. */
+        uint32_t L = _next_u32(P), F = _next_u32(P);
+        if (L < 2 || F == 0 || (uint64_t)L * F > 0xFFFFFFu)
+            PERR(P, h, "reach needs 2 or more layers of 1 or more fields");
+        size_t base = P->n_stk;
+        _expect(P, T_LB);
+        while (_peek(P)->t != T_RB) _push(P, _pkid(P, depth));
+        _expect(P, T_RB);
+        size_t n_refs = P->n_stk - base;
+        if (n_refs != (size_t)L * F + L - 1)
+            PERR(P, h, "reach with %u layers of %u fields has %zu refs, not %u", L, F,
+                 n_refs, L * F + L - 1);
+        size_t sb = P->n_stk;
+        _expect(P, T_LB);
+        while (_peek(P)->t != T_RB) {
+            uint64_t v = (uint64_t)_next_i64(P);
+            _push(P, (uint32_t)v); _push(P, (uint32_t)(v >> 32));
+        }
+        _expect(P, T_RB);
+        size_t n_vals = (P->n_stk - sb) / 2;
+        if (!n_vals || n_vals % F) PERR(P, h, "reach states are not whole states of %u fields", F);
+        size_t eb = P->n_stk;
+        _expect(P, T_LB);
+        while (_peek(P)->t != T_RB) {
+            _push(P, _next_u32(P));
+            uint64_t v = (uint64_t)_next_i64(P);
+            _push(P, (uint32_t)v); _push(P, (uint32_t)(v >> 32));
+            _push(P, _next_u32(P));
+        }
+        _expect(P, T_RB);
+        size_t n_e = (P->n_stk - eb) / 4;
+        if (!n_e) PERR(P, h, "reach needs one or more edges");
+        int64_t *st = malloc(n_vals * sizeof *st), *lb = malloc(n_e * sizeof *lb);
+        uint32_t *fr = malloc(n_e * sizeof *fr), *to = malloc(n_e * sizeof *to);
+        r = EXPR_NULL;
+        if (st && lb && fr && to) {
+            for (size_t i = 0; i < n_vals; i++)
+                st[i] = (int64_t)((uint64_t)P->stk[sb + 2 * i]
+                                  | (uint64_t)P->stk[sb + 2 * i + 1] << 32);
+            for (size_t i = 0; i < n_e; i++) {
+                const uint32_t *q = P->stk + eb + 4 * i;
+                fr[i] = q[0]; to[i] = q[3];
+                lb[i] = (int64_t)((uint64_t)q[1] | (uint64_t)q[2] << 32);
+            }
+            r = dvs_builder_expr_reach(b, L, F, P->stk + base, P->stk + base + (size_t)L * F,
+                                       (uint32_t)(n_vals / F), st, (uint32_t)n_e, fr, lb, to);
+        }
+        free(st); free(lb); free(fr); free(to);
         P->n_stk = base;
     } else if (_is(h, "ranges")) {
         dvs_expr_t v = _pkid(P, depth);

@@ -410,6 +410,14 @@ typedef struct dvs_ctx_s {
     uint32_t          *p2_link;
     uint32_t           n_p2, p2_cap;
     uint8_t            p2_on;         /* recording links (initial compile) */
+    /* Pinned values [pin_n], during the initial compile's constraint walk
+     * only: pin_has[v] when a hard top-level `v == c` holds, c in
+     * pin_val[v] (_pin_facts). Lets a select or ITE chain over pinned vars
+     * compile as a constant-table lookup (_table_lookup). */
+    int64_t           *pin_val;
+    uint8_t           *pin_has;
+    uint32_t           pin_n;
+    uint8_t            early_bounds;  /* _early_bounds has run in this walk */
     uint64_t           mul_count_max; /* largest leftover-product count
                                        * seen (_mul_count_accept); kept
                                        * across solves of the problem    */
@@ -448,6 +456,8 @@ typedef struct dvs_ctx_s {
     uint8_t            guard_ix_dirty;
     uint8_t            guard_ix_orphans;
     uint64_t           guard_ix_scan;
+    uint64_t           guard_visits;  /* guard entries looked at by wakes and
+                                       * index builds so far (for tests)    */
     uint32_t          *prop_constraint_id; /* constraint_id for each propagator */
     PropQueue          queue;         /* 16-level priority queue       */
     uint64_t           unassigned_mask; /* bit i set = var i unassigned */
@@ -603,6 +613,19 @@ typedef struct dvs_ctx_s {
     uint32_t           rel_watched;   /* n_rels at the last dvs_relate_watch  */
     uint32_t           relprop_ref;   /* the propagator in force, EXPR_NULL
                                        * when there is none                   */
+    /* While dvs_expr_truth_at() runs: the vars it gives values (ev_vids[i]
+     * = ev_vals[i]); any other var makes the evaluation skip. NULL when no
+     * override is active (dvs_validate.c _var_own). */
+    const uint32_t    *ev_vids;
+    const int64_t     *ev_vals;
+    uint32_t           ev_n;
+    /* Optional, with an override: ev_map[vid] = i + 1 when ev_vids[i] ==
+     * vid, 0 when vid has no value (a compile pass with many vars sets it
+     * so a lookup is not a scan; n_vars entries). */
+    const uint32_t    *ev_map;
+    /* Nodes the override evaluator visited (a deterministic cost; dvs_compile.c
+     * `_fc_est` reads it). */
+    uint64_t           ev_steps;
 } dvs_ctx_t;
 
 /* Search work so far, in units of one propagator firing: firings plus
@@ -745,6 +768,12 @@ static inline void *dvs_ctx_resize(dvs_ctx_t *ctx, void *p, size_t old_sz,
 static inline void dvs_ctx_free(dvs_ctx_t *ctx, void *p, size_t sz) {
     if (p) DVS_RELEASE(ctx->alloc, p, sz ? sz : 1);
 }
+/* Drop the compile-time pin facts (_pin_facts in dvs_compile.c). */
+static inline void dvs_pin_facts_free(dvs_ctx_t *ctx) {
+    dvs_ctx_free(ctx, ctx->pin_val, (size_t)ctx->pin_n * sizeof(int64_t));
+    dvs_ctx_free(ctx, ctx->pin_has, (size_t)ctx->pin_n);
+    ctx->pin_val = NULL; ctx->pin_has = NULL; ctx->pin_n = 0;
+}
 
 /** Variable *i*'s bounds narrowed: move it up the MRV heap (dvs_search.c). */
 /* Free the context's templates (dvs_instance.c). */
@@ -827,6 +856,17 @@ uint32_t  dvs_ctx_decision_level(const dvs_ctx_t *ctx);
 
 /** Return the total trail entry count. */
 uint64_t  dvs_ctx_trail_count(const dvs_ctx_t *ctx);
+
+/** Return the work done so far (dvs_ctx_work): what a solve's limits count.
+ * A reset zeroes the conflicts' part. For tests: a count, not a time. */
+uint64_t  dvs_ctx_work_count(const dvs_ctx_t *ctx);
+
+/** Return the conflicts of the searches since the last reset (for tests). */
+uint64_t  dvs_ctx_conflict_count(const dvs_ctx_t *ctx);
+
+/** Return how many guard entries wakes and guard index builds have looked at
+ * since the context was made (for tests: a work count, not a time). */
+uint64_t  dvs_ctx_guard_visits(const dvs_ctx_t *ctx);
 
 /** Return the constraint_id for propagator prop_idx, or 0 if unknown/out-of-range. */
 uint32_t  dvs_prop_constraint_id(const dvs_ctx_t *ctx, uint32_t prop_idx);

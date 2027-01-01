@@ -116,6 +116,19 @@ Some relations are constraints in their own right. Pass what they return to
 | `expr_sum(total, [e1, e2, ...])` | `total == e1 + e2 + ...` |
 | `expr_countones(n, v)` | `n == $countones(v)` |
 | `expr_clog2(n, v)` | `n == $clog2(v)` |
+| `expr_reach(layers, labels, states, edges)` | the layers are a walk over a labelled graph |
+
+`expr_reach` describes a sequence of dependent steps, such as the hops of a
+route or the commands sent to a state machine. Each layer is a list of
+variables that together hold one state, and each step has one label variable.
+`states` lists the values of each state, and each edge is
+`(from_state, label, to_state)`, with states given by position. Step `k` takes
+one edge: layer `k` holds its `from_state`, `labels[k]` its label, and layer
+`k+1` its `to_state`. The solver then sees the whole walk at once, instead of
+searching step by step.
+
+The variables may be up to 64 bits wide. A soft `expr_reach` takes variables of
+up to 63 bits; `SolveCtx` refuses a wider one with `CompileIncompleteError`.
 
 ## Constraints
 

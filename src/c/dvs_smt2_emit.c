@@ -118,6 +118,7 @@ static int _is_boolish(E *e, dvs_expr_t r) {
         return ((ExprUnary *)_P(e, r))->op == DVS_UN_NOT;
     case EXPR_IN_RANGE: case EXPR_IN_SET: case EXPR_IN_RANGES:
     case EXPR_SUM: case EXPR_COUNTONES: case EXPR_CLOG2: case EXPR_ARRAY_SELECT:
+    case EXPR_REACH:
         return 1;
     default:
         return 0;
@@ -326,6 +327,20 @@ static uint32_t _bits_for(uint64_t n) {
     return b;
 }
 
+/* `(= ref value)` of a reach layer or label: compared at 64 bits, or at the
+ * ref's own width when it is wider, the int64 extended as the ref is. */
+static void _reach_eq(E *e, dvs_expr_t ref, int64_t value, DvsOBuf *o) {
+    ETy t = _type(e, ref);
+    uint32_t w = t.w > 64 ? t.w : 64;
+    dvs_ob_str(o, "(= ");
+    _val(e, ref, w, t.s, o);
+    dvs_ob_add(o, " ", 1);
+    int c = _conv_open(o, 64, t.s, w);
+    dvs_smt2_emit_value(o, value, 64);
+    _close(o, c);
+    dvs_ob_add(o, ")", 1);
+}
+
 /* The aggregate relations, as Bool terms. */
 static void _aggregate(E *e, dvs_expr_t ref, DvsOBuf *o) {
     e->flags |= DVS_EMIT_F_AGG;
@@ -421,6 +436,40 @@ static void _aggregate(E *e, dvs_expr_t ref, DvsOBuf *o) {
             dvs_ob_str(o, "))");
         }
         dvs_ob_add(o, ")", 1);
+        return;
+    }
+    case EXPR_REACH: {
+        /* The expansion (as bb_reach): every step k is some edge e,
+         *   layer[k] == states[from[e]] & label[k] == label[e]
+         *   & layer[k+1] == states[to[e]];
+         * values compare as int64 (each ref extended by its signedness);
+         * see _reach_eq for refs over 64 bits. */
+        const ExprReach *er = (const ExprReach *)_P(e, ref);
+        const uint32_t L = er->n_layers, F = er->n_fields, E = er->n_edges;
+        const dvs_expr_t *refs = dvs_reach_refs(er);
+        const int64_t *st = dvs_reach_states(er), *lab = dvs_reach_labels(er);
+        const uint32_t *from = dvs_reach_from(er), *to = dvs_reach_to(er);
+        dvs_ob_str(o, "(and");
+        for (uint32_t k = 0; k + 1 < L; k++) {
+            dvs_expr_t aref = refs[(uint64_t)L * F + k];
+            dvs_ob_str(o, " (or");
+            for (uint32_t ed = 0; ed < E; ed++) {
+                dvs_ob_str(o, " (and");
+                for (uint32_t side = 0; side < 2; side++) {
+                    uint32_t layer = k + side, s = side ? to[ed] : from[ed];
+                    for (uint32_t f = 0; f < F; f++) {
+                        dvs_expr_t xr = refs[(uint64_t)layer * F + f];
+                        dvs_ob_add(o, " ", 1);
+                        _reach_eq(e, xr, st[(uint64_t)s * F + f], o);
+                    }
+                }
+                dvs_ob_add(o, " ", 1);
+                _reach_eq(e, aref, lab[ed], o);
+                dvs_ob_add(o, ")", 1);
+            }
+            dvs_ob_str(o, " false)");
+        }
+        dvs_ob_str(o, " true)");
         return;
     }
     default:

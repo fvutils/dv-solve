@@ -230,6 +230,7 @@ static dvs_ctx_t *_ctx_init(dvs_ctx_t *ctx, void *pool_buf, size_t pool_size,
     ctx->p2_link         = NULL;
     ctx->n_p2 = ctx->p2_cap = 0;
     ctx->p2_on           = 0;
+    ctx->pin_val = NULL; ctx->pin_has = NULL; ctx->pin_n = 0;
     ctx->mul_count_max   = 0;
     ctx->mul_count_probed = 0;
     ctx->var_n_values    = NULL;
@@ -568,6 +569,7 @@ void dvs_solver_destroy(dvs_ctx_t *ctx) {
     ctx->kb = NULL; ctx->kb_cap = 0;
     dvs_ctx_free(ctx, ctx->p2_link, (size_t)ctx->p2_cap * 2 * sizeof(uint32_t));
     ctx->p2_link = NULL; ctx->n_p2 = ctx->p2_cap = 0; ctx->p2_on = 0;
+    dvs_pin_facts_free(ctx);
     if (ctx->phase_save)
         DVS_RELEASE(ctx->alloc, ctx->phase_save,
                     ctx->phase_save_cap * sizeof(int64_t));
@@ -634,6 +636,18 @@ uint32_t dvs_ctx_pool_used(const dvs_ctx_t *ctx) {
 
 uint32_t dvs_ctx_decision_level(const dvs_ctx_t *ctx) {
     return ctx->decision_level;
+}
+
+uint64_t dvs_ctx_work_count(const dvs_ctx_t *ctx) {
+    return dvs_ctx_work(ctx);
+}
+
+uint64_t dvs_ctx_conflict_count(const dvs_ctx_t *ctx) {
+    return ctx->conflict_count;
+}
+
+uint64_t dvs_ctx_guard_visits(const dvs_ctx_t *ctx) {
+    return ctx->guard_visits;
 }
 
 uint64_t dvs_ctx_trail_count(const dvs_ctx_t *ctx) {

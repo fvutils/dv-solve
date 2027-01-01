@@ -40,6 +40,7 @@ typedef enum {
     EXPR_LOOP_INDEX = 19, /* the index of an enclosing foreach: int */
     EXPR_ELEM     = 20, /* array[index]: an element, 0 out of range */
     EXPR_REDUCE   = 21, /* body(item 0) op body(item 1) op ...     */
+    EXPR_REACH    = 22, /* a walk over a labelled graph (ExprReach) */
 } ExprKind;
 
 
@@ -264,6 +265,54 @@ typedef struct {
     uint32_t n_vars;     /* number of summand variables */
     /* dvs_expr_t refs[n_vars] follow in pool (each an EXPR_VAR) */
 } ExprSum;
+
+/** Reachability over a labelled graph (EXPR_REACH): boolean, true when
+ *  layers 0..L-1 are a walk of L states, step k taking edge e with
+ *  layer[k] == states[from[e]], label[k] == label[e] and
+ *  layer[k+1] == states[to[e]]. A state is F field values. Solved natively as a
+ *  hard top-level constraint, else as its expansion. The fixed part is followed in the pool by
+ *    dvs_expr_t refs[L*F + L-1]   layers row-major (layer k field f at
+ *                                 k*F+f), then the L-1 labels; each EXPR_VAR
+ *    (pad to 8)
+ *    int64_t  states[N*F]         state s field f at s*F+f
+ *    int64_t  labels[E]
+ *    uint32_t from[E], to[E]      state indices, < N
+ *  dvs_reach_*() below give the offsets. */
+typedef struct {
+    uint32_t kind;       /* EXPR_REACH */
+    uint32_t n_layers;   /* L >= 2     */
+    uint32_t n_fields;   /* F >= 1     */
+    uint32_t n_states;   /* N >= 1     */
+    uint32_t n_edges;    /* E >= 1     */
+    uint32_t _pad;
+} ExprReach;
+
+static inline uint64_t dvs_reach_n_refs(const ExprReach *n) {
+    return (uint64_t)n->n_layers * n->n_fields + (n->n_layers ? n->n_layers - 1 : 0);
+}
+/* Byte offset of the states, from the node's start. */
+static inline uint64_t dvs_reach_states_at(const ExprReach *n) {
+    return (sizeof(ExprReach) + dvs_reach_n_refs(n) * 4u + 7u) & ~(uint64_t)7u;
+}
+static inline uint64_t dvs_reach_size(const ExprReach *n) {
+    return dvs_reach_states_at(n) + (uint64_t)n->n_states * n->n_fields * 8u
+           + (uint64_t)n->n_edges * 16u;
+}
+static inline const dvs_expr_t *dvs_reach_refs(const ExprReach *n) {
+    return (const dvs_expr_t *)(n + 1);
+}
+static inline const int64_t *dvs_reach_states(const ExprReach *n) {
+    return (const int64_t *)((const char *)n + dvs_reach_states_at(n));
+}
+static inline const int64_t *dvs_reach_labels(const ExprReach *n) {
+    return dvs_reach_states(n) + (uint64_t)n->n_states * n->n_fields;
+}
+static inline const uint32_t *dvs_reach_from(const ExprReach *n) {
+    return (const uint32_t *)(dvs_reach_labels(n) + n->n_edges);
+}
+static inline const uint32_t *dvs_reach_to(const ExprReach *n) {
+    return dvs_reach_from(n) + n->n_edges;
+}
 
 /** Popcount: result == number of 1-bits in operand. */
 typedef struct {
@@ -722,6 +771,29 @@ int dvs_expr_value(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref
                    int64_t *v);
 int dvs_expr_truth(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
                    int *v);
+
+/* Whether `ref` holds when var vids[i] has value vals[i] (in the var's own
+ * type; a wide var's low 64 bits) for i < n, regardless of the model: 1 or
+ * 0, or -1 if it reads any other var or cannot be evaluated. For a compile
+ * pass that tabulates a small constraint. Defined in dvs_validate.c. */
+int dvs_expr_truth_at(dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+                      const uint32_t *vids, const int64_t *vals, uint32_t n);
+/* The same over a partial assignment, in Kleene logic: 1 or 0 when the given
+ * values decide `ref` (`x != 3 || y < 2` is 1 at x = 4 alone), else 2. */
+int dvs_expr_truth3_at(dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+                       const uint32_t *vids, const int64_t *vals, uint32_t n);
+/* dvs_expr_truth3_at(); when it gives 2 and res is not NULL, *res is a
+ * sub-tree of `ref` with the same value under every extension of the given
+ * values (a decided ITE's branch, the open side of a connective whose other
+ * side does not decide it), else `ref`. */
+int dvs_expr_truth3r_at(dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+                        const uint32_t *vids, const int64_t *vals, uint32_t n,
+                        dvs_expr_t *res);
+/* dvs_expr_value() at the given values: 0, or -1 if it cannot be evaluated
+ * there. */
+int dvs_expr_value_at(dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+                      const uint32_t *vids, const int64_t *vals, uint32_t n,
+                      int64_t *v);
 
 /* ------------------------------------------------------------------ */
 /* Expression builders — return EXPR_NULL on pool overflow             */

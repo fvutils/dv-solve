@@ -113,3 +113,11 @@ These come only from the Python and C APIs.
 | `r == x0 + x1 + ...`, up to 64 terms | `r`'s range is the sum of the terms' ranges, and each term is narrowed from `r` and the rest |
 | `r == $countones(a)` | `r` lies between the bits that must be set and the bits that may be set |
 | `r == $clog2(a)` | `r` follows from `a`'s range and `a` from `r`'s |
+| a walk over a labelled graph (`expr_reach`) | each layer keeps the states that the first layer can reach and that can still reach the last; its variables and the step labels are narrowed to the range of what remains |
+
+The solver also adds walks of its own, from any API: for an array select or an
+`if`/`else` chain over constant values, for a chain of such lookups that feed
+each other, and for a chain of alike constraints over two or three variables
+with few enough values to tabulate. They repeat what the constraints already
+say, so they change how fast a problem is solved and which values a seed
+gives, not which solutions exist.

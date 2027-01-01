@@ -1,7 +1,7 @@
-# Build and test on every platform dv-solve ships a wheel for (bar the
-# obsolete macOS Intel), on every push to main and every PR. wheels.yml builds and smoke-tests the wheels, but only
-# on tags and for build-file changes; this catches a platform-only regression
-# in the solver before a release does.
+# Build and test on every platform dv-solve ships a wheel for, on every push to
+# main and every PR. wheels.yml builds and smoke-tests the wheels, but only on
+# tags and for build-file changes; this catches a platform-only regression in
+# the solver before a release does.
 #
 # Linux and macOS run tests/ci/run_tests.sh, the same script as the Forgejo
 # test.yml (build, ctest, unit + formal suites, step checker). The Forgejo
@@ -25,8 +25,8 @@ jobs:
   posix:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    # An unschedulable runner label waits rather than fails (see the
-    # macOS Intel note in wheels.yml); this turns a hang into a red job.
+    # An unschedulable runner label (a retired image, say) waits rather than
+    # fails; this turns a hang into a red job.
     timeout-minutes: 90
     strategy:
       fail-fast: false

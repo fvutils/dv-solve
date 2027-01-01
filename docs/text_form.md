@@ -136,11 +136,16 @@ expr     := NAME                                ; EXPR_VAR
           | "(sum" expr expr* ")"               ; EXPR_SUM: result == the sum of the rest
           | "($countones" expr expr ")"         ; EXPR_COUNTONES: result, operand
           | "($clog2" expr expr ")"             ; EXPR_CLOG2: result, operand
+          | "(reach" L F "[" expr* "]" "[" INT* "]" "[" redge* "]" ")"
+                                                ; EXPR_REACH: L layers of F fields; the layers' variables,
+                                                ;   then the L-1 labels; the states, F values each; the edges
           | "(select" NAME N expr expr ")"      ; EXPR_ARRAY_SELECT: base var, n, result, index
           | "(.size" ARRAY ")"                  ; EXPR_ARRAY_SIZE
           | "(idx" LEVEL ")"                    ; EXPR_LOOP_INDEX
           | "([]" ARRAY expr ")"                ; EXPR_ELEM
           | "(" REDUCE ARRAY LEVEL expr ")"     ; EXPR_REDUCE
+
+redge    := FROM INT TO                         ; state index, label, state index
 
 BINOP    := + - * / % & | ^ << >> == != < <= > >= && || >>>
           | <u <=u >u >=u <s <=s >s >=s /u %u /s %s mods >>l    ; typed (DVS_BIN_ULT..LSHR)

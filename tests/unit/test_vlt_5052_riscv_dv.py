@@ -20,10 +20,10 @@ recorded riscv-dv sessions:
 """
 from __future__ import annotations
 
+import os
 import random
 import re
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
@@ -41,9 +41,10 @@ _PRELUDE = (
 _VAL = re.compile(r"\(([\w.]+) #b([01]+)\)")
 
 
-def _run(script: str, timeout: float = 30.0, args=("--interactive", "--mode=verilator")):
+def _run(script: str, args=("--interactive", "--mode=verilator"), **env):
+    # The timeout only ends a solver that hangs.
     r = subprocess.run([str(_EXE), *args], input=script, capture_output=True, text=True,
-                       timeout=timeout)
+                       timeout=120, env=dict(os.environ, **env))
     verdicts = [l for l in r.stdout.split() if l in ("sat", "unsat", "unknown")]
     return verdicts, dict((n, int(v, 2)) for n, v in _VAL.findall(r.stdout)), r
 
@@ -77,20 +78,20 @@ def test_unconstrained_wide_var_after_handshake():
     """The minimal form: the handshake, then one free 122-bit variable."""
     s = _HANDSHAKE + _PRELUDE.format(logic="ALL")
     s += "(declare-fun v () (_ BitVec 122))\n(push 1)\n(check-sat)\n"
-    verdicts, _, r = _run(s, timeout=10)
+    verdicts, _, r = _run(s)
     assert verdicts == ["sat", "sat"], r.stdout + r.stderr
 
 
-def test_diversify_wide_struct_through_divider_is_fast():
+def test_diversify_wide_struct_through_divider_is_cheap():
     """With a nonzero seed every primary-input bit is flip-checked; through a
     bit-blasted divider this used to run for minutes per solve."""
-    t0 = time.monotonic()
     for seed in range(1, 6):
         s = _vtype_script(154, handshake=False).replace(
             "(push 1)", f"(set-option :seed {seed})\n(push 1)")
-        verdicts, _, r = _run(s, timeout=20, args=("--interactive",))
+        verdicts, _, r = _run(s, args=("--interactive",), DV_BB_STATS="1")
         assert verdicts == ["sat"], r.stdout + r.stderr
-    assert time.monotonic() - t0 < 10
+        visits = [int(n) for n in re.findall(r"\[bb-diversify\] visits=(\d+)", r.stderr)]
+        assert visits and sum(visits) < 2_000_000, r.stderr    # 18680 to 103184
 
 
 # riscv-dv riscv_int_numeric_corner_stream: an operand that is 0, 0x80000000, or in
@@ -103,21 +104,25 @@ _CORNER = ("(assert (= #b1 (bvor (bvor (bvor (bvor (bvand #b1 (__Vbv (= x #x0000
 
 
 @pytest.mark.parametrize("nhash", [8, 10])
-def test_unigen2_cell_enumeration(nhash):
+def test_unigen2_cell_enumeration(nhash, tmp_path):
     """Drive one UniGen2 cell enumeration the way Verilator 5.052 does, live:
     every model must satisfy the hash, differ from all earlier ones, and the
-    whole cell must enumerate quickly. On CDCL the cost grew exponentially with
+    whole cell must enumerate cheaply. On CDCL the cost grew exponentially with
     the hash count (8 XORs: 30 s per cell; 10 XORs: the 10 s per-query cap);
-    on bit-blast a cell takes about 0.1 s."""
+    on bit-blast a cell takes about 0.1 s. The cost checked is the front end's
+    own estimate from work counts (_check_sat_cost_ns), not a time: 1346 and
+    2611 for the cell on bit-blast, over 1.8 million on CDCL."""
     rng = random.Random(5052)
     rows = [[b for b in range(32) if rng.random() < 0.5] for _ in range(nhash)]
     target = [rng.getrandbits(1) for _ in range(nhash)]
     xors = " ".join("(bvxor #b0" + "".join(f" ((_ extract {b} {b}) x)" for b in row) + ")"
                     for row in rows)
     hash_assert = "(assert (= #b%s (concat %s)))\n" % ("".join(map(str, target)), xors)
+    log = tmp_path / "dv.log"
 
     p = subprocess.Popen([str(_EXE), "--interactive", "--mode=verilator"], stdin=subprocess.PIPE,
-                         stdout=subprocess.PIPE, text=True, bufsize=1)
+                         stdout=subprocess.PIPE, text=True, bufsize=1,
+                         env=dict(os.environ, DV_LOG=str(log)))
 
     def send(cmd):
         p.stdin.write(cmd)
@@ -133,7 +138,7 @@ def test_unigen2_cell_enumeration(nhash):
         assert line() == "sat"
         send(_PRELUDE.format(logic="QF_ABV") + "(declare-fun x () (_ BitVec 32))\n" + _CORNER)
         send("(push 1)\n" + hash_assert)
-        seen, t0 = set(), time.monotonic()
+        seen = set()
         for _ in range(61):
             send("(check-sat)\n")
             v = line()
@@ -147,12 +152,14 @@ def test_unigen2_cell_enumeration(nhash):
             assert val not in seen
             seen.add(val)
             send("(assert (not (and true (= x #b%s))))\n" % format(val, "032b"))
-            assert time.monotonic() - t0 < 5, (len(seen), time.monotonic() - t0)
         assert len(seen) >= 20
         send("(pop 1)\n(exit)\n")
+        p.wait(timeout=120)
     finally:
         p.kill()
         p.wait()
+    costs = [int(n) for n in re.findall(r"^vlt-time .* cost=(\d+)$", log.read_text(), re.M)]
+    assert len(costs) >= len(seen) and sum(costs) < 100_000, costs
 
 
 _SEL = re.compile(r"\(\(select (\w+) #x([0-9a-f]+)\) #b([01]+)\)")
@@ -226,7 +233,7 @@ def test_recorded_array_xor_rounds():
     model keeps the element ranges and every XOR asserted so far."""
     src = (Path(__file__).parent / "data" / "vlt5052_array_xor_rounds.smt2").read_text(encoding="utf-8")
     getv = "(get-value (" + "".join("(select __Varg1 #x%08x)" % i for i in range(30)) + "))\n"
-    verdicts, _, r = _run(src.replace("(exit)", getv + "(exit)"), timeout=60)
+    verdicts, _, r = _run(src.replace("(exit)", getv + "(exit)"))
     assert "unknown" not in verdicts, r.stdout + r.stderr
     assert verdicts[:2] == ["sat", "sat"], verdicts
     xors = [(int(t), [(int(i, 16), int(b)) for b, i in _BIT.findall(body)])

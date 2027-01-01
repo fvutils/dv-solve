@@ -8,16 +8,17 @@ one minutes (soundness regression r_7d680ff935).
 """
 from __future__ import annotations
 
-import time
-
 from dv_solve.builder import SolveProblemBuilder
 from dv_solve.ctx import SOLVE_TIMEOUT, SolveCtx
 from dv_solve.problem import BIN_BAND, BIN_LSHR, BIN_NEQ
 
+from .solver_work import conflicts
+
 LIMIT_MS = 1000
-# CPU seconds for two solves: 0.4 when written, 17 with the work not counted.
-# The limit is not a wall time, so this leaves room for a slow host or build.
-BOUND_S = 5.0
+# Conflicts a solve reaches before it stops: at most 9348 when written. Each
+# is charged for the clauses it reads, so fewer fit than at a conflict's flat
+# charge: 39427 with the clause work not counted.
+MAX_CONFLICTS = 20_000
 
 
 def test_learnt_clause_work_counts_against_the_limit():
@@ -32,12 +33,11 @@ def test_learnt_clause_work_counts_against_the_limit():
         b.expr_const(0, False, 32)))
     ctx = SolveCtx(b.finalize()[0], engine="cdcl", oracle=False)
     try:
-        t0 = time.process_time()
         for seed in (1, 2):
             rc = ctx.solve(seed=seed, use_lcg=True, time_limit_ms=LIMIT_MS)
             # If the search learns to solve this, the test needs a new problem.
             assert rc == SOLVE_TIMEOUT, seed
+            assert 0 < conflicts(ctx) < MAX_CONFLICTS, (seed, conflicts(ctx))
             ctx.reset()
-        assert time.process_time() - t0 < BOUND_S
     finally:
         ctx.destroy()

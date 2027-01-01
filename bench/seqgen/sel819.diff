@@ -1,0 +1,35 @@
+--- a/src/c/dvs_compile.c
++++ b/src/c/dvs_compile.c
+@@ -6031,9 +6031,17 @@
+             /* guard ↔ (idx == i) */
+             prop_add_reification_eq_32(ctx, gid, idx_id, cv_id, 0);
+ 
+-            /* guard → (result == base[i]): guard-gated EQ propagator */
++            /* guard → (result == base[i]): guard-gated EQ propagator.
++             * Width-aware like every other EQ site: unlike the reification
++             * adder, prop_add_bounds_eq_32 does not promote itself, and on a
++             * tier-1 var (any unsigned 32-bit or 33..64-bit field) it reads
++             * the unused tier-0 lo/hi slots, so r was never tied to base[i]
++             * (wrong models). */
+             uint32_t props_before = ctx->n_props;
+-            prop_add_bounds_eq_32(ctx, r_id, elem_id, 0);
++            if (_var_needs_wide(ctx, r_id) || _var_needs_wide(ctx, elem_id))
++                prop_add_bounds_eq_64(ctx, r_id, elem_id, 0);
++            else
++                prop_add_bounds_eq_32(ctx, r_id, elem_id, 0);
+             /* Gate the EQ propagator with the guard */
+             for (uint32_t pi = props_before; pi < ctx->n_props; pi++) {
+                 if (ctx->prop_guard_vars && pi < ctx->n_prop_refs_capacity) {
+--- a/tests/unit/test_table_reach.py
++++ b/tests/unit/test_table_reach.py
+@@ -226,10 +226,6 @@
+     off, posted_off = _chain_models_sub(form, False, start, end)
+     assert posted and not posted_off
+     assert [tuple(x) for x in on] == want
+-    if form == "pin":
+-        # KNOWN BUG (open, 2026-12-15): with DVS_TABLE_REACH=0 the pin form
+-        # (array selects, 10 elems) enumerates 819 models, most invalid.
+-        pytest.xfail("select lowering with DVS_TABLE_REACH=0 gives invalid models")
+     assert [tuple(x) for x in off] == want
+     if start != end:
+         assert want                       # a non-trivial case
