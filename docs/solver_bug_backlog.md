@@ -50,25 +50,25 @@ A 2026-07-10 generative fuzz sweep (`tests/formal/test_fuzz_cross_check.py`,
 
 ## 🟥 OPEN
 
-- **B141: `expr_sum` with a variable result is wrong when 64-bit bounds overflow int64 — OPEN 2026-12-25 (WRONG ANSWER).**
+- **B145: `expr_sum` with a variable result is wrong when 64-bit bounds overflow int64 — OPEN 2026-12-25 (WRONG ANSWER).**
   `r == a + b` over full-range 64-bit variables with `r == 5` is `unsat`, on
   AUTO and CDCL (signed variables too); with `a == b == 2^63` it gives `r == 0`.
   The sum propagator adds bounds in int64. A constant result has a size guard
-  (B139), a variable result has none. Fix direction: the same guard
+  (B143), a variable result has none. Fix direction: the same guard
   (`_sum_const_var` in `src/c/dvs_compile.c`), so that AUTO bit-blasts.
-- **B140: a soft `expr_sum` or `$countones` is silently ignored — OPEN 2026-12-25 (WRONG ANSWER for softs).**
+- **B144: a soft `expr_sum` or `$countones` is silently ignored — OPEN 2026-12-25 (WRONG ANSWER for softs).**
   Soft `a + b == 300` on two bytes and soft `$countones(a) == 8` give models
   that break them, with nothing else in the problem. The gated compile of a
   soft has no form for either; only an add to a live context reports it.
-- **B139: `expr_sum` with a constant result did not compile on CDCL — FIXED 2026-12-25 (cd3a8a7, GitHub #5).**
+- **B143: `expr_sum` with a constant result did not compile on CDCL — FIXED 2026-12-25 (cd3a8a7, GitHub #5).**
   The constant becomes a one-value variable. Summands whose magnitudes add up
   to 2^62 or more are still refused on CDCL; AUTO bit-blasts them.
   Regression: `tests/unit/test_github_issues.py` (`test_5_*`).
-- **B138: an operator lost its own width under a cast and in a shift amount — FIXED 2026-12-25 (094c499, GitHub #4; WRONG ANSWER).**
+- **B142: an operator lost its own width under a cast and in a shift amount — FIXED 2026-12-25 (094c499, GitHub #4; WRONG ANSWER).**
   `_conv` in `src/c/dvs_sv.c` let a node that can wrap move to a wider context
   unwrapped. Regression: `test_4_*` there and
   `tests/unit/test_sv_width_semantics.py`.
-- **B137: a false constant constraint was `sat` when no variable was declared — FIXED 2026-12-25 (1a6e234, GitHub #3; WRONG ANSWER).**
+- **B141: a false constant constraint was `sat` when no variable was declared — FIXED 2026-12-25 (1a6e234, GitHub #3; WRONG ANSWER).**
   `_solver_compile_body` returned early at `n_vars == 0`. Regression:
   `test_3_*` there.
 - **B136: fair_pick draws on sums under an equality are mildly skewed — OPEN 2026-11-18 (ACCURACY).**

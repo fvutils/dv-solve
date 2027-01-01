@@ -6,9 +6,9 @@ Tests: `tests/unit/test_github_issues.py`. Checked at v0.10.0 (2026-12-25).
 | Issue | At v0.10.0 |
 |---|---|
 | #2 u64 with bit 63 set against a narrower operand | resolved |
-| #3 no variables: constraints ignored | fixed on this branch |
-| #4 `expr_cast` false UNSAT, also a wrong model | fixed on this branch |
-| #5 constant result | `$countones` resolved, `expr_sum` fixed on this branch |
+| #3 no variables: constraints ignored | fixed, in 0.12.0 |
+| #4 `expr_cast` false UNSAT, also a wrong model | fixed, in 0.12.0 |
+| #5 constant result | `$countones` resolved, `expr_sum` fixed, in 0.12.0 |
 | #6 pin against a soft constraint | resolved |
 | #7 `dist` with `$countones` | resolved |
 
@@ -56,7 +56,7 @@ Step 4: B15, B17, B23, B30, B102 and B105 are fixed. B108 and B110 are fixed on
 AUTO and still open on the CDCL engine. B107 is open and worse than recorded: it
 compiles now, but a computed element wider than the value is a wrong answer
 (`x inside {[y : y+8-1]}` on bytes with `int` constants), in 0.10.0 too.
-#3, #4 and #5 are B137 to B139; the two faults below are B140 and B141.
+#3, #4 and #5 are B141 to B143; the two faults below are B144 and B145.
 
 Found on the way, not part of #5 and not fixed here:
 
