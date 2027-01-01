@@ -13,11 +13,11 @@ and dropped again by the restore.
 """
 from __future__ import annotations
 
-import ctypes
-
 from dv_solve.builder import SolveProblemBuilder
 from dv_solve.problem import BIN_EQ, BIN_LT
 from dv_solve.ctx import SolveCtx, SOLVE_OK
+
+from .solver_work import guard_visits
 
 
 def _select(n):
@@ -44,16 +44,13 @@ def _guard_visits(n):
     """Guard entries looked at to compile _select(n) and solve it three times,
     index builds included: a count, so the same on any machine."""
     ctx = SolveCtx(_select(n))
-    visits = ctx._lib.dvs_ctx_guard_visits
-    visits.restype = ctypes.c_uint64
-    visits.argtypes = [ctypes.c_void_p]
     try:
         for seed in (1, 2, 3):
             ctx.reset()
             assert ctx.solve(seed=seed, fair_pick=True) == SOLVE_OK
             i = ctx.get_value(n)
             assert 0 <= i < n and ctx.get_value(i) == 7
-        return visits(ctx._ctx)
+        return guard_visits(ctx)
     finally:
         ctx.destroy()
 

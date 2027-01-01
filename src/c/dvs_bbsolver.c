@@ -5120,7 +5120,13 @@ int dvs_bbsolver_check(dvs_bbsolver_t *S, uint64_t seed) {
     /* On SAT, diversify the don't-care bits toward seeded-random targets (no-op
      * for seed 0). Sound: only flips that keep every assertion true are kept.
      * It starts from the simulation's model when that is the one found. */
-    if (rc == DVS_BB_SAT && !sampled) _diversify(S);
+    if (rc == DVS_BB_SAT && !sampled) {
+        uint64_t aux0 = S->aux_work;
+        _diversify(S);
+        if (stats_enabled)
+            fprintf(stderr, "[bb-diversify] visits=%llu\n",
+                    (unsigned long long)(S->aux_work - aux0));
+    }
     if (stats_enabled && rc == DVS_BB_SAT) bb_eval_model_check(S);
     return rc;
 }

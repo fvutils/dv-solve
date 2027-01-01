@@ -10,12 +10,13 @@ from __future__ import annotations
 import collections
 import itertools
 import random
-import time
 
 from dv_solve.builder import SolveProblemBuilder
 from dv_solve.problem import (BIN_BAND, BIN_BOR, BIN_BXOR, BIN_EQ, BIN_GTE,
                               BIN_LTE, BIN_MUL)
 from dv_solve.ctx import SolveCtx, SOLVE_OK, SOLVE_UNSAT, CompileUnsatError
+
+from .solver_work import work
 
 
 def _build(widths, constrain, bounds=None):
@@ -121,19 +122,19 @@ def test_failed_walk_is_paid_once_per_problem():
                 BIN_EQ, b.expr_binary(BIN_MUL, _ext(b, 0, 8, 16), _ext(b, 1, 8, 16)),
                 b.expr_binary(BIN_MUL, _ext(b, 2, 8, 16), _ext(b, 3, 8, 16))))
         return _build([8] * 4, c, [(1, 255)] * 4)
-    ts = []
+    ws = []
     for s in range(1, 12):
         c = SolveCtx(build())
         try:
-            t = time.perf_counter()
+            w0 = work(c)
             assert c.solve(seed=s, fair_pick=True) == SOLVE_OK
-            ts.append(time.perf_counter() - t)
+            ws.append(work(c) - w0)
             a, b, cc, d = (c.get_value(i) for i in range(4))
             assert a * b == cc * d
         finally:
             c.destroy()
-    later = sorted(ts[1:])
-    assert later[len(later) // 2] < 0.002, ts
+    later = sorted(ws[1:])
+    assert later[len(later) // 2] < ws[0] / 2, ws
 
 
 _OPS = {BIN_BAND: lambda x, y: x & y, BIN_BOR: lambda x, y: x | y,

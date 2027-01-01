@@ -638,6 +638,14 @@ uint32_t dvs_ctx_decision_level(const dvs_ctx_t *ctx) {
     return ctx->decision_level;
 }
 
+uint64_t dvs_ctx_work_count(const dvs_ctx_t *ctx) {
+    return dvs_ctx_work(ctx);
+}
+
+uint64_t dvs_ctx_conflict_count(const dvs_ctx_t *ctx) {
+    return ctx->conflict_count;
+}
+
 uint64_t dvs_ctx_guard_visits(const dvs_ctx_t *ctx) {
     return ctx->guard_visits;
 }

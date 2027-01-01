@@ -10,13 +10,14 @@ unbounded 64-bit ``y`` the same constraints ARE satisfiable -- ``y + n`` wraps
 past 2^64 to something small -- and the detector must not call that UNSAT.
 """
 import random
-import time
 
 import pytest
 
 from dv_solve.builder import SolveProblemBuilder
 from dv_solve.ctx import SolveCtx
 from dv_solve.problem import BIN_ADD, BIN_GTE, BIN_LTE
+
+from .solver_work import work
 
 SOLVE_OK, SOLVE_UNSAT = 0, 1
 X, Y, N, M = range(4)
@@ -54,10 +55,12 @@ def _solve(buf, seed, **kw):
 def test_an_infeasible_cycle_is_unsat_at_once(lcg):
     b, buf = _cycle((20, 30), (1, 10), (1 << 40) - 1)
     try:
-        t = time.perf_counter()
-        rc, _ = _solve(buf, 1, use_lcg=lcg)
-        assert rc == SOLVE_UNSAT
-        assert time.perf_counter() - t < 1.0
+        ctx = SolveCtx(buf)
+        try:
+            assert ctx.solve(seed=1, time_limit_ms=5000, use_lcg=lcg) == SOLVE_UNSAT
+            assert work(ctx) < 10_000    # 65 for the solve; ~2^40 rounds without
+        finally:
+            ctx.destroy()
     finally:
         b.destroy()
 
