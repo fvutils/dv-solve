@@ -2,7 +2,10 @@
 
 Each target is a fixture CDCL could not answer on its own when the plan was
 written (2026-10-10). It runs under pure CDCL (DV_NO_BITBLAST=1) and must give
-the known verdict within a time budget. A target is `xfail` until the phase
+the known verdict within a budget. The budget is given in seconds of the
+reference machine but counted in work (DV_CDCL_TIME_LIMIT; dvs_ctx_work), so
+it is the same on every machine: a search that needs more answers `unknown`.
+A target is `xfail` until the phase
 that should close it lands; remove the mark then (strict=True makes an
 unexpected pass fail the run, so a target that starts passing is noticed).
 
@@ -13,7 +16,6 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
@@ -59,14 +61,11 @@ PROBES = [
 
 
 def _run(script: str, budget: float):
-    t = time.monotonic()
-    try:
-        r = subprocess.run([str(_DV)], input=script, capture_output=True, text=True,
-                           timeout=max(5.0, budget * 4), env=_ENV)
-    except subprocess.TimeoutExpired:
-        return "timeout", budget * 4
+    # The timeout only ends a solver that hangs.
+    r = subprocess.run([str(_DV)], input=script, capture_output=True, text=True,
+                       timeout=120, env={**_ENV, "DV_CDCL_TIME_LIMIT": str(budget)})
     words = [w for w in r.stdout.split() if w in ("sat", "unsat", "unknown")]
-    return (words[0] if words else "error"), time.monotonic() - t
+    return words[0] if words else "error"
 
 
 @pytest.fixture(autouse=True)
@@ -78,19 +77,15 @@ def _need_binary():
 @pytest.mark.parametrize("path,want,budget", [
     pytest.param(p, w, b, id=i, marks=m) for i, p, w, b, m in TARGETS])
 def test_target(path, want, budget):
-    got, dt = _run(path.read_text(), budget)
+    got = _run(path.read_text(), budget)
     assert got == want, f"pure CDCL: {got} (want {want})"
-    assert dt <= budget, f"{dt:.2f} s > {budget} s"
 
 
 @pytest.mark.parametrize("body,want,budget", [
     pytest.param(b, w, t, id=i, marks=m) for i, b, w, t, m in PROBES])
 def test_probe(body, want, budget):
-    # Time the solve, not process start: subtract an empty problem's run.
-    _, base = _run("(set-logic QF_BV)\n(check-sat)\n", 1.0)
-    got, dt = _run(f"(set-logic QF_BV)\n{body}\n(check-sat)\n", budget)
+    got = _run(f"(set-logic QF_BV)\n{body}\n(check-sat)\n", budget)
     assert got == want, f"pure CDCL: {got} (want {want})"
-    assert dt - base <= budget, f"{(dt - base) * 1e3:.1f} ms > {budget * 1e3:.0f} ms"
 
 
 def test_randomize_union_stays_on_cdcl(tmp_path):
