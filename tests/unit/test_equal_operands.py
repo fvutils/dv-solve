@@ -7,6 +7,7 @@ many times; here every use builds its own.
 """
 from __future__ import annotations
 
+import ctypes
 import itertools
 import random
 
@@ -42,7 +43,7 @@ def test_copies_of_a_product_solve_as_one():
         b.add_soft_constraint(b.expr_binary(BIN_EQ, b.expr_var(2), _c(b, 5, 4)), 1)   # a handle keeps CDCL
         h = SolveHandle(b.finalize_bytes(), vars=[(31, False), (31, False), (4, False)])
         got = [h.randomize(seed)[:2] for seed in range(1, 6)]
-        assert h._lib.dvs_handle_engine(h._h) == 1   # DVS_ENGINE_CDCL: it did not give up
+        assert h._lib.dvs_handle_engine(ctypes.c_void_p(h._h)) == 1   # DVS_ENGINE_CDCL: it did not give up
         return got
 
     got = draws(True)

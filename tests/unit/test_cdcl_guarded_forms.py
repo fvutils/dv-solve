@@ -10,6 +10,7 @@ narrowed onto CDCL (dvs_narrow.c). docs/solver_bug_backlog.md B146-B149.
 """
 from __future__ import annotations
 
+import ctypes
 import random
 
 import pytest
@@ -368,7 +369,7 @@ def test_give_up_is_handed_to_bitblast():
         p = (x & ((1 << 29) - 1)) * (x & ((1 << 31) - 1))
         assert lo <= p & ((1 << 33) - 1) <= hi and v[1] == 5
         # The CDCL context is gone: else the problem no longer tests this
-        assert h._lib.dvs_handle_engine(h._h) != 1   # DVS_ENGINE_CDCL
+        assert h._lib.dvs_handle_engine(ctypes.c_void_p(h._h)) != 1   # DVS_ENGINE_CDCL
 
 
 # ---------------------------------------------------------------------------
