@@ -50,16 +50,14 @@ A 2026-07-10 generative fuzz sweep (`tests/formal/test_fuzz_cross_check.py`,
 
 ## 🟥 OPEN
 
-- **B145: `expr_sum` with a variable result is wrong when 64-bit bounds overflow int64 — OPEN 2026-12-25 (WRONG ANSWER).**
-  `r == a + b` over full-range 64-bit variables with `r == 5` is `unsat`, on
-  AUTO and CDCL (signed variables too); with `a == b == 2^63` it gives `r == 0`.
-  The sum propagator adds bounds in int64. A constant result has a size guard
-  (B143), a variable result has none. Fix direction: the same guard
-  (`_sum_const_var` in `src/c/dvs_compile.c`), so that AUTO bit-blasts.
-- **B144: a soft `expr_sum` or `$countones` is silently ignored — OPEN 2026-12-25 (WRONG ANSWER for softs).**
-  Soft `a + b == 300` on two bytes and soft `$countones(a) == 8` give models
-  that break them, with nothing else in the problem. The gated compile of a
-  soft has no form for either; only an add to a live context reports it.
+- **B145: `expr_sum` with a variable result was wrong when 64-bit bounds overflow int64 — FIXED 2026-12-30 (effb977; WRONG ANSWER).**
+  `r == a + b` over full-range 64-bit variables with `r == 5` was `unsat`, on
+  AUTO and CDCL. The sum propagator added bounds in int64; it uses 128-bit
+  bounds now (B147). Regression: `test_sum_with_a_full_range_64_bit_result` in
+  `tests/unit/test_cdcl_guarded_forms.py`.
+- **B144: a soft `expr_sum` or `$countones` was silently ignored — FIXED 2026-12-30 (effb977; WRONG ANSWER for softs).**
+  The gated compile of a soft had no form for either. Regression:
+  `test_soft_sum_and_countones_alone` there.
 - **B143: `expr_sum` with a constant result did not compile on CDCL — FIXED 2026-12-25 (cd3a8a7, GitHub #5).**
   The constant becomes a one-value variable. Summands whose magnitudes add up
   to 2^62 or more are still refused on CDCL; AUTO bit-blasts them.
@@ -1544,6 +1542,69 @@ fsm impl 0.012/0.005/0.005 vs 0.006/0.006/0.004 s; hdr case s1 0.057 vs
 `dvs_validate.c`) that `tests/unit/test_stack_recursion.py` flagged: two
 turned into loops, the rest bounded and listed. Results:
 `bench/seqgen/RESULTS.md` "Batch 3".
+
+### 2026-12-30 — why CDCL refused soft constraints (B146–B149)
+
+A soft (or guarded) constraint compiles as a 0/1 variable g <-> constraint
+(`_bool_to_var`). What it refused, for variables of 64 bits or less, was never a
+limit of CDCL, only a missing case: `sum`, `countones`, `clog2` and
+`array_select` had no reified form, nor had an `ite`/value over 32 bits used as
+a condition. All compile now. Over 64 bits, `dvs_narrow.c` now also takes
+`+ - *` up to a full 64-bit result (was 63 unsigned), `/ %` by a nonzero
+constant, and right shifts by a variable amount. Still refused, so solved on
+bit-blast: results that need more than 64 bits, `/ %` over 64 bits by a
+variable, a guarded `sum` whose range has no int64 spelling (full unsigned
+64-bit summands), a guarded `array_select` of over 64 elements or of mixed
+signedness, and a guarded `reach`.
+
+A tight range over an add or subtract of slices, e.g. `u40[30:0] + u40[30:0] in
+[2^31+5, 2^31+10]`, ran CDCL out of its budget (seconds, then `GAVE_UP`). The
+slice propagator narrowed its operand only once the slice had a single value;
+with one operand decided the other slice had six, so the search guessed the
+operand from 2^40 values, one conflict a guess. It now passes the slice's whole
+range to the nearest operand values that fit, and the operand's bounds to the
+slice once the bits above it are settled (10 s -> 26 us a call).
+
+The same expression written twice (`x * y >= lo; x * y <= hi`) compiled to two
+unrelated values, neither seeing the other's bound. Equal expressions now
+compile once (`_node_first`): over 3 s -> 3-50 ms on such products, and 7% fewer
+instructions over the 100 simbench captures (`arith.shift_width` 330x fewer; at
+worst 8% more, on small dist problems).
+
+What still gives up is mostly a product that wraps (`a * b` mod 2^W in a tight
+range). A handle on the automatic engine then solves it on bit-blast, and stays
+there: the first call takes about 5 s, later ones milliseconds.
+
+Comparing the new forms with brute force found four older wrong answers, all in
+plain hard constraints too. All four are in `main` at `daec069` (0.11.0) as well. Regression for all: `tests/unit/test_cdcl_guarded_forms.py`.
+
+### B146 — a negative `ite` condition read as false (wrong model) (FIXED 2026-12-30)
+`x == (c ? 5 : 9)` with a signed 4-bit c = -1 gave 9: the condition variable was
+used as a 0/1 guard whenever its upper bound was at most 1. Fix: `_nonzero_guard`
+uses it directly only when its domain lies in [0,1], else reifies `c != 0`.
+
+### B147 — `sum` with an unsigned 64-bit term (wrong unsat) (FIXED 2026-12-30)
+`100 == u64 + u8` was unsat: `_fire_sum_eq_32` computed bounds in int64, so
+100 - 255 read as a huge unsigned lower bound. Fix: 128-bit bounds.
+
+### B148 — an unsigned 64-bit value used as a condition (wrong model) (FIXED 2026-12-30)
+In `u64 -> y == 5` the upper bound 2^64-1 is stored as -1, so it passed the
+"at most 1" test and the variable was taken for a 0/1 guard. Same fix as B146.
+
+### B149 — unsigned 64-bit `x != K`, K >= 2^63, not enforced (wrong model) (FIXED 2026-12-30)
+`_compile_var_const_cmp` held K in a signed constant, a negative number that an
+unsigned x never equals, so `_fire_bounds_ne_64` (rightly) excluded nothing.
+Fix: K takes x's own width and signedness.
+
+### B150 — a `dist` entry with a bound or weight over 64 bits was never drawn (wrong distribution) (FIXED 2026-12-30)
+With every variable at most 64 bits the problem stays on CDCL, which cut the
+values of `add_dist_ex` entries to 64 bits: a bound of 2^79 read as 0, so the
+range was empty, and a weight of 2^63 or more (also a 64-bit one) as negative.
+A guard over 128 bits read as off. Weights now saturate; a bound or guard CDCL
+cannot evaluate hands the problem to bit-blast (`dist_unread`).
+`tests/unit/test_dist_wide_entries.py`. Found by Verilator's `t_dvs_wide_draws`.
+
+(The commits that fixed B146 to B150 call them B141 to B145.)
 
 ### 2026-10-10 — translator stack work (B112–B114, uncommitted)
 

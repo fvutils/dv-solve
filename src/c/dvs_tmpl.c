@@ -548,6 +548,7 @@ typedef struct {
     const uint32_t *var_map;
     const uint32_t *array_map;      /* its array a is array_map[a] */
     uint32_t       prio_base;
+    uint32_t       id_base;  /* added to each constraint's id (dvs_tmpl_assemble) */
     uint32_t      *prios, n_prios;  /* its soft priorities, sorted, distinct */
     const dvs_asm_slots_t *sa;      /* its slot arrays */
     uint8_t       *vdep;            /* per var: the loop level its import's element reads */
@@ -1066,6 +1067,8 @@ static void xp_fini(xp_t *x) {
 
 /* The handle of the problem `x` has built, or NULL. */
 static dvs_handle_t *xp_finish(xp_t *x) {
+    /* Constraints presolve adds are numbered after the caller's. */
+    x->b->next_constraint_id = x->t->p->next_constraint_id;
     size_t sz = 0;
     dvs_problem_t *img = dvs_builder_finalize(x->b, &sz);
     if (!img) return NULL;
@@ -1261,6 +1264,15 @@ static int add_dist(xp_t *x, const DistSpec *d, uint32_t var, dvs_expr_t ix) {
     return rc;
 }
 
+/* Add e, a copy of constraint `from` of the caller's problem: it keeps that
+ * constraint's id, which an unsat core reports. */
+static int add_copy(xp_t *x, dvs_expr_t e, const ConstraintSpec *from) {
+    dvs_expr_t r = e == EXPR_NULL ? EXPR_NULL : dvs_builder_add_constraint(x->b, e);
+    if (r == EXPR_NULL) return -1;
+    ((ConstraintSpec *)dvs_builder_ref_ptr(x->b, r))->constraint_id = x->id_base + from->constraint_id;
+    return 0;
+}
+
 /* Add the constraints, soft constraints and distributions of a body; with
  * `soff` (rank_offs), each soft constraint's priority is its rank's. */
 static int add_body(xp_t *x, dvs_expr_t c_head, uint32_t n_c, dvs_expr_t s_head,
@@ -1274,8 +1286,8 @@ static int add_body(xp_t *x, dvs_expr_t c_head, uint32_t n_c, dvs_expr_t s_head,
     int rc = 0;
     uint32_t n = list_rev(p, c_head, n_c, l);
     for (uint32_t i = 0; i < n && !rc; i++) {
-        dvs_expr_t e = xp(x, ((const ConstraintSpec *)POOL_PTR(p, l[i]))->root);
-        rc = e == EXPR_NULL || dvs_builder_add_constraint(x->b, e) == EXPR_NULL;
+        const ConstraintSpec *c = POOL_PTR(p, l[i]);
+        rc = add_copy(x, xp(x, c->root), c);
     }
     n = list_rev(p, s_head, n_s, l);
     for (uint32_t i = 0; i < n && !rc; i++) {
@@ -1795,8 +1807,8 @@ static int assemble_foreach(xp_t *x, dvs_expr_t f) {
 }
 
 int dvs_tmpl_assemble(dvs_builder_t *b, const dvs_problem_t *p, const uint32_t *var_map,
-                      const uint32_t *array_map, uint32_t prio_base, uint32_t *n_prios,
-                      const dvs_asm_slots_t *sa) {
+                      const uint32_t *array_map, uint32_t prio_base, uint32_t id_base,
+                      uint32_t *n_prios, const dvs_asm_slots_t *sa) {
     dvs_tmpl_t *t = dvs_tmpl_new(p);
     xp_t x;
     memset(&x, 0, sizeof x);
@@ -1807,6 +1819,7 @@ int dvs_tmpl_assemble(dvs_builder_t *b, const dvs_problem_t *p, const uint32_t *
     x.var_map = var_map;
     x.array_map = array_map;
     x.prio_base = prio_base;
+    x.id_base = id_base;
     x.sa = sa;
     if (p->flags & DVS_PROBLEM_F_SOFT_ITER) {
         /* each soft instance a priority: its rank, after prio_base */
@@ -1956,10 +1969,9 @@ static int build_sizes(dvs_tmpl_t *t) {
     if (!(l = malloc((most ? most : 1) * sizeof *l))) goto out;
     uint32_t n = list_rev(p, p->constraints_head, p->n_constraints, l);
     for (uint32_t i = 0; i < n; i++) {
-        dvs_expr_t root = ((const ConstraintSpec *)POOL_PTR(p, l[i]))->root;
-        if (walk(t, root, seen, ++mark, no_elem, NULL)) continue;
-        dvs_expr_t e = xp(&x, root);
-        if (e == EXPR_NULL || dvs_builder_add_constraint(x.b, e) == EXPR_NULL) goto out;
+        const ConstraintSpec *c = POOL_PTR(p, l[i]);
+        if (walk(t, c->root, seen, ++mark, no_elem, NULL)) continue;
+        if (add_copy(&x, xp(&x, c->root), c)) goto out;
     }
     n = list_rev(p, p->softs_head, p->n_softs, l);
     for (uint32_t i = 0; i < n; i++) {

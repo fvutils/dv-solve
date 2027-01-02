@@ -239,19 +239,24 @@ def _ones(v):
     return bin(v).count("1")
 
 
-@pytest.mark.parametrize("build,holds", [
+@pytest.mark.parametrize("build,holds,cdcl", [
     (lambda b, x, y: b.expr_countones(b.expr_const(2), b.expr_binary(BIN_BAND, x, y)),
-     lambda x, y: _ones(x & y) == 2),
-    (lambda b, x, y: b.expr_countones(_plus(b, y, 1), x), lambda x, y: _ones(x) == y + 1),
+     lambda x, y: _ones(x & y) == 2, False),
+    (lambda b, x, y: b.expr_countones(_plus(b, y, 1), x), lambda x, y: _ones(x) == y + 1,
+     False),
     (lambda b, x, y: b.expr_binary(
         BIN_OR, b.expr_countones(b.expr_const(2), x), b.expr_binary(BIN_EQ, y, _int(b, 3))),
-     lambda x, y: _ones(x) == 2 or y == 3),
+     lambda x, y: _ones(x) == 2 or y == 3, True),
     (lambda b, x, y: b.expr_unary(UN_NOT, b.expr_countones(b.expr_const(2), x)),
-     lambda x, y: _ones(x) != 2),
+     lambda x, y: _ones(x) != 2, True),
 ], ids=["operand", "result", "or", "not"])
-def test_b108_countones_in_an_expression(build, holds):
-    """AUTO solves them; the CDCL engine alone still refuses to compile them."""
+def test_b108_countones_in_an_expression(build, holds, cdcl):
+    """AUTO solves them all. CDCL alone compiles $countones as an operand of a
+    boolean operator, and refuses one of or equal to a computed value."""
     assert _wrong("auto", build, holds) == []
+    if cdcl:
+        assert _wrong("cdcl", build, holds) == []
+        return
     with pytest.raises(CompileIncompleteError):
         _wrong("cdcl", build, holds)
 

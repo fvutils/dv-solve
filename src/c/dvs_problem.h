@@ -769,6 +769,15 @@ void dvs_expr_dump(const dvs_ctx_t *ctx, const dvs_problem_t *sp,
  * evaluated. Defined in dvs_validate.c. */
 int dvs_expr_value(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
                    int64_t *v);
+
+/* A bound of a dist entry: dvs_expr_value(), but -1 also for one over 64 bits
+ * that is negative or past INT64_MAX. */
+int dvs_expr_bound(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+                   int64_t *v);
+
+/* A weight: 0 when negative, at most UINT32_MAX; -1 if it cannot be evaluated. */
+int dvs_expr_weight(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
+                    uint32_t *v);
 int dvs_expr_truth(const dvs_ctx_t *ctx, const dvs_problem_t *sp, dvs_expr_t ref,
                    int *v);
 

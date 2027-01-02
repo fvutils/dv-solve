@@ -192,6 +192,9 @@ static dvs_ctx_t *_ctx_init(dvs_ctx_t *ctx, void *pool_buf, size_t pool_size,
     ctx->node_memo       = NULL;
     ctx->node_memo_cap   = 0;
     ctx->n_node_memo     = 0;
+    ctx->node_seen       = NULL;
+    ctx->node_seen_cap   = 0;
+    ctx->n_node_seen     = 0;
     ctx->ext_memo        = NULL;
     ctx->n_ext_memo      = 0;
     ctx->ext_memo_cap    = 0;

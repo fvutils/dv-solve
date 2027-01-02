@@ -82,13 +82,14 @@ typedef struct {
  * its variable v is var_map[v], which the caller declares; its array a is
  * array_map[a] (also in its solve-before edges), which it declares unless it
  * is an import array (the caller declares those); its soft priorities, ranked densely from 0, are added to
- * prio_base, and *n_prios receives how many distinct ones it has. A foreach
- * over a slot array is instantiated per element of `sa`.
+ * prio_base, and *n_prios receives how many distinct ones it has; its
+ * constraint ids are added to id_base. A foreach over a slot array is
+ * instantiated per element of `sa`.
  * @return 0, or -1 if building fails.
  */
 int dvs_tmpl_assemble(dvs_builder_t *b, const dvs_problem_t *p, const uint32_t *var_map,
-                      const uint32_t *array_map, uint32_t prio_base, uint32_t *n_prios,
-                      const dvs_asm_slots_t *sa);
+                      const uint32_t *array_map, uint32_t prio_base, uint32_t id_base,
+                      uint32_t *n_prios, const dvs_asm_slots_t *sa);
 
 /**
  * Solve-before stages (BeforeSpec, dvs_builder_add_before): `n_edges` edges

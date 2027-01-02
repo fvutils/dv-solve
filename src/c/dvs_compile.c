@@ -134,7 +134,7 @@ static void _rel_note_arm(dvs_ctx_t *ctx, uint32_t disj, uint32_t arm, uint32_t 
  * where a restore may have removed the variables. Best effort: without
  * memory a node just compiles again. Failures are not kept. */
 typedef struct DvsNodeMemo { uint64_t key; uint32_t val; } DvsNodeMemo;
-enum { NODE_VALUE = 1, NODE_BOOL, NODE_WIDTH, NODE_SIGNED };
+enum { NODE_VALUE = 1, NODE_BOOL, NODE_WIDTH, NODE_SIGNED, NODE_FIRST };
 #define NODE_ARG_MAX 0x0fffffffu
 
 static uint64_t _node_key(dvs_expr_t ref, int what, uint32_t arg) {
@@ -179,6 +179,118 @@ static void _node_forget(dvs_ctx_t *ctx) {
     free(ctx->node_memo);
     ctx->node_memo = NULL;
     ctx->node_memo_cap = ctx->n_node_memo = 0;
+    free(ctx->node_seen);
+    ctx->node_seen = NULL;
+    ctx->node_seen_cap = ctx->n_node_seen = 0;
+}
+
+static inline uint32_t _resolve(const dvs_ctx_t *ctx, uint32_t vid);
+
+/* ---- Equal operands ----
+ * Constraints have no way to name a subexpression, so `x * y >= lo; x * y <=
+ * hi` holds two nodes for one value. Compiled apart, neither product sees the
+ * bound on the other, and the search ran out of its budget. The nodes seen in
+ * a compile are kept by content, operands by their own first equal, and equal
+ * ones share a memo entry. */
+typedef struct DvsNodeSeen { uint32_t w[6]; dvs_expr_t ref; } DvsNodeSeen;   /* w[0] 0: free */
+
+static uint32_t _seen_slot(const DvsNodeSeen *t, uint32_t cap, const uint32_t *w) {
+    uint64_t h = 0;
+    for (int i = 0; i < 6; i++) h = (h ^ w[i]) * 0x9E3779B97F4A7C15ULL, h ^= h >> 32;
+    uint32_t i = (uint32_t)h & (cap - 1);
+    while (t[i].w[0] && memcmp(t[i].w, w, sizeof t[i].w) != 0) i = (i + 1) & (cap - 1);
+    return i;
+}
+
+/* The first node of this compile equal to `ref`, or `ref` itself: also for a
+ * kind not compared here, and without memory or stack. */
+static dvs_expr_t _node_first(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref) {
+    uint32_t first;
+    if (ref == EXPR_NULL || dvs_stack_low(&ctx->stack_guard)) return ref;
+    if (_node_get(ctx, _node_key(ref, NODE_FIRST, 0), &first)) return first;
+    const void *n = dvs_pool_ptr(&sp->pool, ref);
+    const ExprKind k = *(const ExprKind *)n;
+    uint32_t w[6] = { (uint32_t)k + 1 };
+    switch (k) {
+    case EXPR_VAR: w[1] = _resolve(ctx, ((const ExprVar *)n)->var_id); break;
+    case EXPR_CONST: {
+        const ExprConst *e = (const ExprConst *)n;
+        w[1] = e->width; w[2] = e->is_signed;
+        w[3] = (uint32_t)e->value; w[4] = (uint32_t)((uint64_t)e->value >> 32);
+        break;
+    }
+    case EXPR_BINARY: {
+        const ExprBinary *e = (const ExprBinary *)n;
+        w[1] = e->op; w[2] = _node_first(ctx, sp, e->lhs); w[3] = _node_first(ctx, sp, e->rhs);
+        break;
+    }
+    case EXPR_UNARY: {
+        const ExprUnary *e = (const ExprUnary *)n;
+        w[1] = e->op; w[2] = _node_first(ctx, sp, e->operand);
+        break;
+    }
+    case EXPR_ITE: {
+        const ExprITE *e = (const ExprITE *)n;
+        w[1] = _node_first(ctx, sp, e->cond);
+        w[2] = _node_first(ctx, sp, e->then_e); w[3] = _node_first(ctx, sp, e->else_e);
+        break;
+    }
+    case EXPR_IN_RANGE: {
+        const ExprInRange *e = (const ExprInRange *)n;
+        w[1] = _node_first(ctx, sp, e->value);
+        w[2] = _node_first(ctx, sp, e->lo); w[3] = _node_first(ctx, sp, e->hi);
+        break;
+    }
+    case EXPR_EXTEND:
+    case EXPR_SV_CAST: {   /* one layout */
+        const ExprSvCast *e = (const ExprSvCast *)n;
+        w[1] = e->sign_extend; w[2] = k == EXPR_SV_CAST ? e->dst_signed : 0;
+        w[3] = e->from_bits; w[4] = e->to_bits; w[5] = _node_first(ctx, sp, e->operand);
+        break;
+    }
+    case EXPR_CAST: {
+        const ExprCast *e = (const ExprCast *)n;
+        w[1] = e->to_bits; w[2] = e->to_signed; w[3] = _node_first(ctx, sp, e->operand);
+        break;
+    }
+    case EXPR_EXTRACT: {
+        const ExprExtract *e = (const ExprExtract *)n;
+        w[1] = e->hi_bit; w[2] = e->lo_bit; w[3] = _node_first(ctx, sp, e->operand);
+        break;
+    }
+    case EXPR_CONCAT: {
+        const ExprConcat *e = (const ExprConcat *)n;
+        w[1] = e->lo_width; w[2] = _node_first(ctx, sp, e->hi); w[3] = _node_first(ctx, sp, e->lo);
+        break;
+    }
+    default: return ref;
+    }
+    if (2 * (ctx->n_node_seen + 1) > ctx->node_seen_cap) {
+        const uint32_t cap = ctx->node_seen_cap ? 2 * ctx->node_seen_cap : 64;
+        DvsNodeSeen *t = cap ? (DvsNodeSeen *)calloc(cap, sizeof *t) : NULL;
+        if (!t) return ref;
+        for (uint32_t i = 0; i < ctx->node_seen_cap; i++)
+            if (ctx->node_seen[i].w[0])
+                t[_seen_slot(t, cap, ctx->node_seen[i].w)] = ctx->node_seen[i];
+        free(ctx->node_seen);
+        ctx->node_seen = t;
+        ctx->node_seen_cap = cap;
+    }
+    DvsNodeSeen *m = &ctx->node_seen[_seen_slot(ctx->node_seen, ctx->node_seen_cap, w)];
+    if (!m->w[0]) {
+        memcpy(m->w, w, sizeof m->w);
+        m->ref = ref;
+        ctx->n_node_seen++;
+    }
+    _node_put(ctx, _node_key(ref, NODE_FIRST, 0), m->ref);
+    return m->ref;
+}
+
+/* The memo entry (what, arg) of ref, or of a node equal to it. */
+static int _node_get_equal(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref, int what,
+                           uint32_t arg, uint32_t *val) {
+    return _node_get(ctx, _node_key(ref, what, arg), val)
+           || _node_get(ctx, _node_key(_node_first(ctx, sp, ref), what, arg), val);
 }
 
 /* A variable or constant: cheaper to compile than to look up. */
@@ -205,6 +317,9 @@ static int _is_const(dvs_problem_t *sp, dvs_expr_t r, int64_t *out_val) {
     *out_val = ec->value;
     return 1;
 }
+
+static int _init_aux_tiered(dvs_ctx_t *ctx, Variable *v, uint32_t width,
+                            uint8_t flags, int64_t lo, int64_t hi);
 
 /*
  * Handle a var-const or const-var comparison by tightening bounds
@@ -252,13 +367,14 @@ static int _compile_var_const_cmp(dvs_ctx_t *ctx, dvs_binop_t op,
             }
         }
         /* General case: create a const-var and add an NE propagator. The
-         * constant is held at its own value (a tier-0 int32 slot would
-         * truncate an unsigned 32-bit constant >= 2^31). */
+         * constant lies in the var's domain, so it takes the var's own type:
+         * as a signed value, an unsigned 64-bit one >= 2^63 was a number the
+         * var never has, and was not excluded. */
         if (dvs_ctx_room(ctx, 1)) {
             uint32_t cv_id = ctx->n_vars;
-            if (_init_const_singleton(ctx, &ctx->vars[cv_id], cv,
-                    ctx->vars[vid].flags & VAR_SIGNED,
-                    ctx->vars[vid].width) != 0)
+            if (_init_aux_tiered(ctx, &ctx->vars[cv_id], ctx->vars[vid].width,
+                                 (uint8_t)(VAR_AUX | (ctx->vars[vid].flags & VAR_SIGNED)),
+                                 cv, cv) != 0)
                 return 0;
             ctx->n_vars = cv_id + 1;
             if (ctx->watcher_heads) ctx->watcher_heads[cv_id] = EXPR_NULL;
@@ -706,6 +822,7 @@ static int _split_cmp_bool(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref, ui
 static int _is_split_var(const dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t r);
 static uint32_t _bool_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref);
 static uint32_t _invert_guard(dvs_ctx_t *ctx, uint32_t g);
+static uint32_t _nonzero_guard(dvs_ctx_t *ctx, uint32_t vid);
 static int _split_cmp_bool(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref,
                            uint32_t *g);
 
@@ -2707,12 +2824,115 @@ static uint32_t _bool_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref) 
     if (ref == EXPR_NULL) return EXPR_NULL;
     int leaf = _node_is_leaf(sp, ref);
     uint32_t g;
-    if (!leaf && _node_get(ctx, _node_key(ref, NODE_BOOL, 0), &g)) return g;
+    if (!leaf && _node_get_equal(ctx, sp, ref, NODE_BOOL, 0, &g)) return g;
     g = _bool_to_var_x(ctx, sp, ref);
     if (g != EXPR_NULL) {
         _rel_note(ctx, sp, ref, g);
-        if (!leaf) _node_put(ctx, _node_key(ref, NODE_BOOL, 0), g);
+        if (!leaf) _node_put(ctx, _node_key(_node_first(ctx, sp, ref), NODE_BOOL, 0), g);
     }
+    return g;
+}
+
+/* `vid` as a truth value: itself when its domain is inside [0,1] (domains only
+ * narrow, so it stays there), else a guard g <-> vid != 0. An unsigned 64-bit
+ * upper bound of 2^63 or more is stored negative: not inside. */
+static uint32_t _nonzero_guard(dvs_ctx_t *ctx, uint32_t vid) {
+    const Variable *v = &ctx->vars[vid];
+    const int64_t hi = var_hi64(ctx, v);
+    if (var_lo64(ctx, v) >= 0 && hi >= 0 && hi <= 1) return vid;
+    uint32_t v_w = v->width;
+    uint8_t  v_sf = v->flags & VAR_SIGNED;
+    if (!dvs_ctx_room(ctx, 1)) return EXPR_NULL;      /* may move vars */
+    uint32_t z = ctx->n_vars;
+    if (_init_aux_tiered(ctx, &ctx->vars[z], v_w, (uint8_t)(VAR_AUX | v_sf), 0, 0) != 0)
+        return EXPR_NULL;
+    ctx->n_vars = z + 1;
+    if (ctx->watcher_heads) ctx->watcher_heads[z] = EXPR_NULL;
+    uint32_t g = _new_guard(ctx);
+    if (g == EXPR_NULL) return EXPR_NULL;
+    if (_var_needs_wide(ctx, vid) || _var_needs_wide(ctx, z))
+        prop_add_reification_eq_64(ctx, g, vid, z, 0);
+    else
+        prop_add_reification_eq_32(ctx, g, vid, z, 0);
+    return _invert_guard(ctx, g);
+}
+
+/* A constraint `result == f(operands)` (sum, countones, clog2) or an array
+ * select, reified as g <-> it. f is total, so it gets a variable t of its own,
+ * t == f(operands) always, and g <-> result == t: what g is says nothing about
+ * the operands but through t. A select has no value for an index out of range,
+ * where it is false: g <-> OR over i of (index == i && result == base[i]).
+ * The operands are variables, as in _compile_constraint. */
+static uint32_t _result_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref) {
+    const void *n = dvs_pool_ptr(&sp->pool, ref);
+    const ExprKind k = *(const ExprKind *)n;
+    uint32_t x;
+    if (k == EXPR_ARRAY_SELECT) {
+        ExprArraySelect as = *(const ExprArraySelect *)n;
+        uint32_t r = _value_to_var(ctx, sp, as.result, 0);
+        if (r == EXPR_NULL || !_is_var(sp, as.index, &x) || as.n_elems > 64) return EXPR_NULL;
+        x = _resolve(ctx, x);
+        uint32_t acc = _const_guard(ctx, 0);
+        for (uint32_t i = 0; i < as.n_elems && acc != EXPR_NULL; i++) {
+            if (as.base_var_id + i >= ctx->n_vars_capacity) return EXPR_NULL;
+            uint32_t el = _resolve(ctx, as.base_var_id + i);
+            /* Of different signedness, the engines differ on what is equal */
+            if ((ctx->vars[el].flags ^ ctx->vars[r].flags) & VAR_SIGNED) return EXPR_NULL;
+            uint32_t c = _adjacent_const_var(ctx, x, i, 0);
+            if (c == EXPR_NULL) return EXPR_NULL;
+            acc = _or_guards(ctx, acc, _and_guards(ctx, _reify_cmp_var_var(ctx, DVS_BIN_EQ, x, c),
+                                                   _reify_cmp_var_var(ctx, DVS_BIN_EQ, r, el)));
+        }
+        return acc;
+    }
+    const dvs_expr_t result = k == EXPR_SUM         ? ((const ExprSum *)n)->result
+                              : k == EXPR_COUNTONES ? ((const ExprCountones *)n)->result
+                                                    : ((const ExprClog2 *)n)->result;
+    const uint32_t ns = k == EXPR_SUM ? ((const ExprSum *)n)->n_vars : 1;
+    uint32_t r = _value_to_var(ctx, sp, result, 0);
+    if (r == EXPR_NULL || ns == 0) return EXPR_NULL;
+    uint32_t *ids = (uint32_t *)DVS_ALLOC(ctx->alloc, (size_t)ns * sizeof *ids);
+    if (!ids) return EXPR_NULL;
+    const dvs_expr_t *xs = k == EXPR_SUM
+                               ? (const dvs_expr_t *)((const ExprSum *)n + 1)
+                               : k == EXPR_COUNTONES ? &((const ExprCountones *)n)->operand
+                                                     : &((const ExprClog2 *)n)->operand;
+    int64_t lo = 0, hi = k == EXPR_SUM ? 0 : 64;
+    int ok = 1;
+    for (uint32_t i = 0; i < ns && ok; i++) {
+        int64_t l, h;
+        ok = _is_var(sp, xs[i], &ids[i]);
+        if (!ok) break;
+        ids[i] = _resolve(ctx, ids[i]);
+        if (k == EXPR_SUM)
+            ok = _rng64(ctx, ids[i], &l, &h) && !dvs_add_i64_ovf(lo, l, &lo)
+                 && !dvs_add_i64_ovf(hi, h, &hi);
+        else
+            ok = ctx->vars[ids[i]].width <= 64;
+    }
+    /* t is read in r's order beside it: r's signedness, or signed beside a
+     * narrower unsigned r, whose values int64 also holds. */
+    const int r_u64 = !(ctx->vars[r].flags & VAR_SIGNED) && ctx->vars[r].width >= 64;
+    const int t_sgn = lo < 0 || (ctx->vars[r].flags & VAR_SIGNED);
+    if (t_sgn && r_u64) ok = 0;
+    uint32_t t = EXPR_NULL, g = EXPR_NULL;
+    if (ok && dvs_ctx_room(ctx, 1)) {
+        t = ctx->n_vars;
+        if (_init_aux_tiered(ctx, &ctx->vars[t], 64, (uint8_t)(VAR_AUX | (t_sgn ? VAR_SIGNED : 0)),
+                             lo, hi) != 0) {
+            t = EXPR_NULL;
+        } else {
+            ctx->n_vars = t + 1;
+            if (ctx->watcher_heads) ctx->watcher_heads[t] = EXPR_NULL;
+        }
+    }
+    if (t != EXPR_NULL) {
+        uint32_t p = k == EXPR_SUM         ? prop_add_sum_eq_32(ctx, t, ns, ids, 0)
+                     : k == EXPR_COUNTONES ? prop_add_countones_32(ctx, t, ids[0], 0)
+                                           : prop_add_clog2_32(ctx, t, ids[0], 0);
+        if (p != EXPR_NULL) g = _reify_cmp_var_var(ctx, DVS_BIN_EQ, r, t);
+    }
+    DVS_RELEASE(ctx->alloc, ids, (size_t)ns * sizeof *ids);
     return g;
 }
 
@@ -2729,25 +2949,8 @@ static uint32_t _bool_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref
         /* A guard is 0/1. A variable whose domain is wider is true when
          * nonzero, so it gets a guard `g <-> v != 0`. Returned as is, a 2-bit
          * v = 2 made `!v` (1 - g) come out -1 and `!v || a` wrong-unsat
-         * (B98). Domains only narrow, so one inside [0,1] now stays there. */
-        const Variable *v = &ctx->vars[vid];
-        if (var_lo64(ctx, v) >= 0 && var_hi64(ctx, v) <= 1) return vid;
-        uint32_t v_w = v->width;
-        uint8_t  v_sf = v->flags & VAR_SIGNED;
-        if (!dvs_ctx_room(ctx, 1)) return EXPR_NULL;      /* may move vars */
-        uint32_t z = ctx->n_vars;
-        if (_init_aux_tiered(ctx, &ctx->vars[z], v_w,
-                             (uint8_t)(VAR_AUX | v_sf), 0, 0) != 0)
-            return EXPR_NULL;
-        ctx->n_vars = z + 1;
-        if (ctx->watcher_heads) ctx->watcher_heads[z] = EXPR_NULL;
-        uint32_t g = _new_guard(ctx);
-        if (g == EXPR_NULL) return EXPR_NULL;
-        if (_var_needs_wide(ctx, vid) || _var_needs_wide(ctx, z))
-            prop_add_reification_eq_64(ctx, g, vid, z, 0);
-        else
-            prop_add_reification_eq_32(ctx, g, vid, z, 0);
-        return _invert_guard(ctx, g);
+         * (B98). */
+        return _nonzero_guard(ctx, vid);
     }
     if (k == EXPR_CONST) {
         if (!dvs_ctx_room(ctx, 1)) return EXPR_NULL;
@@ -2780,8 +2983,12 @@ static uint32_t _bool_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref
             prop_add_bounds_add_32(ctx, one_id, not_gid, inner, 0);
             return not_gid;
         }
-        return EXPR_NULL;
+        goto value;
     }
+
+    if (k == EXPR_REACH) return EXPR_NULL;
+    if (k == EXPR_SUM || k == EXPR_COUNTONES || k == EXPR_CLOG2 || k == EXPR_ARRAY_SELECT)
+        return _result_to_var(ctx, sp, ref);
 
     /* G8: membership as a REIFIABLE LEAF, not just a constraint root.
      *
@@ -2867,12 +3074,12 @@ static uint32_t _bool_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref
      * constraint went uncompiled, every seeded solve was downgraded to
      * `unknown` by validation, and --mode=verilator fell back to bit-blast
      * re-diversification, which nearly never moved off one model. Only 1-bit
-     * branches: a wider ite has no truth value to reify. */
+     * branches: a wider ite is true when its value is not 0. */
     if (k == EXPR_ITE) {
         ExprITE *ei = (ExprITE *)dvs_pool_ptr(&sp->pool, ref);
         if (_expr_width(ctx, sp, ei->then_e, 0) > 1 ||
             _expr_width(ctx, sp, ei->else_e, 0) > 1)
-            return EXPR_NULL;
+            goto value;
         uint32_t gc = _bool_to_var(ctx, sp, ei->cond);
         if (gc == EXPR_NULL) return EXPR_NULL;
         uint32_t ga = _bool_to_var(ctx, sp, ei->then_e);
@@ -2885,7 +3092,7 @@ static uint32_t _bool_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref
         return g;
     }
 
-    if (k != EXPR_BINARY) return EXPR_NULL;
+    if (k != EXPR_BINARY) goto value;
 
     ExprBinary *eb = (ExprBinary *)dvs_pool_ptr(&sp->pool, ref);
 
@@ -2954,18 +3161,18 @@ static uint32_t _bool_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref
         cmp_vid = _resolve(ctx, cmp_vid);
         uint32_t cv_w = ctx->vars[cmp_vid].width;
 
-        /* Compile-time fold of an inequality that is trivially true/false at the
-         * var's UNSIGNED range boundary [0, 2^w-1]. Critical for `var >= 0`
-         * (always true for an unsigned var): the inequality path below reifies
-         * `var >= c` as NOT(var <= c-1); for c==0 that threshold is -1, which as
-         * an unsigned bound wraps to 2^w-1, making `var <= -1` always true and
-         * wrongly inverting the guard to false. Folding first avoids that. */
-        if (eff != DVS_BIN_EQ && eff != DVS_BIN_NEQ &&
-            !(ctx->vars[cmp_vid].flags & VAR_SIGNED)) {
-            int64_t vmax = (cv_w < 64) ? (int64_t)(((uint64_t)1 << cv_w) - 1)
-                                       : INT64_MAX;
+        /* Compile-time fold of an inequality that is trivially true/false at an
+         * end of the var's range: [0, 2^w-1] unsigned, [-2^(w-1), 2^(w-1)-1]
+         * signed. Critical for `var >= 0` (always true for an unsigned var): the
+         * inequality path below reifies `var >= c` as NOT(var <= c-1); for c==0
+         * that threshold is -1, which as an unsigned bound wraps to 2^w-1, making
+         * `var <= -1` always true and wrongly inverting the guard to false. For a
+         * signed var, `var >= min` (a dist range from its lowest value) needs
+         * min-1, which no w-bit constant holds, so the guard did not compile. */
+        if (eff != DVS_BIN_EQ && eff != DVS_BIN_NEQ) {
+            const int sgn = (ctx->vars[cmp_vid].flags & VAR_SIGNED) != 0;
             int fold = -1;  /* -1 none, 0 false, 1 true */
-            if (cv_w >= 64) {
+            if (cv_w >= 64 && !sgn) {
                 /* A 64-bit unsigned var: the constant is a 64-bit PATTERN, and
                  * one >= 2^63 is negative as int64. Read as signed, `0 <= K`
                  * folded to false (B64). Compare as unsigned; the only
@@ -2978,13 +3185,18 @@ static uint32_t _bool_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref
                 case DVS_BIN_GTE: fold = (u == 0) ? 1 : -1; break;
                 default: break;
                 }
-            } else
-            switch (eff) {
-            case DVS_BIN_LT:  fold = (cmp_cv <= 0) ? 0 : (cmp_cv >  vmax ? 1 : -1); break;
-            case DVS_BIN_LTE: fold = (cmp_cv <  0) ? 0 : (cmp_cv >= vmax ? 1 : -1); break;
-            case DVS_BIN_GT:  fold = (cmp_cv <  0) ? 1 : (cmp_cv >= vmax ? 0 : -1); break;
-            case DVS_BIN_GTE: fold = (cmp_cv <= 0) ? 1 : (cmp_cv >  vmax ? 0 : -1); break;
-            default: break;
+            } else {
+                const int64_t vmax
+                    = cv_w >= 64 ? INT64_MAX
+                                 : (int64_t)(((uint64_t)1 << (sgn ? cv_w - 1 : cv_w)) - 1);
+                const int64_t vmin = sgn ? -vmax - 1 : 0;
+                switch (eff) {
+                case DVS_BIN_LT:  fold = (cmp_cv <= vmin) ? 0 : (cmp_cv >  vmax ? 1 : -1); break;
+                case DVS_BIN_LTE: fold = (cmp_cv <  vmin) ? 0 : (cmp_cv >= vmax ? 1 : -1); break;
+                case DVS_BIN_GT:  fold = (cmp_cv <  vmin) ? 1 : (cmp_cv >= vmax ? 0 : -1); break;
+                case DVS_BIN_GTE: fold = (cmp_cv <= vmin) ? 1 : (cmp_cv >  vmax ? 0 : -1); break;
+                default: break;
+                }
             }
             if (fold >= 0) {
                 if (!dvs_ctx_room(ctx, 2)) return EXPR_NULL;
@@ -3102,10 +3314,15 @@ static uint32_t _bool_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t ref
         return _reify_cmp_var_var(ctx, eb->op, a_id, b_id);
     }
     default:
+        /* _value_to_var sends these back here */
+        if (_is_bool_op(eb->op)) return EXPR_NULL;
         break;
     }
 
-    return EXPR_NULL;
+value: ;
+    /* A value, not a truth: true when it is not 0. */
+    uint32_t v = _value_to_var(ctx, sp, ref, 0);
+    return v == EXPR_NULL ? EXPR_NULL : _nonzero_guard(ctx, v);
 }
 
 /* Recursively materialise an expression as a solver variable.
@@ -6167,8 +6384,9 @@ static uint32_t _value_to_var_x(dvs_ctx_t *ctx, dvs_problem_t *sp,
         int cond_ok = 0;
 
         if (_is_var(sp, ite->cond, &cond_id)) {
-            cond_id = _resolve(ctx, cond_id);
-            cond_ok = 1;
+            /* true when not 0: the propagator reads a 0/1 guard */
+            cond_id = _nonzero_guard(ctx, _resolve(ctx, cond_id));
+            cond_ok = cond_id != EXPR_NULL;
         } else {
             /* Try the general Boolean materialiser first (handles AND/OR/
              * NOT and nested comparisons). Fall back to the legacy
@@ -6552,9 +6770,9 @@ static uint32_t _value_to_var(dvs_ctx_t *ctx, dvs_problem_t *sp,
     if (ref == EXPR_NULL) return EXPR_NULL;
     uint32_t r;
     if (width > NODE_ARG_MAX || _node_is_leaf(sp, ref)) return _value_to_var_x(ctx, sp, ref, width);
-    if (_node_get(ctx, _node_key(ref, NODE_VALUE, width), &r)) return r;
+    if (_node_get_equal(ctx, sp, ref, NODE_VALUE, width, &r)) return r;
     r = _value_to_var_x(ctx, sp, ref, width);
-    if (r != EXPR_NULL) _node_put(ctx, _node_key(ref, NODE_VALUE, width), r);
+    if (r != EXPR_NULL) _node_put(ctx, _node_key(_node_first(ctx, sp, ref), NODE_VALUE, width), r);
     return r;
 }
 
@@ -7651,10 +7869,8 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
          * the propagators applied whichever way the condition went (B53). */
         uint32_t g;
         if (cond_is_var) {
-            g = _resolve(ctx, cond_var_id);
-            /* A var condition is a Bool; anything wider would need g != 0. */
-            if (var_lo64(ctx, &ctx->vars[g]) < 0 || var_hi64(ctx, &ctx->vars[g]) > 1)
-                return 0;
+            g = _nonzero_guard(ctx, _resolve(ctx, cond_var_id));
+            if (g == EXPR_NULL) return 0;
         } else {
             g = _bool_to_var(ctx, sp, ite->cond);
             if (g == EXPR_NULL) return 0;
@@ -7898,7 +8114,10 @@ static int _compile_constraint(dvs_ctx_t *ctx, dvs_problem_t *sp, dvs_expr_t roo
                 int cond_ok = _is_var(sp, ite->cond, &cond_id);
                 int then_ok = _is_var(sp, ite->then_e, &a_id);
                 int else_ok = _is_var(sp, ite->else_e, &b_id);
-                if (cond_ok) cond_id = _resolve(ctx, cond_id);
+                if (cond_ok) {
+                    cond_id = _nonzero_guard(ctx, _resolve(ctx, cond_id));
+                    cond_ok = cond_id != EXPR_NULL;
+                }
                 if (then_ok) a_id    = _resolve(ctx, a_id);
                 if (else_ok) b_id    = _resolve(ctx, b_id);
 
@@ -9708,11 +9927,9 @@ static int _solver_compile_body(dvs_ctx_t *ctx, dvs_problem_t *sp) {
                      * with _compile_constraint and gated only its new
                      * propagators: compile-time tightenings and merges made
                      * the soft constraint hard (B53). A body that cannot be
-                     * compiled gated is left out, as before, except a reach
-                     * (dvs_reach_post declines refs over 63 bits): that one
-                     * is counted, so the soft is not lost silently. */
-                    if (_compile_gated_constraint(ctx, sp, ss->root, avar_id) == 0 &&
-                        *(const ExprKind *)dvs_pool_ptr(&sp->pool, ss->root) == EXPR_REACH) {
+                     * compiled gated (a reach over refs wider than 63 bits
+                     * among them) is counted, not dropped. */
+                    if (_compile_gated_constraint(ctx, sp, ss->root, avar_id) == 0) {
                         n_uncompiled++;
                         _log_uncompiled(ctx, sp, ss->root);
                     }
@@ -10398,21 +10615,27 @@ static void _dist_eval(dvs_ctx_t *ctx, const dvs_problem_t *sp, const DistDyn *d
         return;
     }
     int on = 1;
-    if (ds->guard != EXPR_NULL && (dvs_expr_truth(ctx, sp, ds->guard, &on) || !on))
+    if (ds->guard != EXPR_NULL && dvs_expr_truth(ctx, sp, ds->guard, &on)) {
+        ctx->dist_unread = 1;
         return;
+    }
+    if (!on) return;
     DistMeta *dm = (DistMeta *)dvs_spool_ptr(&ctx->pool, d->dm);
     DistMetaEntry *dme = (DistMetaEntry *)(dm + 1);
     const dvs_dist_entry_ex_t *e = (const dvs_dist_entry_ex_t *)(ds + 1);
     int any = 0;
     for (uint32_t i = 0; i < ds->n_entries; i++) {
-        int64_t lo = 0, hi = 0, w = 0;
-        /* An entry that cannot be evaluated is never drawn. */
-        if (dvs_expr_value(ctx, sp, e[i].lo, &lo) || dvs_expr_value(ctx, sp, e[i].hi, &hi)
-                || dvs_expr_value(ctx, sp, e[i].weight, &w) || w < 0)
+        int64_t lo = 0, hi = 0;
+        uint32_t w = 0;
+        if (dvs_expr_weight(ctx, sp, e[i].weight, &w)
+                || (w && (dvs_expr_bound(ctx, sp, e[i].lo, &lo)
+                          || dvs_expr_bound(ctx, sp, e[i].hi, &hi)))) {
+            ctx->dist_unread = 1;
             w = 0;
+        }
         dme[i].lo = lo;
         dme[i].hi = hi;
-        dme[i].weight = w > (int64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)w;
+        dme[i].weight = w;
         dme[i].is_per_value = e[i].is_per_value;
         any |= w != 0;
     }
@@ -10426,6 +10649,7 @@ static int _dist_is_late(const dvs_ctx_t *ctx, uint32_t var) {
 void dvs_solver_eval_dists(dvs_ctx_t *ctx, const dvs_problem_t *sp) {
     if (!ctx || !ctx->n_dist_dyn) return;
     ctx->dist_sp = sp;
+    ctx->dist_unread = 0;
     const DistDyn *dd = (const DistDyn *)dvs_spool_ptr(&ctx->pool, ctx->dist_dyn);
     for (uint32_t k = 0; k < ctx->n_dist_dyn; k++) ctx->dist_offsets[dd[k].var] = 0;
     /* Newest first: the first added record that holds is written last. The

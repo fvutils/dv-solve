@@ -137,6 +137,7 @@ void dvs_builder_reset(dvs_builder_t *b) {
     b->n_vars           = 0;
     b->n_constraints    = 0;
     b->n_sources        = 0;
+    b->next_constraint_id = 0;
     b->vars_head        = EXPR_NULL;
     b->constraints_head = EXPR_NULL;
     b->sources_head     = EXPR_NULL;
@@ -275,6 +276,7 @@ dvs_problem_t *dvs_builder_finalize(dvs_builder_t *b, size_t *out_size) {
     sp->flags            = b->flags;
     sp->n_vars           = b->n_vars;
     sp->n_constraints    = b->n_constraints;
+    sp->next_constraint_id = b->next_constraint_id;
     sp->n_sources        = b->n_sources;
     sp->vars_head        = b->vars_head;
     sp->constraints_head = b->constraints_head;
@@ -370,6 +372,7 @@ dvs_problem_t *dvs_builder_finalize_append(dvs_builder_t *b, dvs_problem_t *prev
     sp->flags           |= b->flags;
     sp->n_vars           = b->n_vars;
     sp->n_constraints    = b->n_constraints;
+    sp->next_constraint_id = b->next_constraint_id;
     sp->n_sources        = b->n_sources;
     sp->vars_head        = b->vars_head;
     sp->constraints_head = b->constraints_head;
@@ -412,6 +415,7 @@ dvs_problem_t *dvs_builder_finalize_reserve(dvs_builder_t *b, size_t *out_size,
     sp->flags            = b->flags;
     sp->n_vars           = b->n_vars;
     sp->n_constraints    = b->n_constraints;
+    sp->next_constraint_id = b->next_constraint_id;
     sp->n_sources        = b->n_sources;
     sp->vars_head        = b->vars_head;
     sp->constraints_head = b->constraints_head;
@@ -465,6 +469,7 @@ dvs_builder_mark_t dvs_builder_mark(const dvs_builder_t *b) {
     m.n_alldiffs    = b->n_alldiffs;
     m.n_softs       = b->n_softs;
     m.n_dists       = b->n_dists;
+    m.next_constraint_id = b->next_constraint_id;
     return m;
 }
 
@@ -555,6 +560,7 @@ int dvs_builder_rewind(dvs_builder_t *b, const dvs_builder_mark_t *m) {
         m->n_sources > b->n_sources || m->n_alldiffs > b->n_alldiffs ||
         m->n_softs > b->n_softs || m->n_dists > b->n_dists)
         return -1;
+    b->next_constraint_id = m->next_constraint_id;
     return (_drop_newest(b, &b->vars_head, &b->n_vars, m->n_vars) ||
             _drop_newest(b, &b->constraints_head, &b->n_constraints, m->n_constraints) ||
             _drop_newest(b, &b->sources_head, &b->n_sources, m->n_sources) ||
@@ -1069,6 +1075,9 @@ dvs_expr_t dvs_builder_add_constraint(dvs_builder_t *b, dvs_expr_t root) {
     uint32_t local = voff - b->current->base_offset;
     ConstraintSpec *c = (ConstraintSpec *)_block_ptr_at(b->current, local);
     c->root              = root;
+    /* 1-based in add order, across the top level and every foreach: the
+     * identity an unsat core reports to the caller. */
+    c->constraint_id     = ++b->next_constraint_id;
     if (b->foreach_open != EXPR_NULL) {
         ForeachSpec *fe = (ForeachSpec *)dvs_builder_ref_ptr(b, b->foreach_open);
         c->next = fe->constraints_head;

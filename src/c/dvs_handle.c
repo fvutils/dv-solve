@@ -42,6 +42,7 @@
 #include "dvs_narrow.h"
 #include "dvs_bv.h"
 #include "dvs_sv.h"
+#include "dvs_thread.h"
 
 struct dvs_handle_s {
     dvs_problem_t *p;          /* the copied image                          */
@@ -113,6 +114,8 @@ struct dvs_handle_s {
     dvs_problem_t  *wp;        /* the pinned copy wbb blasts                */
     dvs_bbsolver_t *wbb;
     int             wrc;       /* its check's DVS_BB_* verdict              */
+    uint32_t       n_user;     /* the caller's constraints, ids 1..n_user;
+                                * presolve's are numbered after them        */
 };
 
 /* 64-bit limbs of a `width`-bit value. */
@@ -177,6 +180,7 @@ static dvs_handle_t *handle_new(const void *buf, size_t size, int top) {
         dvs_handle_free(h);
         return NULL;
     }
+    h->n_user = h->p->next_constraint_id;
     size_t psize = size;
     /* What it cannot narrow stays as it is: solve_once hands the problem to
      * wide_solve. */
@@ -524,6 +528,9 @@ static int solve_once(dvs_handle_t *h, const dvs_ref_t *refs, uint64_t seed) {
             && h->engine != DVS_ENGINE_CDCL)
         return RANDOMIZE_PINNED;
     if (h->compile_rc != DVS_COMPILE_OK) return DVS_RANDOMIZE_ERROR;
+    /* A dist with a guard, bound or weight CDCL cannot evaluate (one over 64
+     * bits) goes the same way. */
+    const int unread_rc = h->engine != DVS_ENGINE_CDCL ? RANDOMIZE_PINNED : DVS_RANDOMIZE_ERROR;
 
     if (!h->pins && h->n_vars) h->pins = malloc(2 * (size_t)h->n_vars * sizeof *h->pins);
     h->n_pins = 0;
@@ -540,6 +547,7 @@ static int solve_once(dvs_handle_t *h, const dvs_ref_t *refs, uint64_t seed) {
     }
     /* The compile's problem keeps the offsets of h->p (dvs_sv.c copies). */
     dvs_solver_eval_dists(h->ctx, h->p);
+    if (h->ctx->dist_unread) return unread_rc;
 
     /* The front end's options (smt2_frontend.c, _cmd_check_sat_body), but
      * the search takes max_conflicts as its restart unit: at 10000 a solve
@@ -555,11 +563,15 @@ static int solve_once(dvs_handle_t *h, const dvs_ref_t *refs, uint64_t seed) {
     o.use_phase_save = 1;
     o.fair_pick = 1;
     o.canonical = (uint8_t)h->canonical;
+    const uint64_t w0 = dvs_ctx_work_base(h->ctx), c0 = h->ctx->conflict_count;
     dvs_result_t res = dvs_solver_solve(h->ctx, &o);
+    dvs_work_charge(dvs_ctx_work_since(h->ctx, w0, c0));
+    if (h->ctx->dist_unread) return unread_rc;   /* one read during the search */
     if (res == DVS_SOLVE_UNSAT) return DVS_RANDOMIZE_UNSAT;
     /* The search's trail outgrew its memory cap: too large, not an error. */
     if (res == DVS_SOLVE_TIMEOUT && h->ctx->bail_reason == DVS_BAIL_TRAIL)
         return DVS_RANDOMIZE_TOO_LARGE;
+    if (res == DVS_SOLVE_TIMEOUT) return DVS_RANDOMIZE_GAVE_UP;
     if (res != DVS_SOLVE_OK) return DVS_RANDOMIZE_ERROR;
     /* Compile took every constraint (compile_rc), so a model the propagators
      * accept satisfies the problem: re-checking it only finds solver bugs.
@@ -769,6 +781,8 @@ static int wide_try(dvs_handle_t *h, const uint8_t *keep, int excl, const fact_t
     if (again) dvs_bbsolver_set_resample(bb, 1);
     int rc = dvs_bbsolver_check(bb, seed);
     if (rc != DVS_BB_SAT) {
+        /* UNKNOWN is left to a search that stopped, which gave up */
+        if (rc == DVS_BB_UNKNOWN && !dvs_bbsolver_gave_up(bb)) rc = DVS_BB_ERROR;
         dvs_bbsolver_free(bb);
         free(q);
         return rc;
@@ -1305,10 +1319,11 @@ static int wide_solve(dvs_handle_t *h, const dvs_ref_t *refs, uint64_t seed) {
         }
     }
     if (h->wrc != DVS_BB_SAT && h->wrc != DVS_BB_UNSAT) {
+        const int gave_up = h->wrc == DVS_BB_UNKNOWN;
         wide_drop(h);
         h->wrc = 0;
         h->wkeep_ok = 0;
-        return DVS_RANDOMIZE_ERROR;
+        return gave_up ? DVS_RANDOMIZE_GAVE_UP : DVS_RANDOMIZE_ERROR;
     }
     memcpy(h->wkey, h->wcur, nk * sizeof *h->wkey);
     if (h->wrc == DVS_BB_UNSAT) return DVS_RANDOMIZE_UNSAT;
@@ -1585,7 +1600,12 @@ static int randomize(dvs_handle_t *h, const dvs_ref_t *refs, const uint32_t *mod
 
     for (int attempt = 0;; attempt++) {
         int rc = solve_once(h, refs, seed);
-        if (rc == RANDOMIZE_PINNED) {
+        /* A search that ran out of its budget goes the same way: bit-blast
+         * may decide it. For good, as the next call would likely spend the
+         * budget (seconds) again. */
+        if (rc == RANDOMIZE_PINNED
+                || (rc == DVS_RANDOMIZE_GAVE_UP && h->engine == DVS_ENGINE_AUTO
+                    && dvs_solver_engine(h->ctx) == DVS_ENGINE_CDCL)) {
             /* From now on every call: the context goes. */
             dvs_solver_free(h->ctx);
             h->ctx = NULL;
@@ -1660,3 +1680,272 @@ int dvs_randomize_arrays(dvs_handle_t *h, const dvs_ref_t *refs,
 }
 
 uint32_t dvs_handle_cap_id(const dvs_handle_t *h) { return h ? h->cap_id : 0; }
+
+/* ------------------------------------------------------------------ */
+/* dvs_explain_unsat                                                    */
+/* ------------------------------------------------------------------ */
+
+uint32_t dvs_handle_n_constraints(const dvs_handle_t *h) { return h ? h->n_user : 0; }
+
+/* Keep, of the newest-first constraint list at *head, those keep[] marks;
+ * others, presolve's among them, go. */
+static void keep_only(dvs_problem_t *p, dvs_expr_t *head, uint32_t *count,
+                      const uint8_t *keep, uint32_t n_user) {
+    dvs_expr_t *link = head;
+    uint32_t n = 0;
+    for (dvs_expr_t r = *head; r != EXPR_NULL;) {
+        ConstraintSpec *c = POOL_PTR(p, r);
+        dvs_expr_t next = c->next;
+        if (c->constraint_id >= 1 && c->constraint_id <= n_user && keep[c->constraint_id]) {
+            *link = r;
+            link = &c->next;
+            n++;
+        }
+        r = next;
+    }
+    *link = EXPR_NULL;
+    *count = n;
+}
+
+/* A failed call's arguments, in copies a probe writes: RAND and RANDC
+ * values, sizes and array elements. keep[id]: constraint id is kept. */
+typedef struct {
+    int kind;
+    const uint32_t *sizes;  /* the caller's, copied to sz by each probe */
+    dvs_ref_t *r;
+    uint64_t *vals;
+    uint32_t *sz;
+    dvs_array_ref_t *ar;
+    uint8_t *keep;
+} call_copy_t;
+
+static void copy_free(call_copy_t *c, uint32_t n_arrays) {
+    for (uint32_t a = 0; c->ar && a < n_arrays; a++) free(c->ar[a].data);
+    free(c->keep);
+    free(c->ar);
+    free(c->sz);
+    free(c->vals);
+    free(c->r);
+}
+
+/* Copy a call's arguments, every constraint kept; 0 on success. */
+static int copy_init(call_copy_t *c, const dvs_handle_t *h, const dvs_ref_t *refs,
+                     const uint32_t *sizes, const dvs_array_ref_t *arrays) {
+    const uint32_t n_arrays = h->p->n_arrays;
+    c->kind = arrays ? DVS_CAP_ARRAYS : sizes ? DVS_CAP_SIZES : DVS_CAP_RANDOMIZE;
+    c->sizes = sizes;
+    c->r = malloc((h->n_vars ? h->n_vars : 1) * sizeof *c->r);
+    /* 64-bit limbs of the copied values: a DVS_REF_WORDS ref is over one */
+    size_t nl = 0;
+    for (uint32_t v = 0; v < h->n_vars; v++) nl += (ref_bytes(&refs[v]) + 7) / 8;
+    c->vals = calloc(nl ? nl : 1, sizeof *c->vals);
+    c->sz = malloc((n_arrays ? n_arrays : 1) * sizeof *c->sz);
+    c->ar = calloc(n_arrays ? n_arrays : 1, sizeof *c->ar);
+    c->keep = malloc(h->n_user + 1);
+    uint8_t *eb = arrays ? dvs_capture_elem_bytes(h) : NULL;
+    int rc = -1;
+    if (!c->r || !c->vals || !c->sz || !c->ar || !c->keep || (arrays && !eb)) goto out;
+    memset(c->keep, 1, h->n_user + 1);
+    nl = 0;
+    for (uint32_t v = 0; v < h->n_vars; v++) {
+        c->r[v] = refs[v];
+        if (!refs[v].addr || !h->declared[v] || h->kind[v] == DVS_VAR_STATE) continue;
+        if (!ref_bytes(&refs[v])) goto out;
+        memcpy(&c->vals[nl], refs[v].addr, ref_bytes(&refs[v]));
+        c->r[v].addr = &c->vals[nl];
+        nl += (ref_bytes(&refs[v]) + 7) / 8;
+    }
+    for (uint32_t a = 0; arrays && a < n_arrays; a++) {
+        c->ar[a].n_elems = arrays[a].n_elems;
+        size_t bytes = (size_t)arrays[a].n_elems * (eb[a] ? eb[a] : 1);
+        if (!bytes) continue;
+        if (!(c->ar[a].data = malloc(bytes))) goto out;
+        memcpy(c->ar[a].data, arrays[a].data, bytes);
+    }
+    rc = 0;
+out:
+    free(eb);
+    if (rc) copy_free(c, n_arrays);
+    return rc;
+}
+
+/* What copying and compiling a problem costs, per byte of its image, beside
+ * the solve's own charge (measured: about 46 ns). */
+#define PROBE_WORK_PER_BYTE 2u
+
+/* The call c copies on a new handle of h's problem with only the
+ * constraints c->keep marks, and variable `var` (UINT32_MAX: none) in
+ * [lo, hi]. Nothing of the caller's is written. */
+static int probe_in(const dvs_handle_t *h, call_copy_t *c, uint64_t seed, uint32_t var,
+                    int64_t lo, int64_t hi) {
+    const size_t size = sizeof(dvs_problem_t) + h->p->pool.used;
+    dvs_problem_t *p = malloc(size);
+    if (!p) return DVS_RANDOMIZE_ERROR;
+    memcpy(p, h->p, size);
+    p->pool.capacity = p->pool.used;
+    p->next_constraint_id = h->n_user;
+    keep_only(p, &p->constraints_head, &p->n_constraints, c->keep, h->n_user);
+    for (dvs_expr_t r = p->n_foreachs ? p->foreachs_head : EXPR_NULL; r != EXPR_NULL;) {
+        ForeachSpec *fe = POOL_PTR(p, r);
+        keep_only(p, &fe->constraints_head, &fe->n_constraints, c->keep, h->n_user);
+        r = fe->next;
+    }
+    for (dvs_expr_t r = p->vars_head; r != EXPR_NULL;) {
+        VarSpec *vs = POOL_PTR(p, r);
+        if (vs->var_id == var) {
+            vs->lo = lo;
+            vs->hi = hi;
+        }
+        r = vs->next;
+    }
+    dvs_handle_t *ph = handle_new(p, size, 0);
+    free(p);
+    if (!ph) return DVS_RANDOMIZE_ERROR;
+    if (h->engine != DVS_ENGINE_AUTO) dvs_handle_set_engine(ph, h->engine);
+    dvs_work_charge(PROBE_WORK_PER_BYTE * (uint64_t)size);
+    if (c->sizes) memcpy(c->sz, c->sizes, h->p->n_arrays * sizeof *c->sz);
+    int rc = run(c->kind, ph, c->r, c->sizes ? c->sz : NULL,
+                 c->kind == DVS_CAP_ARRAYS ? c->ar : NULL, NULL, seed);
+    dvs_handle_free(ph);
+    return rc;
+}
+
+static int probe(const dvs_handle_t *h, call_copy_t *c, uint64_t seed) {
+    return probe_in(h, c, seed, UINT32_MAX, 0, 0);
+}
+
+/* A budget of `ms` as the work this thread may have done when it is spent; 0:
+ * no limit. Counted, not timed, so an explanation is the same on every run. */
+static uint64_t budget_end(uint32_t ms) {
+    return ms ? dvs_work_charged() + (uint64_t)ms * DVS_WORK_PER_MS : 0;
+}
+static int spent(uint64_t end) { return end && dvs_work_charged() > end; }
+
+int dvs_explain_unsat(dvs_handle_t *h, const dvs_ref_t *refs, const uint32_t *sizes,
+                      const dvs_array_ref_t *arrays, uint64_t seed, uint32_t budget_ms,
+                      uint32_t *ids, uint32_t *n_ids) {
+    if (n_ids) *n_ids = 0;
+    call_copy_t c;
+    if (!h || (h->n_user && !ids) || !n_ids || (h->n_vars && !refs) || h->p->n_slots
+            || copy_init(&c, h, refs, sizes, arrays))
+        return DVS_EXPLAIN_ERROR;
+    int res = DVS_EXPLAIN_ERROR;
+    uint8_t *used = calloc(h->n_user + 1, 1);  /* in a conflict found */
+    if (!used) goto out;
+    const uint64_t end = budget_end(budget_ms);
+    dvs_capture_enter();  /* the probes' calls are not recorded */
+    int rc = probe(h, &c, seed);
+    if (rc != DVS_RANDOMIZE_UNSAT) {
+        res = DVS_EXPLAIN_NOT_UNSAT;
+    } else {
+        /* Each conflict by deletion over the constraints not in one found
+         * before, while those still cannot all hold. A constraint stays if
+         * the rest are satisfiable without it, or if that could not be
+         * decided (the set stays unsatisfiable, though perhaps not
+         * minimal). TOO_LARGE is satisfiable: a solution whose random size
+         * is too large. */
+        res = DVS_EXPLAIN_MINIMAL;
+        for (;;) {
+            int out_of_time = 0;
+            for (uint32_t id = 1; id <= h->n_user; id++) {
+                if (!c.keep[id]) continue;
+                if (spent(end)) {
+                    res = DVS_EXPLAIN_PARTIAL;
+                    out_of_time = 1;
+                    break;
+                }
+                c.keep[id] = 0;
+                rc = probe(h, &c, seed);
+                if (rc == DVS_RANDOMIZE_UNSAT) continue;
+                c.keep[id] = 1;
+                if (rc != DVS_RANDOMIZE_OK && rc != DVS_RANDOMIZE_TOO_LARGE)
+                    res = DVS_EXPLAIN_PARTIAL;
+            }
+            if (*n_ids) ids[(*n_ids)++] = 0;  /* between two conflicts */
+            const uint32_t first = *n_ids;
+            for (uint32_t id = 1; id <= h->n_user; id++) {
+                if (!c.keep[id]) continue;
+                ids[(*n_ids)++] = id;
+                used[id] = 1;
+            }
+            /* An empty conflict: none of the constraints left can hold (as
+             * for the first, then no set can) */
+            if (*n_ids == first) {
+                if (first) (*n_ids)--;
+                break;
+            }
+            if (out_of_time) break;
+            for (uint32_t id = 1; id <= h->n_user; id++) c.keep[id] = !used[id];
+            if (spent(end) || probe(h, &c, seed) != DVS_RANDOMIZE_UNSAT)
+                break;
+        }
+    }
+    dvs_capture_leave();
+out:
+    free(used);
+    copy_free(&c, h->p->n_arrays);
+    return res;
+}
+
+int dvs_explain_range(dvs_handle_t *h, const dvs_ref_t *refs, const uint32_t *sizes,
+                      const dvs_array_ref_t *arrays, uint64_t seed, uint32_t budget_ms,
+                      const uint32_t *ids, uint32_t n_ids, uint32_t var, int64_t *lo,
+                      int64_t *hi) {
+    const VarSpec *vs = NULL;
+    for (dvs_expr_t r = h ? h->p->vars_head : EXPR_NULL; r != EXPR_NULL;) {
+        if (((const VarSpec *)POOL_PTR(h->p, r))->var_id == var) vs = POOL_PTR(h->p, r);
+        r = ((const VarSpec *)POOL_PTR(h->p, r))->next;
+    }
+    call_copy_t c;
+    if (!vs || vs->kind != DVS_VAR_RAND || vs->width > 64 || (vs->width == 64 && !vs->is_signed)
+            || (n_ids && !ids) || !lo || !hi || (h->n_vars && !refs) || h->p->n_slots
+            || !refs[var].addr || copy_init(&c, h, refs, sizes, arrays))
+        return DVS_RANDOMIZE_ERROR;
+    int rc = DVS_RANDOMIZE_ERROR;
+    memset(c.keep, 0, h->n_user + 1);
+    for (uint32_t i = 0; i < n_ids; i++) {
+        if (ids[i] < 1 || ids[i] > h->n_user) goto out;
+        c.keep[ids[i]] = 1;
+    }
+    const uint64_t end = budget_end(budget_ms);
+    dvs_capture_enter();
+    rc = probe(h, &c, seed);
+    if (rc == DVS_RANDOMIZE_OK) {
+        /* Values as offsets from the variable's lower bound, so the halving
+         * is in unsigned arithmetic. Each probe narrows the bound to the
+         * side not yet ruled out; a value it finds is the new nearest. On a
+         * probe that gives up, or past the budget, the bounds stop where
+         * they are: wider than the range, but none of it excluded. */
+        const uint64_t base = (uint64_t)vs->lo, top = (uint64_t)vs->hi - base;
+        const dvs_ref_t *rf = &c.r[var];
+        const uint64_t found = (uint64_t)ref_read(rf, ref_bytes(rf)) - base;
+        uint64_t least = found, from = 0;  /* none below `from`; `from` is exact once at least */
+        while (from < least && !spent(end)) {
+            const uint64_t mid = from + (least - from) / 2;
+            int r = probe_in(h, &c, seed, var, (int64_t)(base + from), (int64_t)(base + mid));
+            if (r == DVS_RANDOMIZE_OK)
+                least = (uint64_t)ref_read(rf, ref_bytes(rf)) - base;
+            else if (r == DVS_RANDOMIZE_UNSAT)
+                from = mid + 1;
+            else
+                break;
+        }
+        uint64_t most = found, to = top;  /* none above `to`, exact once at most */
+        while (most < to && !spent(end)) {
+            const uint64_t mid = to - (to - most) / 2;
+            int r = probe_in(h, &c, seed, var, (int64_t)(base + mid), (int64_t)(base + to));
+            if (r == DVS_RANDOMIZE_OK)
+                most = (uint64_t)ref_read(rf, ref_bytes(rf)) - base;
+            else if (r == DVS_RANDOMIZE_UNSAT)
+                to = mid - 1;
+            else
+                break;
+        }
+        *lo = (int64_t)(base + from);
+        *hi = (int64_t)(base + to);
+    }
+    dvs_capture_leave();
+out:
+    copy_free(&c, h->p->n_arrays);
+    return rc;
+}

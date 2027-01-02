@@ -65,6 +65,12 @@ int  dvs_thread_create_stack(dvs_thread_t *t, dvs_thread_fn fn, void *arg,
  * Returns 0 on success. */
 int  dvs_thread_join(dvs_thread_t *t, void **retval);
 
+/* Solver work done on the calling thread, in units of dvs_ctx_work (dvs_ctx.h),
+ * over every handle: a deterministic count, for a budget over several solves
+ * (dvs_explain_unsat). It only grows; compare two readings. */
+void     dvs_work_charge(uint64_t work);
+uint64_t dvs_work_charged(void);
+
 int  dvs_mutex_init(dvs_mutex_t *m);
 void dvs_mutex_destroy(dvs_mutex_t *m);
 void dvs_mutex_lock(dvs_mutex_t *m);

@@ -160,6 +160,11 @@ static int dvs__stack_bounds(uintptr_t *lo_out, size_t *size_out) {
 static DVS__TLS uintptr_t dvs__tls_lo;
 static DVS__TLS size_t    dvs__tls_size;
 
+static DVS__TLS uint64_t  dvs__tls_work;
+
+void     dvs_work_charge(uint64_t work) { dvs__tls_work += work; }
+uint64_t dvs_work_charged(void) { return dvs__tls_work; }
+
 static int dvs__stack_here(uintptr_t at, uintptr_t *lo, size_t *size) {
     if (!(dvs__tls_size && at - dvs__tls_lo < dvs__tls_size)) {
         uintptr_t l;

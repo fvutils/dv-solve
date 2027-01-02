@@ -15,8 +15,8 @@ import pytest
 
 from dv_solve.builder import SolveProblemBuilder
 from dv_solve.handle import RANDOMIZE_ERROR, RANDOMIZE_OK, RANDOMIZE_UNSAT, SolveHandle
-from dv_solve.problem import (BIN_EQ, BIN_GT, BIN_GTE, BIN_LT, BIN_LTE, BIN_LSHR,
-                              BIN_NEQ, BIN_SDIV, BIN_SGE, BIN_SGT, BIN_SLE, BIN_SLT,
+from dv_solve.problem import (BIN_ADD, BIN_EQ, BIN_GT, BIN_GTE, BIN_LT, BIN_LTE, BIN_LSHIFT, BIN_LSHR,
+                              BIN_MOD, BIN_MUL, BIN_NEQ, BIN_SDIV, BIN_SGE, BIN_SGT, BIN_SLE, BIN_SLT,
                               BIN_SMOD, BIN_SREM, BIN_UDIV, BIN_UGE, BIN_UGT, BIN_ULE, BIN_ULT,
                               BIN_UREM, VAR_RAND, VAR_RANDC, VAR_STATE)
 
@@ -67,6 +67,36 @@ def test_soft_priority():
         b.add_soft_constraint(_is(b, 1, 9, 8), 5)
         b.add_soft_constraint(b.expr_binary(BIN_GT, b.expr_var(2), _c(b, 255, 8)), 0)  # never
         assert all(v[0] == 1001 and v[1] == 9 for v in _run(b, vs, 3))
+
+
+_WIDE_OPS = {
+    "shl": (BIN_LSHIFT, lambda k, x, m: (k << x) & m),
+    "mul": (BIN_MUL, lambda k, x, m: (k * x) & m),
+    "add": (BIN_ADD, lambda k, x, m: (k + x) & m),
+    "mod": (BIN_MOD, lambda k, x, m: k % x if x else None),
+}
+
+
+@pytest.mark.parametrize("w", [64, 65, 100])
+@pytest.mark.parametrize("op", sorted(_WIDE_OPS))
+def test_soft_wide_expression(op, w):
+    """A soft constraint of an expression over 64 bits, with no variable over
+    64 bits, holds when it can: CDCL cannot compile it, and dropped it. One
+    that can never hold, and is preferred, does not take the other with it."""
+    code, fn = _WIDE_OPS[op]
+    m = (1 << w) - 1
+    k = {"shl": 1, "mul": (1 << 62) + 3, "add": m - 20, "mod": (1 << 63) + 11}[op]
+    want = fn(k, 13, m)
+    good = {x for x in range(256) if fn(k, x, m) == want}
+    never = next(v for v in range(1, 600) if v not in {fn(k, x, m) for x in range(256)})
+    b = SolveProblemBuilder()
+    b.add_var(0, 8, False, 0, 255)
+    b.add_constraint(b.expr_binary(BIN_NEQ, b.expr_var(0), _c(b, 0, 8)))
+    e = b.expr_binary(code, _c(b, k, w), b.expr_var(0))
+    b.add_soft_constraint(b.expr_binary(BIN_EQ, e, _c(b, never, w)), 1)
+    b.add_soft_constraint(b.expr_binary(BIN_EQ, e, _c(b, want, w)), 2)
+    got = {v[0] for v in _run(b, [(8, False)], 6)}
+    assert got <= good
 
 
 def test_soft_follows_state():

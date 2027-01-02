@@ -9,6 +9,14 @@
 
 #include "dvs_sat.h"
 #include "dvs_sat_backend.h"
+#include "dvs_thread.h"
+
+/* What a solve charges (dvs_work_charge), a unit being about 19 ns: for each
+ * clause, which was encoded and loaded; for each poll of CaDiCaL's terminate
+ * hook; and one unit for this many of kissat's ticks. */
+#define CHARGE_CLAUSE    3u
+#define CHARGE_POLL      60u
+#define TICKS_PER_CHARGE 2u
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -396,7 +404,12 @@ int dvs_sat_solve(dvs_sat_t *s) {
         }
     }
 
+    const uint64_t w0 = dvs_sat_work(s);
     int rc = s->vt->solve(s->impl, s->assume_buf, s->assume_n);
+    const uint64_t w = dvs_sat_work(s) - w0;
+    dvs_work_charge(s->num_clauses * CHARGE_CLAUSE
+                    + (dvs_sat_backend(s) == DVS_SAT_BACKEND_KISSAT ? w / TICKS_PER_CHARGE
+                                                                    : w * CHARGE_POLL));
     s->assume_n = 0; /* user + selector assumptions consumed by this solve */
     return rc;
 }

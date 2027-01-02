@@ -645,8 +645,8 @@ DVS_API int dvs_handle_engine(const dvs_handle_t *h);
 enum {
     DVS_RANDOMIZE_OK    = 0,   /* RAND and RANDC values were written      */
     DVS_RANDOMIZE_UNSAT = 1,   /* no solution with these STATE values     */
-    DVS_RANDOMIZE_ERROR = -1,  /* unsupported ref or modes, a compile
-                                * error, or the search gave up           */
+    DVS_RANDOMIZE_ERROR = -1,  /* unsupported ref or modes, or a compile
+                                * error                                  */
     DVS_RANDOMIZE_TOO_LARGE = -2, /* arrays too large: a random size over
                                    * 65535 (dvs_randomize_sizes), or, to
                                    * solve together, over 65536 elements
@@ -661,10 +661,13 @@ enum {
                                    * a null handle, and no guard of STATE
                                    * values rules the read out
                                    * (dvs_randomize_parts)              */
-    DVS_RANDOMIZE_ORDER_CYCLE = -4 /* the solve-before edges
+    DVS_RANDOMIZE_ORDER_CYCLE = -4, /* the solve-before edges
                                    * (dvs_builder_add_before) order the
                                    * variables of this call's sizes in a
                                    * cycle                               */
+    DVS_RANDOMIZE_GAVE_UP = -5    /* the search ran out of its budget: no
+                                   * solution found, none shown not to
+                                   * exist                              */
 };
 
 /**
@@ -750,6 +753,88 @@ DVS_API int dvs_randomize_sizes(dvs_handle_t *h, const dvs_ref_t *refs, uint32_t
 DVS_API int dvs_randomize_arrays(dvs_handle_t *h, const dvs_ref_t *refs,
                                  const dvs_array_ref_t *arrays, const uint32_t *modes,
                                  uint64_t seed);
+
+/* ------------------------------------------------------------------ */
+/* Explaining a failed call: an unsat core                             */
+/* ------------------------------------------------------------------ */
+
+/** dv_solve.h has dvs_handle_n_constraints(), dvs_explain_unsat(),
+ *  dvs_explain_unsat_parts(), dvs_explain_range() and DVS_RANDOMIZE_GAVE_UP. */
+#define DVS_HAS_EXPLAIN 1
+
+/** The number of the caller's constraints: those added with
+ *  dvs_builder_add_constraint(), numbered 1, 2, ... in add order, across the
+ *  top level and every foreach. 0 for an image built before constraints were
+ *  numbered. */
+DVS_API uint32_t dvs_handle_n_constraints(const dvs_handle_t *h);
+
+/** dvs_explain_unsat() results. */
+enum {
+    DVS_EXPLAIN_MINIMAL   = 0,  /* each conflict in `ids` cannot hold, and
+                                 * without any one of its constraints the
+                                 * rest of it can; without all of them the
+                                 * call solves                              */
+    DVS_EXPLAIN_PARTIAL   = 1,  /* each conflict in `ids` cannot hold, but
+                                 * may not be minimal, or there may be more:
+                                 * the budget ran out, or a probe gave up   */
+    DVS_EXPLAIN_NOT_UNSAT = 2,  /* the call is not unsatisfiable: it solves,
+                                 * or the search gives up                   */
+    DVS_EXPLAIN_ERROR     = -1  /* bad arguments, or a part with slots
+                                 * (dvs_explain_unsat_parts)              */
+};
+
+/**
+ * Explain a call that returned DVS_RANDOMIZE_UNSAT: find the conflicts, sets
+ * of the caller's constraints that cannot all hold with these STATE values,
+ * by solving the problem again without each constraint in turn. Once one is
+ * found, its constraints are set aside and the next is looked for among the
+ * rest, while those still cannot all hold: the conflicts share no
+ * constraint, and each must be resolved for the call to solve. Pass what the
+ * failed call was given: `sizes` for dvs_randomize_sizes(), `arrays` for
+ * dvs_randomize_arrays(), neither for dvs_randomize(). Nothing is written
+ * through `refs`, `sizes` or `arrays`, and the handle is not changed.
+ *
+ * Soft constraints, distributions, all-differents and solve order are never
+ * in a conflict. No conflict with DVS_EXPLAIN_MINIMAL means those, or the
+ * STATE values alone, cannot hold. An image built before constraints were
+ * numbered has none to remove: its calls are DVS_EXPLAIN_NOT_UNSAT unless
+ * that holds.
+ *
+ * @param budget_ms  stop removing constraints after about this long; 0: no
+ *                   limit. Counted in work, not read off a clock, so the same
+ *                   call always gives the same answer.
+ * @param ids        2 * dvs_handle_n_constraints(h) entries (NULL if none):
+ *                   receives the ids of each conflict, ascending, with a 0
+ *                   between two conflicts.
+ * @param n_ids      receives how many entries.
+ * @return  a DVS_EXPLAIN_* value.
+ */
+DVS_API int dvs_explain_unsat(dvs_handle_t *h, const dvs_ref_t *refs, const uint32_t *sizes,
+                              const dvs_array_ref_t *arrays, uint64_t seed,
+                              uint32_t budget_ms, uint32_t *ids, uint32_t *n_ids);
+
+/**
+ * Of a call dvs_explain_unsat() explains, given the same arguments: the
+ * least and greatest values of RAND variable `var` with which the
+ * constraints `ids` names (n_ids of them) can all hold, the caller's other
+ * constraints left out. For a conflict less one of its constraints, this is
+ * what the rest of it needs of a variable that one reads. Found by halving,
+ * with `var` bounded in each solve. If the budget runs out, or a solve gives
+ * up, the range is wider than that, but takes in every value that holds.
+ * Nothing of the caller's is written.
+ *
+ * @param budget_ms  stop halving after about this long, counted in work; 0: no
+ *                   limit.
+ * @param lo, hi     receive the range on DVS_RANDOMIZE_OK.
+ * @return  DVS_RANDOMIZE_OK; DVS_RANDOMIZE_UNSAT if the constraints cannot
+ *          all hold; DVS_RANDOMIZE_ERROR for bad arguments, an id out of
+ *          range, or a `var` that is not a RAND variable of up to 64 bits
+ *          (63 unsigned); else what the first solve returned.
+ */
+DVS_API int dvs_explain_range(dvs_handle_t *h, const dvs_ref_t *refs, const uint32_t *sizes,
+                              const dvs_array_ref_t *arrays, uint64_t seed, uint32_t budget_ms,
+                              const uint32_t *ids, uint32_t n_ids, uint32_t var, int64_t *lo,
+                              int64_t *hi);
 
 /* ------------------------------------------------------------------ */
 /* Randomizing several objects together (IEEE 1800-2023 18.5.8)       */
@@ -843,6 +928,33 @@ DVS_API int dvs_randomize_parts(dvs_part_t *root, uint64_t seed);
  * here: it has no constraint on a size.
  */
 DVS_API int dvs_randomize_parts_sizes(dvs_part_t *root, uint64_t seed);
+
+/** A constraint of a part: its object, and its id there
+ *  (dvs_handle_n_constraints). */
+typedef struct {
+    const dvs_part_t *part;
+    uint32_t          id;
+} dvs_part_id_t;
+
+/**
+ * Explain a dvs_randomize_parts() call (`sizes` 0), or a
+ * dvs_randomize_parts_sizes() call (`sizes` 1), that returned
+ * DVS_RANDOMIZE_UNSAT, as dvs_explain_unsat() explains a call of one object:
+ * the conflicts among the constraints of the objects solved together, each
+ * constraint as its part and its id there, with {NULL, 0} between two
+ * conflicts. Pass what the failed call was given; nothing is written
+ * through it.
+ *
+ * @param cap    entries of `ids`: at least twice the constraints of every
+ *               part reached; fewer is DVS_EXPLAIN_ERROR.
+ * @param n_ids  receives how many were stored: in each conflict, by part in
+ *               the order the objects are reached, and by id within a part.
+ * @return  a DVS_EXPLAIN_* value; DVS_EXPLAIN_NOT_UNSAT also when the call
+ *          fails with DVS_RANDOMIZE_NULL.
+ */
+DVS_API int dvs_explain_unsat_parts(dvs_part_t *root, int sizes, uint64_t seed,
+                                    uint32_t budget_ms, dvs_part_id_t *ids, uint32_t cap,
+                                    uint32_t *n_ids);
 
 /**
  * How this copy of the library was built, as one line of key=value pairs:
