@@ -6,7 +6,7 @@ had no such form, nor had a value of several bits used as a condition: a soft
 one was left out. Each is tied to g here, some variables are pinned, and the
 verdict and the model are compared with Python's own evaluation. Below: wrong
 answers the same comparison found, and SV operators over 64 bits that are
-narrowed onto CDCL (dvs_narrow.c). docs/solver_bug_backlog.md B141-B144.
+narrowed onto CDCL (dvs_narrow.c). docs/solver_bug_backlog.md B146-B149.
 """
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import random
 import pytest
 
 from dv_solve.builder import SolveProblemBuilder
-from dv_solve.ctx import CompileUnsatError, SolveCtx
+from dv_solve.ctx import CompileUnsatError, SOLVE_OK, SOLVE_UNSAT, SolveCtx
 from dv_solve.handle import RANDOMIZE_OK, RANDOMIZE_UNSAT, SolveHandle
 from dv_solve.problem import (BIN_ADD, BIN_BAND, BIN_BXOR, BIN_DIV, BIN_EQ, BIN_GT, BIN_GTE,
                               BIN_LT, BIN_LTE, BIN_MOD, BIN_MUL, BIN_NEQ, BIN_OR, BIN_RSHIFT,
@@ -176,7 +176,7 @@ def test_soft_form_holds_and_yields(kind):
 
 @pytest.mark.parametrize("cond", [-8, -1, 0, 1, 2, 7])
 def test_ite_condition_is_nonzero(cond):
-    """`x == (c ? 5 : 9)` took a negative c as false (B141)."""
+    """`x == (c ? 5 : 9)` took a negative c as false (B146)."""
     b = SolveProblemBuilder()
     _add(b, 0, 8)
     _add(b, 1, 4, True)
@@ -189,7 +189,7 @@ def test_ite_condition_is_nonzero(cond):
 
 
 def test_sum_of_unsigned_64():
-    """`100 == u64 + u8` was unsat: 100 - 255 read as a huge lower bound (B142)."""
+    """`100 == u64 + u8` was unsat: 100 - 255 read as a huge lower bound (B147)."""
     for total in (0, 100, (1 << 63) + 5, _M64):
         b = SolveProblemBuilder()
         for i, w in enumerate((64, 64, 8)):
@@ -202,8 +202,54 @@ def test_sum_of_unsigned_64():
             assert _pat(ctx.get_value(1), 64) + ctx.get_value(2) == total
 
 
+@pytest.mark.parametrize("engine", ["auto", "cdcl"])
+@pytest.mark.parametrize("fix,ok", [
+    ({2: 5}, True), ({0: 1 << 63, 1: 5}, True), ({2: _M64}, True),
+    ({0: 1 << 63, 1: 1 << 63}, False), ({0: _M64, 1: 7}, False)])
+def test_sum_with_a_full_range_64_bit_result(engine, fix, ok):
+    """`r == a + b` over full-range u64: r == 5 was unsat, and 2^63 + 2^63 gave
+    0 (B145). expr_sum is exact, so a total over 64 bits has no solution."""
+    b = SolveProblemBuilder()
+    for i in range(3):
+        b.add_var(i, 64, False, 0, -1)
+    b.add_constraint(b.expr_sum(b.expr_var(2), [b.expr_var(0), b.expr_var(1)]))
+    for i, v in fix.items():
+        b.add_constraint(b.expr_binary(BIN_EQ, b.expr_var(i), b.expr_const_wide(v, 64)))
+    try:
+        ctx = SolveCtx(b.finalize()[0], engine=engine)
+    except CompileUnsatError:
+        assert not ok
+        return
+    with ctx:
+        for s in range(5):
+            ctx.reset()
+            assert ctx.solve(seed=s + 1, fair_pick=True) == (SOLVE_OK if ok else SOLVE_UNSAT)
+            if ok:
+                v = [ctx.get_value(i) & _M64 for i in range(3)]
+                assert v[0] + v[1] == v[2]
+                assert all(v[i] == x for i, x in fix.items())
+
+
+@pytest.mark.parametrize("engine", ["auto", "cdcl"])
+def test_soft_sum_and_countones_alone(engine):
+    """A soft sum or $countones was dropped without a word (B144)."""
+    for kind in ("sum", "ones"):
+        b = SolveProblemBuilder()
+        for i in range(2):
+            b.add_var(i, 8, False, 0, 255)
+        b.add_soft_constraint(
+            b.expr_sum(b.expr_const(300), [b.expr_var(0), b.expr_var(1)]) if kind == "sum"
+            else b.expr_countones(b.expr_const(8), b.expr_var(0)), 1)
+        with SolveCtx(b.finalize()[0], engine=engine) as ctx:
+            for s in range(5):
+                ctx.reset()
+                assert ctx.solve(seed=s + 1, fair_pick=True) == SOLVE_OK
+                x, y = ctx.get_value(0), ctx.get_value(1)
+                assert x + y == 300 if kind == "sum" else x == 255
+
+
 def test_unsigned_64_as_condition():
-    """A full-range u64 (upper bound stored as -1) passed for a 0/1 guard (B143)."""
+    """A full-range u64 (upper bound stored as -1) passed for a 0/1 guard (B148)."""
     b = SolveProblemBuilder()
     _add(b, 0, 64)
     _add(b, 1, 8)
@@ -222,7 +268,7 @@ _CMP = {BIN_EQ: lambda a, c: a == c, BIN_NEQ: lambda a, c: a != c, BIN_LT: lambd
 
 @pytest.mark.parametrize("op", sorted(_CMP))
 def test_unsigned_64_against_constants(op):
-    """`x != K` was not enforced for K >= 2^63: K was held as negative (B144)."""
+    """`x != K` was not enforced for K >= 2^63: K was held as negative (B149)."""
     ks = [0, 1, (1 << 63) - 1, 1 << 63, (1 << 63) + 1, _M64 - 1, _M64]
     for k in ks:
         for swap in (False, True):
