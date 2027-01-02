@@ -50,6 +50,27 @@ A 2026-07-10 generative fuzz sweep (`tests/formal/test_fuzz_cross_check.py`,
 
 ## 🟥 OPEN
 
+- **B145: `expr_sum` with a variable result is wrong when 64-bit bounds overflow int64 — OPEN 2026-12-25 (WRONG ANSWER).**
+  `r == a + b` over full-range 64-bit variables with `r == 5` is `unsat`, on
+  AUTO and CDCL (signed variables too); with `a == b == 2^63` it gives `r == 0`.
+  The sum propagator adds bounds in int64. A constant result has a size guard
+  (B143), a variable result has none. Fix direction: the same guard
+  (`_sum_const_var` in `src/c/dvs_compile.c`), so that AUTO bit-blasts.
+- **B144: a soft `expr_sum` or `$countones` is silently ignored — OPEN 2026-12-25 (WRONG ANSWER for softs).**
+  Soft `a + b == 300` on two bytes and soft `$countones(a) == 8` give models
+  that break them, with nothing else in the problem. The gated compile of a
+  soft has no form for either; only an add to a live context reports it.
+- **B143: `expr_sum` with a constant result did not compile on CDCL — FIXED 2026-12-25 (cd3a8a7, GitHub #5).**
+  The constant becomes a one-value variable. Summands whose magnitudes add up
+  to 2^62 or more are still refused on CDCL; AUTO bit-blasts them.
+  Regression: `tests/unit/test_github_issues.py` (`test_5_*`).
+- **B142: an operator lost its own width under a cast and in a shift amount — FIXED 2026-12-25 (094c499, GitHub #4; WRONG ANSWER).**
+  `_conv` in `src/c/dvs_sv.c` let a node that can wrap move to a wider context
+  unwrapped. Regression: `test_4_*` there and
+  `tests/unit/test_sv_width_semantics.py`.
+- **B141: a false constant constraint was `sat` when no variable was declared — FIXED 2026-12-25 (1a6e234, GitHub #3; WRONG ANSWER).**
+  `_solver_compile_body` returned early at `n_vars == 0`. Regression:
+  `test_3_*` there.
 - **B136: fair_pick draws on sums under an equality are mildly skewed — OPEN 2026-11-18 (ACCURACY).**
   `tests/unit/test_count_weighted.py::test_equality_sums` gates on one fixed
   seed base, which hid it. Over 20 seed bases (8 sessions x 500 draws each)
@@ -368,12 +389,32 @@ A 2026-07-10 generative fuzz sweep (`tests/formal/test_fuzz_cross_check.py`,
   after a model, model readable); shrunk regressions r_b76c5db806,
   r_516ecf415a, r_824d60b21b, r_09d67b5328, r_7d680ff935. Mutants (no discard
   in solve; in pin) both caught.
-- **B110: with clause learning, `(y & x) == 31` (16 bits) runs to the deadline (perf). OPEN.**
+- **B110: with clause learning, `(y & x) == 31` (16 bits) runs to the deadline (perf). OPEN on the CDCL engine only (rechecked 2026-12-25).**
+  Recheck: AUTO solves it at once (200 seeds, 10 ms at most). With
+  `engine="cdcl"` and learning, 8 and 16 bits still take about 0.1 s in the
+  median and up to 2.5 s, against 2 ms without learning, and 5 restarts end in
+  a timeout for about 85% of the seeds. 32 and 64 bits are fast. AUTO is
+  pinned by `test_b110_*` in `tests/unit/test_backlog_recheck.py`. Original report:
   `solve(seed, use_lcg=True)` times out at the default 10 s (and in 5
   restarts), where the plain search solves it at once. Found with B109.
   Learning on a bitwise-and result seems to steer the search away from
   solutions; not investigated.
-- **B107: `inside` with any non-literal element is CompileIncomplete (coverage gap, sound). OPEN — the most common of the svcorpus gaps.**
+- **B107: `inside` with any non-literal element is CompileIncomplete. It compiles now, but a computed element WIDER than the value is wrong. OPEN (WRONG ANSWER, both engines; rechecked 2026-12-25).**
+  Still wrong: with bytes x and y and `int` constants,
+  `x inside {[y : y+8-1]}` at y = 250, x = 252 is `unsat`. The bound is
+  evaluated at x's 8 bits and wraps to 1; SystemVerilog compares at 32 bits.
+  Also `x inside {y+3}` (true for a wrapped sum) and unions of ranges. The
+  comparisons written out (`y <= x && x <= y+8-1`) are right. 0.10.0 does the
+  same. Cause: the membership arm of the reifying lowering in
+  `src/c/dvs_compile.c` materialises every element at the width of the value
+  (`_expr_width(val_ref)`), although `_in` in `src/c/dvs_sv.c` has sized each
+  element at the wider of the two. Fix direction: use the comparisons when an
+  element is wider and not a constant or plain variable (as `_in` does when
+  `_in_keepable` says no). Pinned as strict xfail:
+  `test_b107_wider_computed_element` in `tests/unit/test_backlog_recheck.py`.
+  Fixed: variables, constant expressions, and computed elements no wider than
+  the value; 2800 random memberships agree with enumeration (`test_b107_*`).
+  Original report:
   `expr_in_range` / `expr_in_ranges` / `expr_in_set` compile only when every
   bound and member is a constant leaf: `x inside {[1:y]}`, `[1 : 512-y]`, even
   `[1 : 4-1]`, and `x inside {y, 3}` raise CompileIncompleteError, while the
@@ -383,7 +424,13 @@ A 2026-07-10 generative fuzz sweep (`tests/formal/test_fuzz_cross_check.py`,
   and flash_ctrl_otf_base (`num_pages`, `ctrl_info_num`, `addr`). Fix idea: in
   the common rewrite pass (dvs_sv_rewrite_masks), lower a membership with a
   non-constant element to its comparisons, in SV sizing.
-- **B108: `$countones` compiles only as `var == countones(var)` (coverage gap, sound). OPEN.**
+- **B108: `$countones` compiles only as `var == countones(var)` (coverage gap, sound). OPEN on the CDCL engine only (rechecked 2026-12-25).**
+  Recheck: AUTO solves every form: 6000 random problems (constant, variable or
+  computed result, expression operand, under `||` or `!`) agree with
+  enumeration. `engine="cdcl"` also takes a constant result now, but still
+  raises CompileIncompleteError for an expression as result or operand, and
+  under `||` or `!`. Pinned by `test_b108_*` in `tests/unit/test_backlog_recheck.py`. Original
+  report:
   `expr_countones` needs a plain variable for both result and operand: a
   constant result (`$countones(x) == 2`), a use under `||`, or an expression
   operand raise CompileIncompleteError. svcorpus (tl_seq_item's a_mask,
@@ -396,7 +443,13 @@ A 2026-07-10 generative fuzz sweep (`tests/formal/test_fuzz_cross_check.py`,
   the builder has none. A front end could split a packed struct into its
   members (they are what the constraints read), which the field split does
   for words <= 64 bits.
-- **B105: 64-bit unsigned division of a widened 32-bit variable is CompileIncomplete on the builder path (coverage gap, sound). OPEN.**
+- **B105: 64-bit unsigned division of a widened 32-bit variable is CompileIncomplete on the builder path (coverage gap, sound). ✅ FIXED (rechecked 2026-12-25).**
+  Recheck: division by constants from 3 to 2^64-1, signed and unsigned, with
+  and without the 2^20 factor, gives the expected answer on AUTO and CDCL, and
+  the uart_base case of the svcorpus passes. Regression: `test_b105_*` in
+  `tests/unit/test_backlog_recheck.py`. Not covered by this entry: a 64-bit *modulo* with
+  a small remainder can time out on the CDCL engine; AUTO solves it.
+  Original report:
   Found by the svcorpus (tests/perf/svcorpus), OpenTitan uart_base_vseq's
   NCO check: `(longint'(baud) * 2**20) / clk_hz < 65536`. Through the builder,
   `cast64(x) / u64(K)` and `(cast64(x) * u64(2^20)) / u64(K)` raise
@@ -449,7 +502,11 @@ A 2026-07-10 generative fuzz sweep (`tests/formal/test_fuzz_cross_check.py`,
   tests/formal/test_ite_self.py, 8 of 8 mutants caught). A climb through a
   second variable (`ite(c, x, y) < v <= y`) still reaches the cap and times
   out (B30 family); test_propagation_guard.py now uses that shape.
-- **B102: 64-bit variable with low bits forced to zero is drawn with a step at 2^63 (distribution, models valid). OPEN.**
+- **B102: 64-bit variable with low bits forced to zero is drawn with a step at 2^63 (distribution, models valid). ✅ FIXED (rechecked 2026-12-25).**
+  Recheck: no step at 0.10.0; which change fixed it was not traced. 8000 draws
+  each for k = 1, 4 and 8 over 10 seed bases: chi-square p of the top nibble
+  0.04 to 0.97; the slice, mask and modulo forms alike, on AUTO and CDCL.
+  Regression: `tests/unit/test_backlog_recheck.py` (`test_b102_*`). Original report:
   `x[k-1:0] == 0` (also `(x & (2^k-1)) == 0`, which the mask rewrite turns
   into it) on an unsigned 64-bit x: values with bit 63 set come up ~20% less
   often. 8000 seeded `fair_pick` draws, top nibble of x: k=4 `[605, 556, 598,
@@ -920,7 +977,14 @@ A 2026-07-10 generative fuzz sweep (`tests/formal/test_fuzz_cross_check.py`,
   `literal_is_true`/`literal_is_false`. The empty explanation is real but
   benign here — that conflict never reaches the explain path.
 
-- **B30: a cyclic strict inequality between two vars never terminates.**
+- **B30: a cyclic strict inequality between two vars never terminates. ✅ FIXED (B61's bail; rechecked 2026-12-25).**
+  Recheck: cycles of 2 to 4 variables, signed and unsigned, 8 to 128 bits,
+  joined by `and`, guarded by `or` or split over two checks: all `unsat` at
+  once. Regression: `tests/unit/test_backlog_recheck.py` (`test_b30_*`).
+  What is left is speed: a cycle through an operator (`a < b`, `b < (a | a)`)
+  still climbs until the cap of B61, so `--engine=cdcl` takes about 2 s before
+  it escalates, and the builder's CDCL engine gives a timeout in 0.2 s; AUTO
+  answers at once. Original report:
   `(assert (bvult a b)) (assert (bvult b a))` — trivially `unsat` — runs
   forever at width >= 32 in the **default** engine (width 8 is fine). Found
   2026-08-18 while building the B29 mirror test; **verified pre-existing**
@@ -948,7 +1012,11 @@ A 2026-07-10 generative fuzz sweep (`tests/formal/test_fuzz_cross_check.py`,
   Widths 1..63 were the *production-reachable* half of this bug and are fixed;
   see B27 below.
 
-- **B23: tier-2 (>64-bit) comparisons are wrong `unsat` under forced pure CDCL.**
+- **B23: tier-2 (>64-bit) comparisons are wrong `unsat` under forced pure CDCL. ✅ FIXED (26e951e; rechecked 2026-12-25).**
+  Recheck: every comparison against seven edge constants at 65 to 200 bits. No
+  wrong answer; forced pure CDCL still says `unknown` to some, which is sound,
+  and the other engines answer all of them. Original report (the pinned test is
+  now the positive `test_b23_tier2_comparison_not_wrong_unsat`):
   A lone `(assert (bvult (_ bv5 65) v))` on a 65-bit `v` answers `unsat`; so do
   `(= v (_ bv5 65))`, and the same at widths 96 and 128. The CDCL engine reasons
   through `var_lo64`/`var_hi64`, which cannot represent a tier-2 domain (they
@@ -1034,7 +1102,11 @@ only — `--mode=verilator` does not affect it.
   {cdcl, bitblast, auto}) and
   `test_b14_blocking_clause_enumeration_yields_distinct_models`.
 
-### B15. CDCL: `(not (and ...))` asserted after a `(check-sat)` → `unknown` — 🟥 OPEN
+### B15. CDCL: `(not (and ...))` asserted after a `(check-sat)` → `unknown` — ✅ FIXED (rechecked 2026-12-25)
+- **Recheck:** no longer reproduces at 0.10.0; which change fixed it was not
+  traced. 120 scripts (4 to 64 bits, QF_BV and QF_ABV, with push/pop) agree with
+  z3 in the default engine, `--engine=cdcl` and `--mode=verilator`. Regression:
+  `tests/unit/test_backlog_recheck.py` (`test_b15_*`). Original report:
 - `QF_BV` + `--engine=cdcl` only (so **not** on the Verilator path). The
   logically-equivalent De Morgan form `(or (not …) (not …))` works, and the same
   `(not (and …))` asserted *before* the first `check-sat` works.
@@ -1069,7 +1141,10 @@ only — `--mode=verilator` does not affect it.
 - Regression guard: `tests/formal/test_boolean_arity.py` (24 cases, differential
   vs z3).
 
-### B17. n-ary `concat` with arity ≥ 3 → `unknown` — 🟥 OPEN
+### B17. n-ary `concat` with arity ≥ 3 → `unknown` — ✅ FIXED (rechecked 2026-12-25)
+- **Recheck:** `_tr_concat` left-folds the operands. 3 to 10 operands, also of
+  xor chains, give the expected answers in every engine and both logics.
+  Regression: `tests/unit/test_backlog_recheck.py` (`test_b17_*`). Original report:
 - `(concat x y)` works; `(concat x y z)` and wider return `unknown`. Both logics.
 - SMT-LIB's `concat` is formally binary but n-ary is widely accepted and widely
   emitted. UniGen2's hash constraint is a `concat` of up to 10 `bvxor` chains, so

@@ -453,11 +453,52 @@ static dvs_expr_t _nonzero(SvE *E, dvs_expr_t ref) {
 static dvs_expr_t _val(SvE *E, dvs_expr_t ref, uint32_t W, uint8_t S);
 static dvs_expr_t _bool(SvE *E, dvs_expr_t ref);
 
+/* Can this elaborated node's value wrap at its own width? The engines give
+ * an operator the width of the context it sits in, so such a node keeps its
+ * value in a wider one only under a cast. Leaves, selects, casts and Boolean
+ * nodes carry their width themselves. `fuel` bounds the walk of a shared
+ * DAG; out of it, the answer is yes, which costs a node and is never wrong. */
+static int _may_wrap(SvE *E, dvs_expr_t x, int fuel) {
+    switch (_kind(E, x)) {
+    case EXPR_UNARY: {
+        ExprUnary u = *(ExprUnary *)_P(E, x);
+        return u.op != DVS_UN_NOT;
+    }
+    case EXPR_ITE: {
+        ExprITE i = *(ExprITE *)_P(E, x);
+        return fuel == 0 || _may_wrap(E, i.then_e, fuel - 1)
+                         || _may_wrap(E, i.else_e, fuel - 1);
+    }
+    case EXPR_BINARY: {
+        ExprBinary b = *(ExprBinary *)_P(E, x);
+        switch (b.op) {
+        case DVS_BIN_ADD: case DVS_BIN_SUB: case DVS_BIN_MUL:
+        case DVS_BIN_LSHIFT:
+            return 1;
+        case DVS_BIN_DIV:
+            if (_type(E, x).s) return 1;      /* the least value / -1 */
+            break;
+        case DVS_BIN_MOD:
+        case DVS_BIN_BAND: case DVS_BIN_BOR: case DVS_BIN_BXOR:
+            break;
+        case DVS_BIN_RSHIFT: case DVS_BIN_ASHR:
+            return fuel == 0 || _may_wrap(E, b.lhs, fuel - 1);
+        default:
+            return 0;                         /* a comparison, && or || */
+        }
+        return fuel == 0 || _may_wrap(E, b.lhs, fuel - 1)
+                         || _may_wrap(E, b.rhs, fuel - 1);
+    }
+    default:
+        return 0;
+    }
+}
+
 /* Convert an already-elaborated node to the context (W, S). */
 static dvs_expr_t _conv(SvE *E, dvs_expr_t x, uint32_t W, uint8_t S) {
     if (x == EXPR_NULL || E->err) return EXPR_NULL;
     SvTy t = _type(E, x);
-    if (t.s == S && t.w <= W) return x;
+    if (t.s == S && (t.w == W || (t.w < W && !_may_wrap(E, x, 4)))) return x;
     return _mk_cast(E, x, t.w, W, t.s, S);
 }
 
@@ -581,9 +622,13 @@ static dvs_expr_t _val(SvE *E, dvs_expr_t ref, uint32_t W, uint8_t S) {
             out = (l == b.lhs && r == b.rhs) ? ref : _mk_bin(E, b.op, l, r);
         } else if (b.op == DVS_BIN_LSHIFT || b.op == DVS_BIN_RSHIFT ||
                    b.op == DVS_BIN_ASHR) {
-            /* The amount is self-determined and always read unsigned. */
+            /* The amount is self-determined: evaluated at its own type (a
+             * signed `/` stays signed), then read unsigned. The bit-blaster
+             * reads it at the value's width, so it is converted to that. */
             SvTy rt = _type(E, b.rhs);
-            dvs_expr_t r = _val(E, b.rhs, rt.w, 0);
+            int leaf = _kind(E, b.rhs) == EXPR_CONST;
+            dvs_expr_t r = _val(E, b.rhs, rt.w, leaf ? 0 : rt.s);
+            r = _conv(E, _conv(E, r, rt.w, 0), rt.w > W ? rt.w : W, 0);
             if (b.op == DVS_BIN_ASHR) {
                 /* SV `>>>`: in a signed context an ARITHMETIC shift of the
                  * W-bit pattern (= floor(v / 2^k) of the signed value, which

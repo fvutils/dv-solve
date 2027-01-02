@@ -15,12 +15,11 @@ with the IR's own evaluator.
 """
 from __future__ import annotations
 
-import time
-
 import pytest
 
 from tests.formal.soundness.doors import _lower
 from tests.formal.soundness.ir import ev
+from tests.unit.solver_work import work
 
 dv = pytest.importorskip("dv_solve")
 from dv_solve.builder import SolveProblemBuilder            # noqa: E402
@@ -108,9 +107,9 @@ def test_under_boolean_structure():
         _check([("=", "bool", a, ("const", 0b0100, 4)), ("bvuge", "bool", X, k)], ["x"])
 
 
-def test_wide_alignment_is_fast():
+def test_wide_alignment_is_cheap():
     """32-bit `(a & (2^k - 1)) == 0`: about 7 ms a solve at k = 16 and the time
-    limit at k = 20 before the rewrite; now microseconds, at any k."""
+    limit at k = 20 before the rewrite; now 6 work units, at any k."""
     for k in (12, 20, 28):
         b = SolveProblemBuilder()
         b.add_var(0, width=32, is_signed=False, lo=0, hi=(1 << 32) - 1)
@@ -120,12 +119,12 @@ def test_wide_alignment_is_fast():
             b.expr_const(0, width=32)))
         prob, _ = b.finalize()
         with SolveCtx(prob) as ctx:
-            t0 = time.perf_counter()
             for seed in range(1, 101):
                 ctx.reset()
+                w0 = work(ctx)
                 assert ctx.solve(seed=seed, fair_pick=True) == SOLVE_OK
+                assert work(ctx) - w0 < 1000, (k, seed)
                 assert ctx.get_value(0) & ((1 << k) - 1) == 0
-            assert time.perf_counter() - t0 < 1.0, k
 
 
 Z = ("var", "z", 6)

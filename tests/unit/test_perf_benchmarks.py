@@ -8,6 +8,9 @@ T2/T3 (Exhaustive Power State / Thermal):
   - State graph construction (~300 states for clock domain)
   - BFS path query time
   - Per-step action solve time
+
+The times are printed, never asserted: they depend on the machine. What is
+asserted is the work, counted (solver_work.py, and calls into the model).
 """
 from __future__ import annotations
 
@@ -28,6 +31,8 @@ from dv_solve.structural_solver import (
     solve_state_chain_graph_guided,
 )
 
+
+from .solver_work import raw_work
 
 EXPR_NULL     = 0xFFFF_FFFF
 SOLVE_OK      = 0
@@ -81,7 +86,7 @@ class TestT1PadConfig:
     """
 
     def _build_and_solve(self, lib, seed):
-        """Build, compile, solve. Returns (elab_us, solve_us, values, result)."""
+        """Build, compile, solve. Returns (elab_us, solve_us, solve_work, values, result)."""
         t0 = time.perf_counter()
 
         buf = (ctypes.c_uint8 * 65536)()
@@ -132,13 +137,15 @@ class TestT1PadConfig:
 
         if rc < 0:
             lib.dvs_block_alloc_destroy(ba)
-            return elab_us, 0, None, rc
+            return elab_us, 0, 0, None, rc
 
         # Solve
+        w0 = raw_work(lib, ctx)
         t2 = time.perf_counter()
         opts = _SolveOpts(seed=seed)
         result = lib.dvs_solver_solve(ctx, ctypes.byref(opts))
         t3 = time.perf_counter()
+        solve_work = raw_work(lib, ctx) - w0
         solve_us = (t3 - t2) * 1e6
 
         values = None
@@ -146,12 +153,12 @@ class TestT1PadConfig:
             values = [lib.dvs_solver_get_value(ctx, i) for i in range(6)]
 
         lib.dvs_block_alloc_destroy(ba)
-        return elab_us, solve_us, values, result
+        return elab_us, solve_us, solve_work, values, result
 
     def test_t1_correctness(self, libdvs):
         """Verify: two disjoint consecutive triples from [0..7]."""
         _setup_lib(libdvs)
-        elab_us, solve_us, vals, result = self._build_and_solve(libdvs, seed=42)
+        _, _, _, vals, result = self._build_and_solve(libdvs, seed=42)
         assert result == SOLVE_OK, f"T1 should be SAT (rc={result})"
         assert len(set(vals)) == 6, f"Not all distinct: {vals}"
         assert vals[1] == vals[0] + 1 and vals[2] == vals[1] + 1, \
@@ -160,16 +167,18 @@ class TestT1PadConfig:
             f"Triple 2 not consecutive: {vals[3:6]}"
 
     def test_t1_performance(self, libdvs):
-        """Measure elab and per-solve times over 50 seeds."""
+        """Report elab and per-solve times over 50 seeds; bound the work."""
         _setup_lib(libdvs)
         elab_times = []
         solve_times = []
+        works = []
 
         for seed in range(1, 51):
-            e, s, vals, result = self._build_and_solve(libdvs, seed)
+            e, s, w, vals, result = self._build_and_solve(libdvs, seed)
             assert result == SOLVE_OK, f"seed {seed} failed"
             elab_times.append(e)
             solve_times.append(s)
+            works.append(w)
 
         avg_elab = sum(elab_times) / len(elab_times)
         avg_solve = sum(solve_times) / len(solve_times)
@@ -186,7 +195,7 @@ class TestT1PadConfig:
         print(f"  Target: < 100 us per solve")
         print(f"{'='*60}")
 
-        assert avg_solve < 1000, f"T1 avg solve {avg_solve:.0f} us exceeds 10x target"
+        assert 0 < max(works) < 1000, works    # at most 20
 
 
 # ================================================================== #
@@ -197,7 +206,8 @@ class TestT2ClockDomainGraph:
     """T2: Clock domain FSM -- enumerate valid states, build graph, BFS."""
 
     def test_t2_graph_construction_and_query(self):
-        """Build clock domain graph; report construction + query timing."""
+        """Build clock domain graph; report construction + query timing.
+        Construction asks each transition for each valid state once."""
         fields = [
             FieldDescriptor("pll_en", 0, 1),
             FieldDescriptor("rosc_en", 0, 1),
@@ -230,12 +240,17 @@ class TestT2ClockDomainGraph:
         def change_rosc_div(v):
             return [tuple(v[:4] + (d,) + v[5:]) for d in range(4) if d != v[4]]
 
+        calls = []
+
+        def counted(i, fn):
+            def call(v):
+                calls.append((i, tuple(v)))
+                return fn(v)
+            return call
+
         transitions = [
-            TransitionDescriptor(0, toggle_pll),
-            TransitionDescriptor(1, toggle_rosc),
-            TransitionDescriptor(2, toggle_bypass),
-            TransitionDescriptor(3, change_pll_div),
-            TransitionDescriptor(4, change_rosc_div),
+            TransitionDescriptor(i, counted(i, fn)) for i, fn in enumerate(
+                (toggle_pll, toggle_rosc, toggle_bypass, change_pll_div, change_rosc_div))
         ]
 
         t0 = time.perf_counter()
@@ -281,7 +296,7 @@ class TestT2ClockDomainGraph:
         print(f"{'='*60}")
 
         assert len(g.nodes) > 100
-        assert build_ms < 5000
+        assert len(calls) == len(set(calls)) == len(transitions) * len(g.nodes)
 
 
 # ================================================================== #
@@ -292,7 +307,8 @@ class TestT3ThermalChain:
     """T3: Build thermal graph, infer 0->3->0, solve each step."""
 
     def test_t3_end_to_end(self, libdvs):
-        """Full pipeline: graph + BFS + 6 action solves. Timing report."""
+        """Full pipeline: graph + BFS + 6 action solves. Timing report;
+        the solves' work is bounded."""
         _setup_lib(libdvs)
         lib = libdvs
 
@@ -323,6 +339,7 @@ class TestT3ThermalChain:
         assert len(actions) == 6
 
         solve_times = []
+        works = []
         for act in actions:
             buf = (ctypes.c_uint8 * 65536)()
             sp = lib.solve_problem_init(buf, 65536)
@@ -336,10 +353,12 @@ class TestT3ThermalChain:
             ctx = lib.dvs_solver_create(ctx_buf, _CTX_BUF_SIZE, ba)
             lib.dvs_solver_compile(ctx, sp)
 
+            w0 = raw_work(lib, ctx)
             ts = time.perf_counter()
             opts = _SolveOpts(seed=42)
             result = lib.dvs_solver_solve(ctx, ctypes.byref(opts))
             te = time.perf_counter()
+            works.append(raw_work(lib, ctx) - w0)
             assert result == SOLVE_OK
             solve_times.append((te - ts) * 1e6)
             lib.dvs_block_alloc_destroy(ba)
@@ -360,4 +379,4 @@ class TestT3ThermalChain:
         print(f"  Target: < 10 ms total")
         print(f"{'='*60}")
 
-        assert total_ms < 100
+        assert max(works) < 100, works    # 0: compile fixes every variable

@@ -1,11 +1,9 @@
 # dv-solve 0.11.0: release notes for the maintainer
 
-Written 2026-12-23, updated 2026-12-30. On top of a326dba (0.10.0), which is
-still the tip of upstream `main`. The work is on the side branch `release-0.11.0`,
-with GitHub pull request 10 for CI. `main` has not been pushed, and nothing is
-tagged or published.
+Written 2026-12-23, updated 2026-12-30. On top of a326dba (0.10.0). The solver work
+is on `main`, up to daec069. The tag `v0.11.0` publishes it (see "Releasing").
 
-"0.10.0" below is a clean build of a326dba, and "0.11.0" is this branch. Both
+"0.10.0" below is a clean build of a326dba, and "0.11.0" is this work. Both
 are Release builds, timed on the same host with one process running at a time.
 
 ## Summary
@@ -13,13 +11,16 @@ are Release builds, timed on the same host with one process running at a time.
 - Long sequences of dependent steps (routes through a mesh, state machines,
   header chains) solve much faster. Several cases that gave up or were killed
   now finish in under 0.1 s of solving. Recognising the chains costs some
-  compile time (see "Compile time").
+  compile time (see "Compile time"). **This is for problems built through the
+  dv-solve API. It has not been seen for constraints that come from Verilator**
+  (see "Through Verilator").
 - Ordinary problems run at the same speed as in 0.10.0, except for the small
   slowdowns under "Remaining slowdowns".
 - On problems with variables over 32 bits, solving is about 9% faster on
   average and compiling about 3 to 5% slower (see "Wide variables").
-- Every suite that can run here passes. New C code has only been compiled by the
-  Linux host compiler: check CI on the other platforms before tagging.
+- Every suite that can run here passes. On daec069 the GitHub tests pass on Linux
+  x86_64 and arm64, macOS arm64 and Windows, and all the wheels build.
+- There is no macOS Intel wheel any more.
 
 ## What is in it
 
@@ -44,53 +45,51 @@ are Release builds, timed on the same host with one process running at a time.
   image and the one that runs it must be rebuilt together. A problem built by a
   0.10.0 writer is refused, so rebuild whatever links the writer library.
 - Values for a given seed can differ from 0.10.0's.
+- **macOS on Intel is no longer supported.** 0.10.0 is the last version with a wheel
+  for it. No source package is published on PyPI, so a plain `pip install dv-solve`
+  on an Intel Mac stays on 0.10.0, and asking for 0.11.0 finds nothing to install.
+  Wheels remain for macOS arm64, Linux x86_64 and aarch64, and Windows x64.
 
-## Landing: test on a side branch, then push `main`
+## Through Verilator
 
-Recommended route: push the work to a side branch, open a GitHub pull request
-from it so that every platform runs, then fast-forward `main`. Pushing `main`
-directly would give the same result, but macOS, Windows and the wheels would
-first be tried on `main` or on the tag.
+Eight SystemVerilog chain benches (FSM, header stack, table and mesh walks) run at
+about the same speed on 0.10.0 and 0.11.0 through `dv-solve-smt2`, with
+`+verilator+rand+sampler+solver` on. Nothing got slower, but the chain gains do not
+show:
 
-`origin` is the Forgejo repo. It is mirrored to GitHub within about 5 minutes,
-and today both have the same branches and the same `main`.
+- Verilator declares an array logic, and dv-solve sends that to its bit-blast engine.
+  The chain recognition is in the CDCL engine's compile step.
+- Forcing CDCL (`--engine=cdcl`) gives no clear gain either. Why has not been traced.
+- On one of the benches (a 24-step header stack) the answers barely vary: 3 distinct in
+  20 calls, of 57599 solutions. 0.10.0 does the same.
+
+The benches and the figures are on the branch `simbench-chains`, in
+`docs/perf/simbench_chains_2026-12-30.md`.
+
+## Releasing
+
+The solver work reached `main` at daec069 through GitHub pull request 10. The tag
+publishes to PyPI and cannot be undone:
 
 ```sh
 cd /packets/fvutils/dv-solve-mesh
-git status --short                  # only mesh_route_bench_2026-12-15{,.tar.gz}
 git fetch origin
-git log --oneline main..origin/main # must print nothing
-
-# 1. Side branch: Forgejo runs the full Linux suite
-git push origin main:refs/heads/release-0.11.0
-
-# 2. When the branch shows up on GitHub: every platform, and the wheels
-gh pr create -R fvutils/dv-solve --base main --head release-0.11.0 \
-    --title "Release 0.11.0" --body "See bench/RELEASE_0.11.0.md"
-gh pr checks release-0.11.0 -R fvutils/dv-solve --watch
-
-# 3. Land it. Do not use the merge button on GitHub (see below)
-git fetch origin
-git log --oneline main..origin/main # must still print nothing
-git push origin main
-git push origin --delete release-0.11.0
-
-# 4. Release. This publishes to PyPI and cannot be undone
+git status -sb                      # main level with origin/main
 git tag -a v0.11.0 -m "dv-solve 0.11.0" main
 git push origin v0.11.0
 git push https://github.com/fvutils/dv-solve v0.11.0
 ```
 
-- **Merge button:** it can make a commit on GitHub's `main` that `origin` does not
-  have. Pushing `main` to `origin` keeps the two alike, and GitHub should then
-  mark the pull request as merged.
 - **Tag:** use the final HEAD of `main`, not bd55329 ("Release 0.11.0"), because
-  fixes came after it. The version is 0.11.0 in both. A comment in
-  `.forgejo/workflows/perf.yml` says that releases are tagged on GitHub; v0.10.0
-  is now on both. The last command does nothing if the mirror was faster.
+  fixes came after it. The version is 0.11.0 in both. `origin` is the Forgejo repo,
+  mirrored to GitHub within about 5 minutes; the last command does nothing if the
+  mirror was faster.
 - **Publishing:** tag `v0.11.0` on GitHub builds every wheel and publishes to
   PyPI, if the tag matches the version and the release authority file on
-  dvkit.org names GitHub (it does today). PyPI never lets a version be reused.
+  dvkit.org names GitHub (it did on 2026-12-30). PyPI never lets a version be reused.
+- **Later changes:** test them on a side branch with a pull request, then
+  fast-forward `main` by pushing it to `origin`. GitHub's merge button can make a
+  commit that `origin` does not have.
 
 ### What CI can prove
 

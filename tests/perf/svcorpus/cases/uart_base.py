@@ -65,7 +65,6 @@ VARS = [("start_bit", 1, False), ("stop_bit", 1, False), ("data", 8, False),
 DIST = {"dly_to_access_fifo": [(0, 0, 1, False), (1, 100, 1, False), (101, 10_000, 8, False),
                                (10_001, 1_000_000, 1, False)]}
 SOLVE_BEFORE = []
-KNOWN_ISSUE = "B105: 64-bit unsigned division is CompileIncomplete on the builder path"
 
 BAUD_RATES = [9600, 115200, 230400, 128000, 256000, 1000000, 1500000]
 BaudRate1p5Mbps = 1500000

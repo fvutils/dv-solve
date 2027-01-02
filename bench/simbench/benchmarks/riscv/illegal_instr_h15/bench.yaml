@@ -1,7 +1,8 @@
 # riscv-dv riscv_illegal_instr_test, seed 1: handle 15, a parts root (1494
 # parts calls over 3 handles). dvs_capture_replay --extract 15 of the run's
 # DVS_CAPTURE. The hottest parts root, handle 8, is a 30 MB extract: too large
-# to keep here.
+# to keep here. Images upgraded from format 6 to 9 by tools/upgrade_capture.py;
+# the calls and their results are the original ones.
 id: riscv.illegal_instr_h15
 tier: standard
 tags: [riscv, capture, parts]

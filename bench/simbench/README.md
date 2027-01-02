@@ -235,7 +235,7 @@ done
 - **Failures:** the reason is in the record (`reason`) and in `out/$CFG.log`.
   Report them, and do not edit benches to make them pass.
 
-Tiers: `-m smoke` (6 benches), `-m standard`, `-m stress`; with no `-m`, all 100 run.
+Tiers: `-m smoke` (6 benches), `-m standard`, `-m stress`; with no `-m`, all 126 run.
 
 ## 7. Report and hand-off
 
@@ -340,17 +340,23 @@ number that looks wrong, it holds:
 
 ## Benchmarks
 
-100 benchmarks in 8 groups. The tier is standard unless marked.
+126 benchmarks in 9 groups. The tier is standard unless marked.
 
-- **arith** (14): add_ovf, alignment, bitslice, countones, mod_align, mul_div_64, pow2, redops, shift_align, shift_width, sysfunc, unsigned_ops, verilator_operators, wide_add_64
-- **array** (16): array_index, array_ordering, array_reduction, array_sum, assoc_basic, cls_arr_member, dyn_size, foreach_basic, queue_basic, sorted_increasing, sum_partition, sum_with, unique_16, unique_32, unique_dyn, unpacked_2d
-- **construct** (15): bool_logic, cmp_web, enum_basic, enum_cond, eq_chain, inside_ranges, inside_set, ne_set, packed_struct, range (smoke), signed_mix, struct_fields, three_unique, width_mix, xor_parity
+- **arith** (15): add_ovf, alignment, bitslice, countones, mod_align, mul_div_64, pow2, redops, shift_align, shift_width, slice_overlap, sysfunc, unsigned_ops, verilator_operators, wide_add_64
+- **array** (31): array_index, array_ordering, array_reduction, array_sum, assoc_basic, cls_arr_member, dyn_size, foreach_basic, inside_queue_enum, queue_basic, sorted_increasing, sum_mid_16, sum_mid_32, sum_mid_64, sum_mid_8, sum_partition, sum_range_16, sum_range_32, sum_range_64, sum_range_8, sum_tight_16, sum_tight_32, sum_tight_64, sum_tight_8, sum_with, table_walk, table_walk_large (stress), unique_16, unique_32, unique_dyn, unpacked_2d
+- **construct** (16): bool_logic, cmp_web, enum_basic, enum_cond, eq_chain, inside_ranges, inside_set, inside_vars, ne_set, packed_struct, range (smoke), signed_mix, struct_fields, three_unique, width_mix, xor_parity
 - **control** (12): cond_inside, constraint_mode, implication_chain_8, implication_set, inheritance, inline_with, ite_cond, rand_mode, soft_override_with, soft_relaxation, solve_before, solve_before_array
 - **dist** (8): dist_enum, dist_if, dist_mixed, dist_range, dist_weight_div, randc_basic, randc_enum, weighted (smoke)
 - **hard** (7): global_nested, graph_color_8, knapsack_small, magic_square_3, nqueens_8 (stress), sudoku_4x4, unique_64 (stress)
 - **memmap** (8): addr_map_64, mem_partition_knapsack, memmap_tight_32 (stress), nonoverlap_regions_8, page_table_entry, soc_addr_map_32, soc_addr_map_40, soc_mem_map (smoke)
 - **riscv** (2, capture benches, below): illegal_instr_h15, illegal_instr_h36 (stress)
-- **scenario** (20): ahb_burst, apb_xfer, axi4_burst (smoke), bus_transaction (smoke), ddr5_cmd_basic, ddr5_mode_register, ddr5_timing, ddr5_timing_full (stress), dma_desc, ethernet_hdr, fifo_ctrl, i2c_xfer, mem_transaction, pcie_tlp, reset_reuse (smoke), riscv_instr_mem, riscv_instr_rtype, riscv_pmp_cfg, tl_ul_item, usb_pkt
+- **scenario** (27): ahb_burst, apb_xfer, axi4_burst (smoke), bus_transaction (smoke), ddr5_cmd_basic, ddr5_mode_register, ddr5_timing, ddr5_timing_full (stress), dma_desc, ethernet_hdr, fifo_ctrl, fsm_walk, fsm_walk_large (stress), hdr_chain, hdr_chain_large (stress), i2c_xfer, mem_transaction, mesh_route, mesh_route_large (stress), pcie_tlp, reset_reuse (smoke), riscv_illegal_instr, riscv_instr_mem, riscv_instr_rtype, riscv_pmp_cfg, tl_ul_item, usb_pkt
+
+The chain benches (`fsm_walk`, `hdr_chain`, `table_walk`, `mesh_route`, and a `_large`
+of each) are walks through a fixed table with dead ends. `tools/gen_chains.py` writes
+them; change that, not the `bench.sv`. After a change, use a fresh `SIMBENCH_BUILD_DIR`:
+kept images are keyed by bench name, not content. First results:
+[docs/perf/simbench_chains_2026-12-30.md](../../docs/perf/simbench_chains_2026-12-30.md).
 
 ## Capture benches (from a DVS_CAPTURE run)
 
@@ -362,6 +368,10 @@ via `SIMBENCH_CONFIGS`). They run `dvs_capture_replay --passes 3 <file>`.
 The time is the best of the passes over every call in the file. Each call that
 does not reproduce its captured result counts as a check error.
 `n` is the number of timed calls.
+
+A capture holds problem images, so it stops loading when dv-solve's image format
+changes ("image rejected"): `tools/upgrade_capture.py` rewrites the kept ones, and
+says how to record them again when a sampler change gives other values.
 
 From a run to a bench (`R` is `dvs_capture_replay` from the dv-solve build
 directory; use one that reads the capture's format, `DVSCAP2` for parts calls):

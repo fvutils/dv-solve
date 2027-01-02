@@ -1,6 +1,8 @@
 # riscv-dv riscv_illegal_instr_test, seed 1: handle 36, the run's hotspot
 # (96 plain calls, ~95 ms/call). dvs_capture_replay --extract 36 of the run's
 # DVS_CAPTURE; see docs/design/dvs_capture_parts.md in Verilator.
+# Image upgraded from format 6 to 9 by tools/upgrade_capture.py, then recorded
+# again on 0.11.0+ (as handle 1): the sampler draws other values now.
 id: riscv.illegal_instr_h36
 tier: stress
 tags: [riscv, capture]

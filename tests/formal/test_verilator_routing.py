@@ -24,7 +24,6 @@ from __future__ import annotations
 import os
 import re
 import subprocess
-import time
 from pathlib import Path
 
 import pytest
@@ -44,8 +43,21 @@ _CASES = [
 ]
 
 
-def _loop(name: str, n: int, env: dict, want_values: bool = False, timeout=180):
-    src = (_FIX / f"{name}.smt2").read_text().rstrip()
+# 24-bit product: CDCL's probe runs out of its budget, bit-blast answers.
+# QF_ABV is what Verilator sends.
+_HARD = """(set-logic QF_ABV)
+(declare-fun y () (_ BitVec 24))
+(declare-fun z () (_ BitVec 24))
+(assert (= (bvxor (bvmul y z) (bvsub y z)) #x123456))
+(assert (bvugt y #x000100))
+(check-sat)"""
+
+
+def _loop(name: str, n: int, env: dict, want_values: bool = False):
+    return _loop_src((_FIX / f"{name}.smt2").read_text().rstrip(), n, env, want_values)
+
+
+def _loop_src(src: str, n: int, env: dict, want_values: bool = False):
     gv = ""
     if want_values:
         vs = _DECL.findall(src)[:6]
@@ -55,15 +67,23 @@ def _loop(name: str, n: int, env: dict, want_values: bool = False, timeout=180):
     for _ in range(n):
         cmds += ["(reset)", src] + ([gv] if gv else [])
     cmds.append("(exit)")
-    t0 = time.perf_counter()
     p = subprocess.run([str(_DV), "--interactive", "--mode=verilator"],
                        input="\n".join(cmds) + "\n", capture_output=True,
-                       text=True, timeout=timeout,
+                       text=True, timeout=180,
                        env={**os.environ, **env})
-    dt = time.perf_counter() - t0
     verdicts = [l.strip() for l in p.stdout.splitlines()
                 if l.strip() in ("sat", "unsat", "unknown")]
-    return verdicts, dt, _LIT.findall(p.stdout)
+    return verdicts, _LIT.findall(p.stdout)
+
+
+def _costs(src: str, n: int, tmp_path):
+    """Verdicts, and (route, cost) per check-sat. The cost is the front end's
+    estimate in microseconds from work counts (_check_sat_cost_ns), not a
+    time: the same on every machine."""
+    log = tmp_path / "cost.log"
+    verdicts, _ = _loop_src(src, n, {"DV_LOG": str(log)})
+    return verdicts, [(r, int(c)) for r, c in re.findall(
+        r"^vlt-time \d+ (\S+) .* cost=(\d+)$", log.read_text(), re.M)]
 
 
 @pytest.fixture(autouse=True)
@@ -75,8 +95,8 @@ def _need_binary():
 @pytest.mark.parametrize("name", _CASES)
 def test_routing_does_not_change_the_verdict(name: str) -> None:
     """CDCL-first and bitblast-always must agree. This is the soundness gate."""
-    a, _, _ = _loop(name, 3, {})
-    b, _, _ = _loop(name, 3, {"DV_VERILATOR_CDCL": "0"})
+    a, _ = _loop(name, 3, {})
+    b, _ = _loop(name, 3, {"DV_VERILATOR_CDCL": "0"})
     assert a and b, f"{name}: no verdict"
     assert set(a) == set(b), f"{name}: cdcl-first {set(a)} vs bitblast {set(b)}"
 
@@ -88,7 +108,7 @@ def test_randomization_still_varies(name: str) -> None:
     Skips fixtures whose constraints admit only one solution (e.g. _unsat, and
     shapes that pin every rand var) -- there "constant" is correct.
     """
-    v, _, lits = _loop(name, 40, {}, want_values=True)
+    v, lits = _loop(name, 40, {}, want_values=True)
     if "unknown" in v or not lits:
         pytest.skip(f"{name}: not solved / no readable values")
     if len(set(lits)) == 1:
@@ -96,28 +116,25 @@ def test_randomization_still_varies(name: str) -> None:
     assert len(set(lits)) > 1
 
 
-def test_sticky_probe_amortizes() -> None:
-    """A CDCL-infeasible instance must pay ONE bounded probe, not one per call.
-
-    t_constraint_struct is such an instance. If the probe were re-run per call
-    its budget (~50 ms of work) would dominate; amortized over 200 calls it
-    must not.
-    """
-    _, dt, _ = _loop("t_constraint_struct", 200, {})
-    per_call_ms = dt / 200 * 1e3
-    assert per_call_ms < 5.0, \
-        f"{per_call_ms:.2f} ms/call -- probe is not being cached"
+def test_sticky_probe_amortizes(tmp_path) -> None:
+    """A CDCL-infeasible instance must pay ONE bounded probe, not one per call."""
+    v, calls = _costs(_HARD, 20, tmp_path)
+    assert v == ["sat"] * 20
+    probes = [c for r, c in calls if "probe" in r]
+    rest = [c for r, c in calls if "probe" not in r]
+    assert len(probes) == 1 and len(rest) == 19, calls
+    assert max(rest) < probes[0] / 10, calls    # about 230 against 37142
 
 
-def test_routing_rescues_a_bitblast_timeout() -> None:
-    """t_constraint_shift_width: CDCL solves it fast.
+def test_shift_width_stays_cheap_on_cdcl(tmp_path) -> None:
+    """t_constraint_shift_width: CDCL solves it cheaply.
 
     Bitblast used to hang here (diversify re-propagated the barrel shifter's
-    fanout in LIFO order); that is fixed, but the CDCL route must stay fast.
+    fanout in LIFO order); that is fixed, but the CDCL route must stay cheap.
     """
-    v, dt, _ = _loop("t_constraint_shift_width", 20, {}, timeout=60)
+    v, calls = _costs((_FIX / "t_constraint_shift_width.smt2").read_text().rstrip(), 20, tmp_path)
     assert v and v[0] == "sat", f"expected sat, got {v[:1]}"
-    assert dt / 20 * 1e3 < 50.0, f"{dt/20*1e3:.1f} ms/call is too slow"
+    assert calls and all(r.startswith("cdcl/") and c < 1000 for r, c in calls), calls   # 16
 
 
 def _routes(name: str, env: dict, tmp_path) -> list:

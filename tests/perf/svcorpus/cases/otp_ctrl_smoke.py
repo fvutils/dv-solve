@@ -77,7 +77,6 @@ DIST = {"check_regwen_val": [(0, 0, 1, False), (1, 1, 9, False)],
         "check_trigger_regwen_val": [(0, 0, 1, False), (1, 1, 9, False)],
         "apply_reset_during_pwr_init_cycles": [(1, 5, 4, False), (6, 2000, 4, False),
                                                (2001, 4000, 2, False)]}
-KNOWN_ISSUE = "B107: `inside` with a constant-expression bound ([0:LifeCycleIdx-1]) is CompileIncomplete"
 SOLVE_BEFORE = [(("part_idx",), ("dai_addr",))]
 
 CFG_SMOKE_TEST = 0

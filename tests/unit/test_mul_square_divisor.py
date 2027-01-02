@@ -13,11 +13,12 @@ src/c/dvs_search.c):
 from __future__ import annotations
 
 import collections
-import time
 
 from dv_solve.builder import SolveProblemBuilder
 from dv_solve.problem import BIN_ADD, BIN_EQ, BIN_GTE, BIN_LTE, BIN_MUL
 from dv_solve.ctx import SolveCtx, SOLVE_OK, SOLVE_UNSAT
+
+from .solver_work import work
 
 
 def _build(nvars, widths, constrain):
@@ -37,14 +38,15 @@ def _ext(b, i, frm, to):
 
 
 def _solve(buf, seeds, limit_ms=2000):
+    """[(verdict, work units (solver_work.py), values)] per seed."""
     ctx = SolveCtx(buf)
     out = []
     try:
         for s in seeds:
             ctx.reset()
-            t = time.perf_counter()
+            w0 = work(ctx)
             rc = ctx.solve(seed=s, fair_pick=True, time_limit_ms=limit_ms)
-            out.append((rc, time.perf_counter() - t,
+            out.append((rc, work(ctx) - w0,
                         [ctx.get_value(i) for i in range(ctx.n_vars)] if rc == SOLVE_OK else None))
     finally:
         ctx.destroy()
@@ -61,8 +63,8 @@ def test_mul_sq_solves_in_default_order():
         t4 = b.expr_binary(BIN_MUL, _ext(b, 2, 16, 32), _ext(b, 2, 16, 32))
         b.add_constraint(b.expr_binary(
             BIN_EQ, t3, b.expr_binary(BIN_ADD, t4, b.expr_const(12345, width=32))))
-    for rc, t, v in _solve(_build(3, [16, 16, 16], c), range(1, 11)):
-        assert rc == SOLVE_OK and t < 0.02, (rc, t)
+    for rc, w, v in _solve(_build(3, [16, 16, 16], c), range(1, 11)):
+        assert rc == SOLVE_OK and w < 200_000, (rc, w)    # at most 18720
         a, bb, cc = v[:3]
         assert a * bb == cc * cc + 12345
 
@@ -71,8 +73,8 @@ def test_square_of_non_square_is_unsat():
     def c(b):
         sq = b.expr_binary(BIN_MUL, _ext(b, 0, 16, 32), _ext(b, 0, 16, 32))
         b.add_constraint(b.expr_binary(BIN_EQ, sq, b.expr_const(1000001, width=32)))
-    (rc, t, _), = _solve(_build(1, [16], c), [1])
-    assert rc == SOLVE_UNSAT and t < 0.1
+    (rc, w, _), = _solve(_build(1, [16], c), [1])
+    assert rc == SOLVE_UNSAT and w < 1000, (rc, w)    # 5
 
 
 def test_square_root_pinned():
@@ -104,8 +106,8 @@ def test_product_of_prime_without_unit_factor_is_unsat():
         b.add_constraint(b.expr_binary(BIN_EQ, p, b.expr_const(65521 * 3, width=32)))
         for i in range(2):
             b.add_constraint(b.expr_binary(BIN_GTE, b.expr_var(i), b.expr_const(4, width=16)))
-    (rc, t, _), = _solve(_build(2, [16, 16], c), [1])
-    assert rc == SOLVE_UNSAT and t < 0.1
+    (rc, w, _), = _solve(_build(2, [16, 16], c), [1])
+    assert rc == SOLVE_UNSAT and w < 1000, (rc, w)    # 6
 
 
 def test_fixed_product_drawn_uniformly_over_divisor_pairs():
@@ -138,11 +140,11 @@ def test_square_over_one_extended_operand():
         def c(b, k=k):
             sq = b.expr_binary(BIN_MUL, _ext(b, 0, 32, 64), b.expr_var(0))
             b.add_constraint(b.expr_binary(BIN_EQ, sq, b.expr_const(k, width=64)))
-        (rc, t, v), = _solve(_build(1, [32], c), [1])
+        (rc, w, v), = _solve(_build(1, [32], c), [1])
         if root is None:
-            assert rc == SOLVE_UNSAT and t < 0.05, (rc, t)
+            assert rc == SOLVE_UNSAT and w < 1000, (rc, w)    # 6
         else:
-            assert rc == SOLVE_OK and v[0] == root and t < 0.05, (rc, t, v)
+            assert rc == SOLVE_OK and v[0] == root and w < 1000, (rc, w, v)    # 9
 
 
 def test_mul_sq_as_pyvsc_states_it():
@@ -166,8 +168,8 @@ def test_mul_sq_as_pyvsc_states_it():
         buf, _sz = b.finalize()
     finally:
         b.destroy()
-    for rc, t, val in _solve(buf, range(1, 11)):
-        assert rc == SOLVE_OK and t < 0.05, (rc, t)
+    for rc, w, val in _solve(buf, range(1, 11)):
+        assert rc == SOLVE_OK and w < 200_000, (rc, w)    # at most 18939
         assert val[0] * val[1] == val[2] * val[2] + 12345
 
 
@@ -237,11 +239,12 @@ def test_square_root_weighted_as_pyvsc_states_it():
 def test_square_root_with_more_left_than_the_product():
     """`a <= b` is left over beside the product once c is decided: the count
     of divisor pairs is not the number of solutions, so the root is not
-    weighted by it. The solve is still right and fast."""
+    weighted by it. The solve is still right and cheap."""
     def le(b):
         b.add_constraint(b.expr_binary(BIN_LTE, b.expr_var(0), b.expr_var(1)))
-    for rc, t, v in _solve(_mul_sq8(le), range(1, 201)):
-        assert rc == SOLVE_OK and t < 0.02, (rc, t)
+    for i, (rc, w, v) in enumerate(_solve(_mul_sq8(le), range(1, 201))):
+        # The first lists the solutions (109300), the rest draw from them (38).
+        assert rc == SOLVE_OK and w < (1000 if i else 500_000), (i, rc, w)
         a, bb, c = v[:3]
         assert a * bb == c * c + 345 and a <= bb
 
@@ -337,9 +340,9 @@ def test_product_over_xor_is_fast():
     # 16-bit: SAT (1234567890 has divisor pairs) and UNSAT (1234567891 is
     # prime). Each took about a second of search, or gave up.
     for K, want in ((1234567890, SOLVE_OK), (1234567891, SOLVE_UNSAT)):
-        for rc, t, _ in _solve(_xor_mul(16, K), range(1, 9)):
+        for rc, w, _ in _solve(_xor_mul(16, K), range(1, 9)):
             assert rc == want, (K, rc)
-            assert t < 0.05, (K, t)
+            assert w < 10_000, (K, w)    # at most 338
 
 
 def _or_mul(w, K):
@@ -366,7 +369,7 @@ def test_product_over_or_drawn_uniformly():
             w_a[a] = 1 << bin(a).count("1")
     n = 20000
     seen = collections.Counter()
-    for rc, t, v in _solve(_or_mul(16, K), range(1, n + 1)):
+    for rc, _, v in _solve(_or_mul(16, K), range(1, n + 1)):
         assert rc == SOLVE_OK
         a, bb = v[:2]
         assert a * (a | bb) == K
@@ -378,6 +381,6 @@ def test_product_over_or_drawn_uniformly():
 
 def test_product_over_or_refuted_fast():
     # 1234567890 has no divisor pair (a, c) with a's bits within c's.
-    for rc, t, _ in _solve(_or_mul(16, 1234567890), range(1, 9)):
+    for rc, w, _ in _solve(_or_mul(16, 1234567890), range(1, 9)):
         assert rc == SOLVE_UNSAT
-        assert t < 0.05, t
+        assert w < 10_000, w    # at most 253
